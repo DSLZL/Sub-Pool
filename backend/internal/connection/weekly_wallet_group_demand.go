@@ -21,6 +21,9 @@ func (s *Service) processWeeklyWalletUsage(ctx context.Context, after string) (s
 		return after, err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockCollectorWork(ctx, tx); err != nil {
+		return after, err
+	}
 	policy, err := readMonitoringConfig(ctx, tx, false)
 	if err != nil || !policy.Enabled {
 		return after, err

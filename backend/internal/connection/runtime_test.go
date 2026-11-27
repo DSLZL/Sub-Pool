@@ -26,7 +26,7 @@ func TestCollectorUnitCannotCrossRuntimeReplacement(t *testing.T) {
 	defer conn.Release()
 	done := make(chan error, 1)
 	err = gate.Exclusive(ctx, func(*pgxpool.Conn) error {
-		go func() { _, e := s.collectorCycle(ctx, conn); done <- e }()
+		go func() { done <- s.collectorCycle(ctx, conn) }()
 		select {
 		case e := <-done:
 			t.Fatalf("collector entered replacement: %v", e)
@@ -44,7 +44,7 @@ func TestCollectorUnitCannotCrossRuntimeReplacement(t *testing.T) {
 	if err = <-done; !errors.Is(err, database.ErrRuntimeChanged) {
 		t.Fatal("stale worker unit continued", err)
 	}
-	if _, err = s.collectorCycle(ctx, conn); err != nil {
+	if err = s.collectorCycle(ctx, conn); err != nil {
 		t.Fatal(err)
 	}
 	var heartbeat bool

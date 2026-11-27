@@ -633,9 +633,18 @@ func TestMonitoringLeaderReplacementPreservesSuccessAndInterruptsAbandonedReads(
 	if err = pool.QueryRow(ctx, `SELECT count(*) FROM quota_observations`).Scan(&snapshots); err != nil || snapshots != 1 {
 		t.Fatal("restart lost committed fact or committed abandoned read")
 	}
-	status, err := replacement.GetMonitoringStatus(ctx, token)
-	if err != nil || !status.WorkerRecent || status.Enabled || status.ActiveAvailable {
-		t.Fatal("worker liveness confused with enabled/active capability")
+	for {
+		status, err := replacement.GetMonitoringStatus(ctx, token)
+		if err != nil || status.Enabled || status.ActiveAvailable {
+			t.Fatalf("replacement changed monitoring capability: %+v %v", status, err)
+		}
+		if status.WorkerRecent {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("replacement did not renew the worker heartbeat")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	advanceCollectionFixture(t, pool)
 	fresh := queueAccount(t, s, token, c, v.Jobs[2].AccountID)

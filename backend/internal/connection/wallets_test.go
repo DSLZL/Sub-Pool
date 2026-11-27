@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sub-pool/backend/internal/auth"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -416,25 +417,35 @@ func TestWalletBindingCorrectionPreservesOldReceiptWithoutExposingItAsCurrent(t 
 
 func TestWalletConcurrentExpectedHeadAndReadLockExpiry(t *testing.T) {
 	f := newWalletFixture(t, true)
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
 	before := f.calls.Load()
-	results := make(chan error, 2)
-	for i := 0; i < 2; i++ {
-		go func() { _, err := f.s.RefreshWallet(ctx, f.token, walletExpected(f.p, f.c, "0")); results <- err }()
+	f.block.Store(true)
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(f.release) }) }
+	defer unblock()
+	first := make(chan error, 1)
+	go func() { _, err := f.s.RefreshWallet(ctx, f.token, walletExpected(f.p, f.c, "0")); first <- err }()
+	select {
+	case <-f.entered:
+	case <-ctx.Done():
+		t.Fatal("wallet profile read did not start")
 	}
-	succeeded, conflict := 0, 0
-	for i := 0; i < 2; i++ {
-		err := <-results
-		if err == nil {
-			succeeded++
-		} else if errors.Is(err, auth.ErrConflict) {
-			conflict++
-		} else {
-			t.Fatal(err)
-		}
+	if active := f.db.Stat().AcquiredConns(); active != 0 {
+		t.Fatalf("blocked wallet profile retained %d database connections", active)
 	}
-	if succeeded != 1 || conflict != 1 || f.calls.Load()-before != 3 {
-		t.Fatal("concurrent expected head dispatched duplicate reads", succeeded, conflict, f.calls.Load()-before)
+	f.block.Store(false)
+	winner, err := f.s.RefreshWallet(ctx, f.token, walletExpected(f.p, f.c, "0"))
+	if err != nil || winner.ID == "" {
+		t.Fatalf("concurrent refresh could not publish: %+v %v", winner, err)
+	}
+	unblock()
+	if err = <-first; !errors.Is(err, auth.ErrConflict) {
+		t.Fatal("older wallet refresh did not lose the compare-and-set", err)
+	}
+	calls := f.calls.Load()
+	if _, err = f.s.RefreshWallet(ctx, f.token, walletExpected(f.p, f.c, "0")); !errors.Is(err, auth.ErrConflict) || f.calls.Load() != calls || calls <= before {
+		t.Fatal("a known stale head reached upstream", err)
 	}
 	barrier, err := f.db.Begin(ctx)
 	if err != nil {

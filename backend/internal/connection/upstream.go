@@ -33,6 +33,8 @@ type Check struct {
 	Evidence         *CapabilityEvidence `json:"evidence,omitempty"`
 	retryAfter       *time.Time
 	retryableNetwork bool
+	admissionDenied  bool
+	attempted        bool
 }
 
 type CapabilityEvidence struct {
@@ -55,6 +57,7 @@ type Diagnostic struct {
 type upstreamClient struct {
 	http        *http.Client
 	readTimeout time.Duration
+	budget      *upstreamBudget
 }
 
 var errRedirect = errors.New("upstream redirect refused")
@@ -142,8 +145,8 @@ func (u *upstreamClient) get(ctx context.Context, base, path, kind, secret, id s
 }
 
 func (c Check) canRetryRead() bool {
-	return c.retryableNetwork || c.retryAfter != nil ||
-		c.HTTPStatus != nil && *c.HTTPStatus >= http.StatusInternalServerError && *c.HTTPStatus < 600
+	return !c.admissionDenied && (c.retryableNetwork || c.retryAfter != nil ||
+		c.HTTPStatus != nil && *c.HTTPStatus >= http.StatusInternalServerError && *c.HTTPStatus < 600)
 }
 
 func temporaryUpstreamError(err error) bool {
@@ -170,6 +173,7 @@ func (u *upstreamClient) request(ctx context.Context, method, base, path, kind, 
 func (u *upstreamClient) requestWithKey(ctx context.Context, method, base, path, kind, secret, id string, payload []byte, envelope bool, key string) (body json.RawMessage, check Check) {
 	check = unknown(id, "NOT_CONFIGURED")
 	var cause error
+	var relativeRetry bool
 	defer func() {
 		if check.State == "available" {
 			return
@@ -211,6 +215,9 @@ func (u *upstreamClient) requestWithKey(ctx context.Context, method, base, path,
 	if method != http.MethodGet {
 		// A replayable body plus Idempotency-Key allows net/http to resend a write.
 		req.GetBody = nil
+	} else if u.budget != nil {
+		// Keep the wire GET empty and send retries through upstream admission.
+		req.Body, req.GetBody = io.NopCloser(bytes.NewReader(nil)), nil
 	}
 	req.Header.Set("Accept", "application/json")
 	if payload != nil {
@@ -226,7 +233,33 @@ func (u *upstreamClient) requestWithKey(ctx context.Context, method, base, path,
 			req.Header.Set("x-api-key", secret)
 		}
 	}
+	if u.budget != nil {
+		origin, originErr := upstreamOrigin(base)
+		if originErr != nil {
+			cause = originErr
+			return nil, invalid(check)
+		}
+		permit, admissionErr := u.budget.wait(ctx, origin, true)
+		if permit.id == "" || admissionErr != nil {
+			check.State, check.Reason, check.admissionDenied = "failed", "RATE_LIMITED", true
+			check.retryAfter = permit.retryAt
+			if admissionErr != nil {
+				cause = admissionErr
+				check.Reason = "UPSTREAM_BUDGET_UNAVAILABLE"
+				if errors.Is(admissionErr, errUpstreamBudgetConflict) {
+					check.Reason = "UPSTREAM_BUDGET_CONFIGURATION"
+				}
+			}
+			return nil, check
+		}
+		defer func() { u.budget.release(ctx, origin, permit.id, check.retryAfter, relativeRetry) }()
+	}
+	if ctx.Err() != nil {
+		check.State, check.Reason = "failed", "TIMEOUT"
+		return nil, check
+	}
 	start := time.Now()
+	check.attempted = true
 	res, err := u.http.Do(req)
 	latency := time.Since(start).Milliseconds()
 	check.LatencyMS = &latency
@@ -262,6 +295,7 @@ func (u *upstreamClient) requestWithKey(ctx context.Context, method, base, path,
 		case 429:
 			check.Reason = "RATE_LIMITED"
 			until := time.Now().UTC().Add(5 * time.Minute)
+			relativeRetry = true
 			value := strings.TrimSpace(res.Header.Get("Retry-After"))
 			seconds, err := strconv.ParseUint(value, 10, 64)
 			switch {
@@ -269,9 +303,11 @@ func (u *upstreamClient) requestWithKey(ctx context.Context, method, base, path,
 				until = time.Now().UTC().Add(time.Duration(seconds) * time.Second)
 			case err == nil || errors.Is(err, strconv.ErrRange) && strings.Trim(value, "0123456789") == "":
 				until = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+				relativeRetry = false
 			default:
 				if date, err := http.ParseTime(value); err == nil {
 					until = date.UTC()
+					relativeRetry = false
 				}
 			}
 			check.retryAfter = &until
@@ -353,13 +389,12 @@ func (s *Service) Test(ctx context.Context, token string, input TestInput) (Diag
 	if err != nil || !validRevision(input.Revision) {
 		return Diagnostic{}, auth.ErrInput
 	}
-	tx, actor, err := s.begin(ctx, token, true)
+	tx, _, err := s.begin(ctx, token, true)
 	if err != nil {
 		return Diagnostic{}, err
 	}
 	defer tx.Rollback(ctx)
-	// Serialize saved diagnostics with configuration changes; there is no lock upgrade.
-	c, err := s.config(ctx, tx, true)
+	c, err := s.config(ctx, tx, false)
 	if err != nil {
 		return Diagnostic{}, err
 	}
@@ -379,16 +414,32 @@ func (s *Service) Test(ctx context.Context, token string, input TestInput) (Diag
 	if err != nil {
 		return Diagnostic{}, err
 	}
-	if _, err = s.auth.AuthorizeAdmin(ctx, tx, token); err != nil {
+	if err = s.finish(ctx, tx, token, true); err != nil {
 		return Diagnostic{}, err
 	}
-	result := s.upstream.diagnose(ctx, base, kind, secret)
+	result := s.upstream.diagnose(allowUpstreamWait(ctx), base, kind, secret)
+	tx, actor, err := s.begin(ctx, token, true)
+	if err != nil {
+		return Diagnostic{}, err
+	}
+	defer tx.Rollback(ctx)
+	c, err = s.config(ctx, tx, true)
+	if err != nil {
+		return Diagnostic{}, err
+	}
+	if c.Revision != input.Revision {
+		return Diagnostic{}, auth.ErrConflict
+	}
 	result.Revision, result.Saved = c.Revision, base == c.BaseURL && input.Credential == ""
 	if base == c.BaseURL {
 		result.SourceID = c.SourceID
 	}
 	if result.Saved {
+		if c.Diagnostic != nil && c.Diagnostic.CheckedAt.After(result.CheckedAt) {
+			return Diagnostic{}, auth.ErrConflict
+		}
 		if secret != "" {
+			c.reverificationRequired = false
 			staleAfter, err := diagnosticQuotaStaleAfter(ctx, tx)
 			if err != nil {
 				return Diagnostic{}, err

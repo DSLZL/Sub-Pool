@@ -81,7 +81,7 @@ func (s *Service) DiscoverUsers(ctx context.Context, token string, input Discove
 	if !validRevision(input.Revision) || !managedID(input.SourceID) || input.Page < 1 || input.Page > 2147483647 || len(input.Search) > 256 || !utf8.ValidString(input.Search) || strings.ContainsFunc(input.Search, unicode.IsControl) || utf8.RuneCountInString(input.Search) > 100 {
 		return UserCandidates{}, auth.ErrInput
 	}
-	tx, actor, err := s.begin(ctx, token, true)
+	tx, _, err := s.begin(ctx, token, true)
 	if err != nil {
 		return UserCandidates{}, err
 	}
@@ -97,11 +97,11 @@ func (s *Service) DiscoverUsers(ctx context.Context, token string, input Discove
 	if err != nil {
 		return UserCandidates{}, err
 	}
-	if _, err = s.auth.AuthorizeAdmin(ctx, tx, token); err != nil {
+	if err = s.finish(ctx, tx, token, true); err != nil {
 		return UserCandidates{}, err
 	}
 	query := url.Values{"page": {strconv.Itoa(input.Page)}, "page_size": {"100"}, "search": {input.Search}, "include_subscriptions": {"false"}, "sort_by": {"id"}, "sort_order": {"asc"}}
-	body, check := s.upstream.get(ctx, c.BaseURL, "/api/v1/admin/users?"+query.Encode(), kind, secret, "users.read", true)
+	body, check := s.upstream.get(allowUpstreamWait(ctx), c.BaseURL, "/api/v1/admin/users?"+query.Encode(), kind, secret, "users.read", true)
 	result := UserCandidates{SourceID: *c.SourceID, ConnectionRevision: c.Revision, Page: input.Page, Users: []NativeUser{}, Read: check}
 	if check.State == "available" {
 		page, valid := parsePage(body, input.Page, 100)
@@ -127,6 +127,18 @@ func (s *Service) DiscoverUsers(ctx context.Context, token string, input Discove
 		} else {
 			result.Users, result.Read = []NativeUser{}, invalid(check)
 		}
+	}
+	tx, actor, err := s.begin(ctx, token, true)
+	if err != nil {
+		return UserCandidates{}, err
+	}
+	defer tx.Rollback(ctx)
+	current, err := s.config(ctx, tx, false)
+	if err != nil {
+		return UserCandidates{}, err
+	}
+	if current.SourceID == nil || *current.SourceID != input.SourceID || current.Revision != input.Revision {
+		return UserCandidates{}, auth.ErrConflict
 	}
 	outcome := "succeeded"
 	if result.Read.State != "available" {
@@ -306,6 +318,44 @@ func lockParticipantHistory(ctx context.Context, tx pgx.Tx, id string) error {
 	return nil
 }
 
+func (s *Service) participantUpdateBasis(ctx context.Context, tx pgx.Tx, input ParticipantUpdate) (storedConfig, Participant, bool, error) {
+	creating := input.ID == ""
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, temporaryLock); err != nil {
+		return storedConfig{}, Participant{}, false, err
+	}
+	c, err := s.config(ctx, tx, false)
+	if err != nil {
+		return c, Participant{}, false, err
+	}
+	var p Participant
+	if !creating {
+		p, err = readParticipant(ctx, tx, input.ID, c, true, true)
+		if err != nil {
+			return c, p, false, err
+		}
+		if p.Revision != input.Revision {
+			return c, p, false, auth.ErrConflict
+		}
+		blocked, err := temporaryObligations(ctx, tx, nil, []string{p.ID})
+		if err != nil {
+			return c, p, false, err
+		}
+		if blocked {
+			return c, p, false, errParticipantExitBlocked
+		}
+	}
+	changing := creating || p.Binding.SourceID != input.SourceID || p.Binding.UpstreamUserID != input.UpstreamID
+	if changing {
+		if c.SourceID == nil || *c.SourceID != input.SourceID || c.Revision != input.ConnectionRevision {
+			return c, p, false, auth.ErrConflict
+		}
+		if !creating {
+			err = lockParticipantHistory(ctx, tx, p.ID)
+		}
+	}
+	return c, p, changing, err
+}
+
 func (s *Service) SaveParticipant(ctx context.Context, token string, input ParticipantUpdate) (ParticipantMutation, error) {
 	creating := input.ID == ""
 	if !validParticipant(input.ParticipantInput) || !creating && (!managedID(input.ID) || !validRevision(input.Revision)) || creating && input.Revision != "" {
@@ -316,55 +366,39 @@ func (s *Service) SaveParticipant(ctx context.Context, token string, input Parti
 		return ParticipantMutation{}, err
 	}
 	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, temporaryLock); err != nil {
-		return ParticipantMutation{}, err
-	}
-	c, err := s.config(ctx, tx, false)
+	c, p, changing, err := s.participantUpdateBasis(ctx, tx, input)
 	if err != nil {
 		return ParticipantMutation{}, err
 	}
-	var p Participant
-	if !creating {
-		p, err = readParticipant(ctx, tx, input.ID, c, true, true)
-		if err != nil {
-			return ParticipantMutation{}, err
-		}
-		if p.Revision != input.Revision {
-			return ParticipantMutation{}, auth.ErrConflict
-		}
-		blocked, err := temporaryObligations(ctx, tx, nil, []string{p.ID})
-		if err != nil {
-			return ParticipantMutation{}, err
-		}
-		if blocked {
-			return ParticipantMutation{}, errParticipantExitBlocked
-		}
-	}
-	changing := creating || p.Binding.SourceID != input.SourceID || p.Binding.UpstreamUserID != input.UpstreamID
 	var user NativeUser
 	result := ParticipantMutation{}
 	if changing {
-		if c.SourceID == nil || *c.SourceID != input.SourceID || c.Revision != input.ConnectionRevision {
-			return result, auth.ErrConflict
-		}
-		if !creating {
-			if err = lockParticipantHistory(ctx, tx, p.ID); err != nil {
-				return result, err
-			}
-		}
 		kind, secret, err := s.decrypt(c)
 		if err != nil {
 			return result, err
 		}
-		if _, err = s.auth.AuthorizeAdmin(ctx, tx, token); err != nil {
+		if err = s.finish(ctx, tx, token, true); err != nil {
 			return result, err
 		}
-		body, check := s.upstream.get(ctx, c.BaseURL, "/api/v1/admin/users/"+input.UpstreamID, kind, secret, "users.read", true)
+		body, check := s.upstream.get(allowUpstreamWait(ctx), c.BaseURL, "/api/v1/admin/users/"+input.UpstreamID, kind, secret, "users.read", true)
 		result.Read = &check
 		var valid bool
 		user, valid = projectNativeUser(body, input.UpstreamID, secret)
 		if check.State == "available" && !valid {
 			*result.Read = invalid(check)
+		}
+		tx, actor, err = s.begin(ctx, token, true)
+		if err != nil {
+			return ParticipantMutation{}, err
+		}
+		defer tx.Rollback(ctx)
+		var stillChanging bool
+		c, p, stillChanging, err = s.participantUpdateBasis(ctx, tx, input)
+		if err != nil {
+			return ParticipantMutation{}, err
+		}
+		if !stillChanging {
+			return ParticipantMutation{}, auth.ErrConflict
 		}
 		if result.Read.State != "available" {
 			return result, s.finish(ctx, tx, token, true)

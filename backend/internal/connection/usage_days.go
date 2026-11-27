@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
 )
@@ -40,6 +39,7 @@ type usageDayJob struct {
 	state, reason               string
 	checkpoint                  usageDayCheckpoint
 	ranges                      []usageDayRange
+	claim                       collectorClaim
 }
 
 const usageDayColumns = `j.source_id,j.account_id,j.connection_revision::text,j.fingerprint,
@@ -196,15 +196,18 @@ const usageDayWork = `FROM usage_day_jobs j
 		  OR j.scheduled AND $4 AND j.checkpoint #>> '{weekly,connection_revision}'=$3
 		    AND j.checkpoint #>> '{weekly,account_revision}'=a.revision::text)`
 
-func (s *Service) nextUsageDay(ctx context.Context, leader *pgxpool.Conn) (usageDayJob, storedConfig, storedAccount, MonitoringConfig, error) {
+func (s *Service) nextUsageDay(ctx context.Context, db workerDatabase) (usageDayJob, storedConfig, storedAccount, MonitoringConfig, error) {
 	var j usageDayJob
 	var c storedConfig
 	var a storedAccount
-	tx, err := leader.Begin(ctx)
+	tx, err := db.Begin(ctx)
 	if err != nil {
 		return j, c, a, MonitoringConfig{}, err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockCollectorWork(ctx, tx); err != nil {
+		return j, c, a, MonitoringConfig{}, err
+	}
 	policy, err := readMonitoringConfig(ctx, tx, false)
 	if err != nil {
 		return j, c, a, policy, err
@@ -222,7 +225,10 @@ func (s *Service) nextUsageDay(ctx context.Context, leader *pgxpool.Conn) (usage
 	}
 	j, err = scanUsageDay(tx.QueryRow(ctx, `SELECT `+usageDayColumns+` `+usageDayWork+`
 		AND (j.retry_at<=clock_timestamp() OR j.reason='DAY_OPEN' AND j.day<$5::date)
-		ORDER BY j.updated_at,j.day,j.account_id LIMIT 1`, *c.SourceID, policy.Enabled && policy.UsageEnabled, c.Revision, policy.Enabled, now.Truncate(24*time.Hour)))
+		AND NOT EXISTS(SELECT 1 FROM background_work_claims claim WHERE claim.kind='usage' AND claim.expires_at>clock_timestamp()
+			AND claim.work_key=j.source_id||'/'||j.account_id||'/'||to_char(j.day,'YYYY-MM-DD'))
+		ORDER BY j.updated_at,j.day,j.account_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED`,
+		*c.SourceID, policy.Enabled && policy.UsageEnabled, c.Revision, policy.Enabled, now.Truncate(24*time.Hour)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		if commit := tx.Commit(ctx); commit != nil {
 			err = commit
@@ -232,11 +238,57 @@ func (s *Service) nextUsageDay(ctx context.Context, leader *pgxpool.Conn) (usage
 	if err != nil {
 		return j, c, a, policy, err
 	}
+	key := j.source + "/" + j.account + "/" + j.day.Format(weeklyDate)
+	j.claim, err = claimCollectorWork(ctx, tx, "usage", key)
+	if err != nil {
+		return j, c, a, policy, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return j, c, a, policy, err
+	}
+	j, c, a, policy, err = s.prepareUsageDay(withCollectorClaim(ctx, j.claim), db, j)
+	if err != nil {
+		s.releaseCollectorClaim(ctx, j.claim)
+	}
+	return j, c, a, policy, err
+}
+
+func (s *Service) prepareUsageDay(ctx context.Context, db workerDatabase, j usageDayJob) (usageDayJob, storedConfig, storedAccount, MonitoringConfig, error) {
+	var c storedConfig
+	var a storedAccount
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return j, c, a, MonitoringConfig{}, err
+	}
+	defer tx.Rollback(ctx)
+	if err = lockCollectorWork(ctx, tx); err != nil {
+		return j, c, a, MonitoringConfig{}, err
+	}
+	policy, err := readMonitoringConfig(ctx, tx, false)
+	if err != nil {
+		return j, c, a, policy, err
+	}
+	c, err = s.config(ctx, tx, false)
+	if err != nil {
+		return j, c, a, policy, err
+	}
+	if c.SourceID == nil || *c.SourceID != j.source || !c.CredentialSet || !c.SecretStorageAvailable {
+		return j, c, a, policy, pgx.ErrNoRows
+	}
+	var current bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM usage_day_jobs WHERE source_id=$1 AND account_id=$2 AND day=$3 AND revision=$4)`,
+		j.source, j.account, j.day, j.revision).Scan(&current)
+	if err != nil {
+		return j, c, a, policy, err
+	}
+	if !current {
+		return j, c, a, policy, pgx.ErrNoRows
+	}
 	a, err = readManaged(ctx, tx, j.account, c, false)
 	if err != nil {
 		return j, c, a, policy, err
 	}
-	j.ranges, err = usageDayScanRanges(ctx, tx, policy, c, a, j, now)
+	j.ranges, err = usageDayScanRanges(ctx, tx, policy, c, a, j, time.Now().UTC())
 	if err != nil {
 		return j, c, a, policy, err
 	}

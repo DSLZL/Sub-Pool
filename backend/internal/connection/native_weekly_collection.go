@@ -263,7 +263,7 @@ const nativeWeeklyScheduledAccounts = `FROM managed_accounts
 	WHERE source_id=$1 AND monitoring AND source_mode='passive' AND identity_state='verified'
 	AND snapshot #>> '{account,platform}'='openai' AND snapshot #>> '{account,type}'='oauth'`
 
-// The collector leader owns the estimate checkpoint. Only the daily collector reads upstream usage.
+// The estimate worker builds its checkpoint from recorded usage.
 func (s *Service) processNativeWeekly(ctx context.Context, after string) (_ string, runErr error) {
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
@@ -277,6 +277,9 @@ func (s *Service) processNativeWeekly(ctx context.Context, after string) (_ stri
 		return after, err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockCollectorWork(ctx, tx); err != nil {
+		return after, err
+	}
 	policy, err := readMonitoringConfig(ctx, tx, false)
 	if err != nil || !policy.Enabled {
 		return after, err
@@ -302,9 +305,21 @@ func (s *Service) processNativeWeekly(ctx context.Context, after string) (_ stri
 	if err != nil {
 		return account, err
 	}
-	if err = tx.Commit(ctx); err != nil || job == nil {
+	if job == nil {
+		return account, tx.Commit(ctx)
+	}
+	claim, err := claimCollectorWork(ctx, tx, "estimate", account)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return account, nil
+	}
+	if err != nil {
 		return account, err
 	}
+	if err = tx.Commit(ctx); err != nil {
+		return account, err
+	}
+	defer s.releaseCollectorClaim(ctx, claim)
+	ctx = withCollectorClaim(ctx, claim)
 	started := time.Now().UTC()
 	defer func() {
 		var reason string
@@ -342,6 +357,9 @@ func (s *Service) saveNativeWeeklyWork(ctx context.Context, account string, job 
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockCollectorWork(ctx, tx); err != nil {
+		return err
+	}
 	policy, c, a, err := s.estimateEnvironment(ctx, tx, account)
 	if err != nil {
 		return err

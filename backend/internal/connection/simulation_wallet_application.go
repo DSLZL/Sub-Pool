@@ -142,23 +142,13 @@ func (s *Service) ReconcileWalletApplication(ctx context.Context, token, id stri
 		return WalletApplication{}, err
 	}
 	if weekly {
-		if c.reverificationRequired {
-			return WalletApplication{}, auth.ErrConflict
-		}
-		wallet := nativeWalletLockKey(*c.SourceID, out.Details.UpstreamUserID)
-		if err = lockWallet(ctx, tx, wallet); err != nil {
+		if err = checkWeeklyWalletReceiptScope(ctx, tx, c, out); err != nil {
 			return WalletApplication{}, err
 		}
-		var recorded bool
-		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM participant_bindings
-		 WHERE id=$1 AND participant_id=$2 AND source_id=$3 AND upstream_user_id::text=$4)`,
-			out.Details.Input.BindingID, out.ParticipantID, *c.SourceID, out.Details.UpstreamUserID).Scan(&recorded)
-		if err != nil {
+		if err = s.finish(ctx, tx, token, true); err != nil {
 			return WalletApplication{}, err
 		}
-		if !recorded {
-			return WalletApplication{}, auth.ErrConflict
-		}
+		return s.observeWeeklyIssuance(ctx, c, out, actor.ID, "", token)
 	} else {
 		p, err := readParticipant(ctx, tx, out.ParticipantID, c, false, false)
 		if err != nil {

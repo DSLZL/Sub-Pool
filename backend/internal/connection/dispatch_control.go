@@ -382,6 +382,9 @@ func (s *Service) executeDispatch(ctx context.Context, conn *pgxpool.Conn, token
 		return DispatchPause{}, err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockCollectorWork(ctx, tx); err != nil {
+		return DispatchPause{}, err
+	}
 	p, err := readDispatch(ctx, tx, intent.ID)
 	if err != nil {
 		return DispatchPause{}, err
@@ -527,6 +530,9 @@ func (s *Service) startDispatchRestore(ctx context.Context, conn *pgxpool.Conn, 
 		return DispatchPause{}, err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockCollectorWork(ctx, tx); err != nil {
+		return DispatchPause{}, err
+	}
 	if !worker {
 		if _, err = s.auth.AuthorizeAdminSession(ctx, tx, token); err != nil {
 			return DispatchPause{}, err
@@ -739,6 +745,9 @@ func (s *Service) recoverDispatchIntents(ctx context.Context, startup bool) erro
 				return e
 			}
 			defer tx.Rollback(ctx)
+			if e = lockCollectorWork(ctx, tx); e != nil {
+				return e
+			}
 			p, e := readDispatch(ctx, tx, item.id)
 			if e != nil {
 				return e

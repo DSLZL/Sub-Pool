@@ -58,7 +58,7 @@ func nativeFinancialCompatibleSnapshot(shape schema, data snapshot) (snapshot, e
 
 	upgraded := data
 	upgraded.SchemaFingerprint, upgraded.Migrations = shape.Fingerprint, shape.Migrations
-	upgraded.Excluded = excludedTables
+	upgraded.Excluded = archiveExclusions(shape)
 	if !older {
 		return upgraded, nil
 	}

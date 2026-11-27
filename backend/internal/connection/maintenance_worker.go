@@ -127,12 +127,15 @@ func finishMaintenance(ctx context.Context, tx pgx.Tx, p MaintenancePlan, state,
 }
 
 // The existing collector leader serializes local jobs; no maintenance path calls upstream.
-func (s *Service) processMaintenance(ctx context.Context, conn *pgxpool.Conn) (bool, error) {
-	tx, err := conn.Begin(ctx)
+func (s *Service) processMaintenance(ctx context.Context, db workerDatabase) (bool, error) {
+	tx, err := db.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockCollectorWork(ctx, tx); err != nil {
+		return false, err
+	}
 	p, err := scanMaintenance(tx.QueryRow(ctx, `SELECT `+maintenanceColumns+` FROM maintenance_plans WHERE state='queued' ORDER BY maintenance_plans.id LIMIT 1 FOR UPDATE SKIP LOCKED`))
 	if errors.Is(err, auth.ErrNotFound) {
 		return false, tx.Commit(ctx)
@@ -146,13 +149,16 @@ func (s *Service) processMaintenance(ctx context.Context, conn *pgxpool.Conn) (b
 	if err = tx.Commit(ctx); err != nil {
 		return false, err
 	}
-	err = s.executeMaintenance(ctx, conn, p.ID)
+	err = s.executeMaintenance(ctx, db, p.ID)
 	if auth.BackgroundAuthorityLost(err) {
-		tx, err = conn.Begin(ctx)
+		tx, err = db.Begin(ctx)
 		if err != nil {
 			return true, err
 		}
 		defer tx.Rollback(ctx)
+		if err = lockCollectorWork(ctx, tx); err != nil {
+			return true, err
+		}
 		p, err = scanMaintenance(tx.QueryRow(ctx, `SELECT `+maintenanceColumns+` FROM maintenance_plans WHERE id=$1 AND state='running' FOR UPDATE`, p.ID))
 		if errors.Is(err, auth.ErrNotFound) {
 			return true, nil
@@ -164,14 +170,17 @@ func (s *Service) processMaintenance(ctx context.Context, conn *pgxpool.Conn) (b
 	return true, err
 }
 
-func (s *Service) executeMaintenance(ctx context.Context, conn *pgxpool.Conn, id string) error {
+func (s *Service) executeMaintenance(ctx context.Context, db workerDatabase, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	tx, err := conn.Begin(ctx)
+	tx, err := db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockCollectorWork(ctx, tx); err != nil {
+		return err
+	}
 	var actor, revision string
 	if err = tx.QueryRow(ctx, `SELECT queued_actor_id,queued_actor_revision::text FROM maintenance_plans WHERE id=$1`, id).Scan(&actor, &revision); err != nil {
 		return err

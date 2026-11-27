@@ -38,6 +38,78 @@ func participantEdit(p Participant, c Configuration) ParticipantUpdate {
 	return ParticipantUpdate{ID: p.ID, Revision: p.Revision, ParticipantInput: ParticipantInput{SourceID: p.Binding.SourceID, ConnectionRevision: c.Revision, UpstreamID: p.Binding.UpstreamUserID, Name: p.Name, Contact: *p.Contact, Notes: *p.Notes, Enabled: p.Enabled}}
 }
 
+func TestParticipantNetworkReadsReleaseLocksAndRecheckVersions(t *testing.T) {
+	s, db, token := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	rebind, discover := make(chan struct{}), make(chan struct{})
+	releaseRebind, releaseDiscover := make(chan struct{}), make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/admin/users/21":
+			respond(w, nativeUserRow(21))
+		case "/api/v1/admin/users/22":
+			close(rebind)
+			select {
+			case <-releaseRebind:
+				respond(w, nativeUserRow(22))
+			case <-r.Context().Done():
+			}
+		case "/api/v1/admin/users":
+			close(discover)
+			select {
+			case <-releaseDiscover:
+				respond(w, map[string]any{"items": []any{nativeUserRow(21)}, "total": 1, "page": 1, "page_size": 100})
+			case <-r.Context().Done():
+			}
+		}
+	}))
+	defer upstream.Close()
+	defer cancel()
+	await := func(started <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("native user read did not start")
+		}
+		if active := db.Stat().AcquiredConns(); active != 0 {
+			t.Fatal("native user read retained database connections", active)
+		}
+	}
+	c := save(t, s, token, upstream.URL)
+	p := createParticipant(t, s, token, c, 21, "Member")
+	update := participantEdit(p, c)
+	update.UpstreamID = "22"
+	result := make(chan error, 1)
+	go func() { _, err := s.SaveParticipant(ctx, token, update); result <- err }()
+	await(rebind)
+	retain := participantEdit(p, c)
+	retain.Name = "New name"
+	saved, err := s.SaveParticipant(ctx, token, retain)
+	if err != nil || saved.Participant == nil || saved.Participant.Binding.ID != p.Binding.ID {
+		t.Fatal("concurrent participant update failed", err)
+	}
+	close(releaseRebind)
+	if err = <-result; !errors.Is(err, auth.ErrConflict) {
+		t.Fatal("old binding proof was accepted", err)
+	}
+	go func() {
+		view, err := s.DiscoverUsers(ctx, token, DiscoverInput{SourceID: *c.SourceID, Revision: c.Revision, Page: 1})
+		if len(view.Users) != 0 {
+			err = errors.New("stale source returned native users")
+		}
+		result <- err
+	}()
+	await(discover)
+	if _, err = s.Save(ctx, token, SaveInput{Revision: c.Revision, BaseURL: upstream.URL + "/", CredentialAction: "keep"}); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseDiscover)
+	if err = <-result; !errors.Is(err, auth.ErrConflict) {
+		t.Fatal("old discovery result was accepted", err)
+	}
+}
+
 func TestParticipantProjectionRequiresExplicitSafeNativeIdentity(t *testing.T) {
 	row := nativeUserRow(21)
 	body, _ := json.Marshal(row)

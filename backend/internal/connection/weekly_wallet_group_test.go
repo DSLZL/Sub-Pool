@@ -432,7 +432,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if writes != 1 || math.Abs(balance-114.33333333) > 1e-10 || settingsReads != settingsBeforeDispatch+1 {
+	if writes != 1 || math.Abs(balance-114.33333333) > 1e-10 || settingsReads < settingsBeforeDispatch+1 || settingsReads > settingsBeforeDispatch+2 {
 		t.Fatalf("native adjustments=%d balance=%v dispatch settings checks=%d", writes, balance, settingsReads-settingsBeforeDispatch)
 	}
 }

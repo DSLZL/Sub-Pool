@@ -192,6 +192,14 @@ func (s *Service) sendNativeWalletAdjustment(ctx context.Context, tx pgx.Tx, c s
 }
 
 func (s *Service) postNativeWalletAdjustment(ctx context.Context, tx pgx.Tx, c storedConfig, kind, secret, grantID string, out *WalletApplication, canSend func() (bool, error)) error {
+	sent, err := s.dispatchNativeWalletAdjustment(ctx, tx, c, kind, secret, grantID, out, canSend)
+	if sent {
+		s.observeNativeWalletApplication(ctx, c, out)
+	}
+	return err
+}
+
+func (s *Service) dispatchNativeWalletAdjustment(ctx context.Context, tx pgx.Tx, c storedConfig, kind, secret, grantID string, out *WalletApplication, canSend func() (bool, error)) (bool, error) {
 	amount, operation := out.Details.Input.NativeDelta, "add"
 	if strings.HasPrefix(amount, "-") {
 		operation, amount = "subtract", strings.TrimPrefix(amount, "-")
@@ -203,22 +211,24 @@ func (s *Service) postNativeWalletAdjustment(ctx context.Context, tx pgx.Tx, c s
 		Notes     string      `json:"notes"`
 	}{json.Number(amount), operation, key})
 	if err != nil {
-		return err
+		return false, err
 	}
 	reason, err := s.checkWriteDispatch(ctx, tx, c, writeWallet, grantID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if reason != "" {
 		out.Reason = reason
-		return nil
+		return false, nil
 	}
 	if ready, err := canSend(); err != nil || !ready {
-		return err
+		return false, err
 	}
-	_, _ = s.upstream.requestWithKey(ctx, http.MethodPost, c.BaseURL, "/api/v1/admin/users/"+out.Details.UpstreamUserID+"/balance", kind, secret, "wallet.write", body, true, key)
-	s.observeNativeWalletApplication(ctx, c, out)
-	return nil
+	_, check := s.upstream.requestWithKey(ctx, http.MethodPost, c.BaseURL, "/api/v1/admin/users/"+out.Details.UpstreamUserID+"/balance", kind, secret, "wallet.write", body, true, key)
+	if !check.attempted {
+		out.Reason = check.Reason
+	}
+	return check.attempted, nil
 }
 
 func (s *Service) executeNativeWalletApplication(ctx context.Context, conn *pgxpool.Conn, token, grantID string, out WalletApplication) (WalletApplication, error) {

@@ -68,6 +68,21 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 	frozen := 0
 	var ledger []map[string]any
 	var walletReadStarted, allowWalletRead chan struct{}
+	var writeStarted, allowWrite, ledgerStarted, allowLedger chan struct{}
+	var interruptDispatch context.CancelFunc
+	waitRead := func(r *http.Request, started *chan struct{}, release chan struct{}) bool {
+		if *started == nil {
+			return true
+		}
+		close(*started)
+		*started = nil
+		select {
+		case <-release:
+			return true
+		case <-r.Context().Done():
+			return false
+		}
+	}
 	var firstWriteOwnerRevision string
 	share, cost := "100", json.Number("2.4")
 	if manual {
@@ -114,10 +129,8 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 			}
 			respond(w, map[string]any{"items": items, "total": total, "page": 1, "page_size": size})
 		case "/api/v1/admin/users/21":
-			if walletReadStarted != nil {
-				close(walletReadStarted)
-				walletReadStarted = nil
-				<-allowWalletRead
+			if !waitRead(r, &walletReadStarted, allowWalletRead) {
+				return
 			}
 			row := nativeUserRow(21)
 			row["frozen_balance"] = frozen
@@ -150,9 +163,18 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 					t.Error("cannot identify the owner at dispatch", err)
 				}
 			}
+			if !waitRead(r, &writeStarted, allowWrite) {
+				return
+			}
 			balance += delta
 			writes++
 			ledger = append([]map[string]any{{"id": writes, "notes": in.Notes, "type": "admin_balance", "status": "used", "used_by": 21, "value": delta}}, ledger...)
+			if interruptDispatch != nil {
+				interruptDispatch()
+				interruptDispatch = nil
+				<-r.Context().Done()
+				return
+			}
 			// The operation succeeds even though its transport acknowledgement is lost.
 			if hideProof {
 				http.Error(w, "ack lost", 502)
@@ -160,6 +182,9 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 			}
 			respond(w, map[string]int{"id": 21})
 		case "/api/v1/admin/users/21/balance-history":
+			if !waitRead(r, &ledgerStarted, allowLedger) {
+				return
+			}
 			items := ledger
 			if items == nil || hideProof {
 				items = []map[string]any{}
@@ -384,29 +409,88 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 			t.Fatal("profile update paused issuance", got.State)
 		}
 
+		await := func(started <-chan struct{}, request string) {
+			t.Helper()
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("issuance did not reach", request)
+			}
+		}
 		started, release := make(chan struct{}), make(chan struct{})
 		mu.Lock()
 		walletReadStarted, allowWalletRead = started, release
 		mu.Unlock()
-		var released sync.Once
-		unblock := func() { released.Do(func() { close(release) }) }
+		unblock := sync.OnceFunc(func() { close(release) })
 		defer unblock()
 		done := make(chan error, 1)
 		go func() { done <- s.runWeeklyWallet(ctx, pool.PoolID, member.ID) }()
-		select {
-		case <-started:
-		case err := <-done:
-			t.Fatal("issuance finished before the intent wallet read", err)
-		case <-time.After(5 * time.Second):
-			t.Fatal("issuance did not reach the intent wallet read")
+		await(started, "preflight GET before revocation")
+		if active := db.Stat().AcquiredConns(); active != 0 {
+			t.Fatal("preflight held database connections", active)
 		}
-		changed := make(chan error, 1)
-		go func() { changed <- s.auth.ChangePassword(ctx, token, recoveredPassword, changedPassword) }()
-		awaitMaintenanceLock(t, db, "auth_users")
+		exec(t, db, `UPDATE auth_users SET must_change_password=true WHERE id=$1`, owner.User.ID)
 		unblock()
-		if err = <-changed; err != nil {
+		if err = <-done; err != nil {
 			t.Fatal(err)
 		}
+		mu.Lock()
+		actualWrites = writes
+		mu.Unlock()
+		if actualWrites != 0 {
+			t.Fatal("preflight dispatched after revocation", actualWrites)
+		}
+		exec(t, db, `UPDATE auth_users SET must_change_password=false WHERE id=$1`, owner.User.ID)
+
+		readStart, readRelease := make(chan struct{}), make(chan struct{})
+		postStart, postRelease := make(chan struct{}), make(chan struct{})
+		historyStart, historyRelease := make(chan struct{}), make(chan struct{})
+		releaseRead := sync.OnceFunc(func() { close(readRelease) })
+		releasePost := sync.OnceFunc(func() { close(postRelease) })
+		releaseHistory := sync.OnceFunc(func() { close(historyRelease) })
+		defer releaseRead()
+		defer releasePost()
+		defer releaseHistory()
+		mu.Lock()
+		walletReadStarted, allowWalletRead = readStart, readRelease
+		writeStarted, allowWrite = postStart, postRelease
+		ledgerStarted, allowLedger = historyStart, historyRelease
+		mu.Unlock()
+		go func() { done <- s.runWeeklyWallet(ctx, pool.PoolID, member.ID) }()
+		await(readStart, "preflight GET before password change")
+		changed := make(chan error, 1)
+		go func() { changed <- s.auth.ChangePassword(ctx, token, recoveredPassword, changedPassword) }()
+		select {
+		case err = <-changed:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("password change waited for the wallet preflight GET")
+		}
+		releaseRead()
+		await(postStart, "actual balance POST")
+		revoked := make(chan error, 1)
+		go func() {
+			_, err := db.Exec(ctx, `UPDATE auth_users SET must_change_password=true WHERE id=$1`, owner.User.ID)
+			revoked <- err
+		}()
+		observePoolWait(t, db, "%UPDATE auth_users SET must_change_password=true%")
+		releasePost()
+		await(historyStart, "ledger receipt GET")
+		select {
+		case err = <-revoked:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("revocation still waited for the ledger GET")
+		}
+		if active := db.Stat().AcquiredConns(); active != 0 {
+			t.Fatal("ledger receipt held database connections", active)
+		}
+		exec(t, db, `UPDATE auth_users SET must_change_password=false WHERE id=$1`, owner.User.ID)
+		releaseHistory()
 		if err = <-done; err != nil {
 			t.Fatal(err)
 		}
@@ -510,7 +594,29 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 		 work=work-'wallet_capacity' WHERE id=$1`, estimateID)
 		assertReference(3, "24", "unstable_estimate", start.Add(3*time.Hour))
 		exec(t, db, `UPDATE native_weekly_estimates SET work=$2 WHERE id=$1`, estimateID, qualified)
-		ref, err := s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
+		started, release := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		mu.Lock()
+		walletReadStarted, allowWalletRead = started, release
+		mu.Unlock()
+		var ref WeeklyWalletRecommendation
+		result := make(chan error, 1)
+		go func() {
+			var err error
+			ref, err = s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
+			result <- err
+		}()
+		select {
+		case <-started:
+			if active := db.Stat().AcquiredConns(); active != 0 {
+				t.Fatal("recommendation held database connections during its balance read", active)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("recommendation did not request wallet fields")
+		}
+		unblock()
+		err := <-result
 		if err != nil || ref.Proposal == nil || ref.Proposal.Issuance == nil || !equalStringPtr(ref.Proposal.Issuance.Contributions[0].EstimateID, &estimateID) {
 			t.Fatalf("independently trusted actual costs did not qualify: %+v %v", ref, err)
 		}
@@ -593,6 +699,22 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 			t.Fatal("repeat request bypassed an uncertain settlement", err)
 		}
 	} else {
+		dispatch, abort := context.WithCancel(ctx)
+		mu.Lock()
+		interruptDispatch = abort
+		mu.Unlock()
+		err := s.runWeeklyWallet(dispatch, pool.PoolID, member.ID)
+		abort()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal("interrupted POST did not stop receipt publication", err)
+		}
+		if last := status().Issuances[0]; last.State != "pending" || last.ApplicationID == nil {
+			t.Fatal("interrupted POST lost its committed intent", last)
+		}
+		s, err = New(db, s.auth, bytes.Repeat([]byte{7}, 32), true)
+		if err != nil {
+			t.Fatal(err)
+		}
 		step()
 	}
 	now = status()

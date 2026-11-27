@@ -181,7 +181,7 @@ func rowFields(body json.RawMessage, columns []string) bool {
 }
 
 func capture(ctx context.Context, tx pgx.Tx, shape schema, includeSecrets bool) (snapshot, error) {
-	data := snapshot{Format: fileFormat, IncludeSecrets: includeSecrets, SchemaFingerprint: shape.Fingerprint, Migrations: shape.Migrations, Excluded: append([]string{}, excludedTables...), Tables: []tableData{}, Sequences: []sequenceNext{}}
+	data := snapshot{Format: fileFormat, IncludeSecrets: includeSecrets, SchemaFingerprint: shape.Fingerprint, Migrations: shape.Migrations, Excluded: append([]string{}, archiveExclusions(shape)...), Tables: []tableData{}, Sequences: []sequenceNext{}}
 	if _, err := tx.Exec(ctx, `SET LOCAL TIME ZONE 'UTC'`); err != nil {
 		return data, err
 	}

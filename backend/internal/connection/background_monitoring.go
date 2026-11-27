@@ -68,8 +68,22 @@ func (s *Service) recordBackgroundAttempt(ctx context.Context, task string, c st
 	}
 	write, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
 	defer cancel()
-	_, err = s.pool.Exec(write, `UPDATE monitoring_worker SET background_results=jsonb_set(background_results,ARRAY[$1::text],
-		jsonb_build_object('source_id',$2::text,'connection_revision',$3::text,'last_run_at',$4::timestamptz,
+	tx, err := s.pool.Begin(write)
+	if err != nil {
+		telemetry.Error(ctx, "background_status", err)
+		return
+	}
+	defer tx.Rollback(write)
+	if err = lockCollectorGeneration(write, tx); err != nil {
+		if !errors.Is(err, errCollectorSuperseded) {
+			telemetry.Error(ctx, "background_status", err)
+		}
+		return
+	}
+	_, err = tx.Exec(write, `UPDATE monitoring_worker SET background_results=jsonb_set(background_results,ARRAY[$1::text],
+		jsonb_build_object('source_id',$2::text,'connection_revision',$3::text,'last_run_at',GREATEST($4::timestamptz,
+			CASE WHEN background_results #>> ARRAY[$1,'source_id']=$2 AND background_results #>> ARRAY[$1,'connection_revision']=$3
+				THEN (background_results #>> ARRAY[$1,'last_run_at'])::timestamptz END),
 		'last_error',CASE
 			WHEN $5::text<>'' THEN jsonb_build_object('at',clock_timestamp(),'code',$5)
 			WHEN background_results #>> ARRAY[$1,'source_id']=$2 AND background_results #>> ARRAY[$1,'connection_revision']=$3
@@ -77,6 +91,9 @@ func (s *Service) recordBackgroundAttempt(ctx context.Context, task string, c st
 			ELSE NULL END))
 		WHERE singleton AND EXISTS(SELECT 1 FROM connection_config WHERE singleton AND source_id=$2 AND revision::text=$3)`,
 		task, *c.SourceID, c.Revision, started, reason)
+	if err == nil {
+		err = tx.Commit(write)
+	}
 	if err != nil {
 		telemetry.Error(ctx, "background_status", err)
 	}

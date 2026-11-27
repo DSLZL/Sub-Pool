@@ -86,12 +86,25 @@ func durationSetting(name string, fallback time.Duration) (time.Duration, error)
 	return duration, nil
 }
 
+func positiveSetting(name string, fallback int) (int, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	number, err := strconv.ParseInt(value, 10, 32)
+	if err != nil || number <= 0 {
+		return 0, errors.New(name + " must be a positive integer")
+	}
+	return int(number), nil
+}
+
 func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
 	usesPassword := len(args) == 2 && (args[0] == "bootstrap" || args[0] == "reset-password")
 	if !usesPassword && !(len(args) == 1 && (args[0] == "serve" || args[0] == "migrate")) {
 		return errors.New("usage: sub-pool serve | migrate | bootstrap <username> | reset-password <username> (password on stdin)")
 	}
 	var readTimeout, connectTimeout, backupTimeout time.Duration
+	var upstreamMaximum, upstreamRate int
 	backupMaxBytes := backups.DefaultMaxBytes
 	var upstreamWritesDisabled bool
 	if args[0] == "serve" {
@@ -108,6 +121,12 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 		}
 		if err == nil {
 			backupTimeout, err = durationSetting("SUB_POOL_BACKUP_TIMEOUT", 10*time.Minute)
+		}
+		if err == nil {
+			upstreamMaximum, err = positiveSetting("SUB_POOL_UPSTREAM_MAX_IN_FLIGHT", 4)
+		}
+		if err == nil {
+			upstreamRate, err = positiveSetting("SUB_POOL_UPSTREAM_REQUESTS_PER_SECOND", 10)
 		}
 		if err != nil {
 			telemetry.Log(ctx, slog.LevelError, err.Error())
@@ -213,6 +232,14 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 	register("/api/v1/backups/", &backups.Handler{Service: recovery, Boundary: handler})
 	connections.Runtime = runtimeGate
 	connections.UpstreamWritesDisabled = upstreamWritesDisabled
+	admitCtx, cancelAdmission := context.WithTimeout(ctx, 5*time.Second)
+	closeAdmission, err := connections.EnableUpstreamLimits(admitCtx, pools.workers, runtimeGate.Name(), upstreamMaximum, upstreamRate)
+	cancelAdmission()
+	if err != nil {
+		telemetry.Error(ctx, "upstream_budget_start", err)
+		return errors.New("upstream admission unavailable")
+	}
+	defer closeAdmission()
 	mail.Financial = connections
 	mail.Runtime = runtimeGate
 	workerAuth := auth.New(pools.workers)

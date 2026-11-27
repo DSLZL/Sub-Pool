@@ -655,6 +655,9 @@ func (s *Service) recoverPricingIntents(ctx context.Context) error {
 				return e
 			}
 			defer tx.Rollback(ctx)
+			if e = lockCollectorWork(ctx, tx); e != nil {
+				return e
+			}
 			p, e := readPricingOperation(ctx, tx, candidate.id)
 			if e != nil || p.State != "applying" && p.State != "reverting" {
 				return e

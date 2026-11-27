@@ -10,12 +10,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
 )
 
-func (s *Service) processUsageDay(ctx context.Context, leader *pgxpool.Conn) (_ bool, runErr error) {
+func (s *Service) processUsageDay(ctx context.Context, db workerDatabase) (_ bool, runErr error) {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	release, err := s.Runtime.Enter(ctx)
@@ -23,13 +22,15 @@ func (s *Service) processUsageDay(ctx context.Context, leader *pgxpool.Conn) (_ 
 		return false, err
 	}
 	defer release()
-	job, config, account, policy, err := s.nextUsageDay(ctx, leader)
+	job, config, account, policy, err := s.nextUsageDay(ctx, db)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
+	defer s.releaseCollectorClaim(ctx, job.claim)
+	ctx = withCollectorClaim(ctx, job.claim)
 	started := time.Now().UTC()
 	var reason string
 	defer func() { s.recordBackgroundAttempt(ctx, backgroundUsage, config, started, reason, runErr) }()
@@ -39,7 +40,7 @@ func (s *Service) processUsageDay(ctx context.Context, leader *pgxpool.Conn) (_ 
 	}
 	rebind := job.connection != config.Revision || !bytes.Equal(job.fingerprint, account.fingerprint)
 	now := time.Now().UTC()
-	read, stop := context.WithTimeout(ctx, 7*time.Second)
+	read, stop := context.WithTimeout(allowUpstreamWait(ctx), 7*time.Second)
 	batch, err := s.scanUsageDayBatch(read, job, config, account, kind, secret, time.Duration(policy.UsageIntervalSeconds)*time.Second, now, rebind)
 	stop()
 	if err != nil {
@@ -48,16 +49,19 @@ func (s *Service) processUsageDay(ctx context.Context, leader *pgxpool.Conn) (_ 
 	if batch.read.State != "available" && batch.read.Reason == batch.reason {
 		reason = batch.reason
 	}
-	return true, s.saveUsageDayBatch(ctx, leader, job, config, account, batch, rebind, now)
+	return true, s.saveUsageDayBatch(ctx, db, job, config, account, batch, rebind, now)
 }
 
-func (s *Service) saveUsageDayBatch(ctx context.Context, leader *pgxpool.Conn, job usageDayJob, expected storedConfig, prior storedAccount,
+func (s *Service) saveUsageDayBatch(ctx context.Context, db workerDatabase, job usageDayJob, expected storedConfig, prior storedAccount,
 	batch usageDayBatch, rebind bool, started time.Time) error {
-	tx, err := leader.Begin(ctx)
+	tx, err := db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockCollectorWork(withCollectorClaim(ctx, job.claim), tx); err != nil {
+		return err
+	}
 	policy, err := readMonitoringConfig(ctx, tx, false)
 	if err != nil {
 		return err

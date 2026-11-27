@@ -37,7 +37,7 @@ func (s *Service) sampleNativeWalletNotification(ctx context.Context, c storedCo
 		return err
 	}
 	read := newWalletRead(c, p)
-	network, stopRead := context.WithTimeout(ctx, 3*time.Second)
+	network, stopRead := context.WithTimeout(allowUpstreamWait(ctx), 3*time.Second)
 	read.FieldAuthority = s.nativeWalletAuthority(network, c, p, kind, secret)
 	if read.FieldAuthority.State == "available" {
 		s.readNativeWalletProfile(network, c, p, kind, secret, &read)
@@ -81,6 +81,9 @@ func (s *Service) nextNativeWalletNotification(ctx context.Context, after string
 		return storedConfig{}, member, "", notifications.Preferences{}, err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockCollectorWork(ctx, tx); err != nil {
+		return storedConfig{}, member, "", notifications.Preferences{}, err
+	}
 	policy, err := readMonitoringConfig(ctx, tx, false)
 	if err != nil || !policy.Enabled {
 		return storedConfig{}, member, "", notifications.Preferences{}, err
@@ -116,6 +119,9 @@ func (s *Service) saveNativeWalletFinancialSample(ctx context.Context, read Wall
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockCollectorWork(ctx, tx); err != nil {
+		return err
+	}
 	if err = lockWallet(ctx, tx, read.ParticipantID); err != nil {
 		return err
 	}

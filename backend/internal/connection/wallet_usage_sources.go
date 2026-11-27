@@ -65,15 +65,15 @@ func walletUsagePage(body json.RawMessage, page int, user string, lastID int64) 
 	return data, accounts, lastID, true
 }
 
-func (s *Service) walletUsageSources(ctx, network context.Context, tx pgx.Tx, token string, c storedConfig, p Participant, kind, secret string) (*WalletUsageSources, error) {
+func (s *Service) walletUsageSources(ctx, network context.Context, token string, expected WalletExpected, c storedConfig, p Participant, kind, secret string) (*WalletUsageSources, []int64, error) {
 	out := &WalletUsageSources{StartedAt: time.Now().UTC(), State: "failed", ScannedCount: "0", Accounts: []WalletUsageSource{}, Limitations: []string{
 		"RETENTION_UNVERIFIED", "OFFSET_SNAPSHOT_UNVERIFIED", "WALLET_DEDUCTION_UNVERIFIED", "FULL_WALLET_OWNERSHIP_UNVERIFIED",
 	}}
 	query := url.Values{"user_id": {p.Binding.UpstreamUserID}, "page_size": {strconv.Itoa(usagePageSize)}, "exact_total": {"true"}, "sort_by": {"id"}, "sort_order": {"asc"}}
 	seen, scanned, lastID := map[string]bool{}, 0, int64(0)
 	for page := 1; page <= usageMaxPages; page++ {
-		if _, err := s.auth.AuthorizeAdmin(ctx, tx, token); err != nil {
-			return nil, err
+		if err := s.checkWalletReadAccess(ctx, token, expected); err != nil {
+			return nil, nil, err
 		}
 		query.Set("page", strconv.Itoa(page))
 		body, check := s.upstream.get(network, c.BaseURL, "/api/v1/admin/usage?"+query.Encode(), kind, secret, "usage.read", true)
@@ -117,25 +117,29 @@ func (s *Service) walletUsageSources(ctx, network context.Context, tx pgx.Tx, to
 		ids = append(ids, n)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return out, ids, nil
+}
+
+func resolveWalletUsageAccounts(ctx context.Context, tx pgx.Tx, sourceID string, out *WalletUsageSources, ids []int64) error {
 	managed := map[string]string{}
 	if len(ids) != 0 {
 		// Record membership at this observation; never acquire account locks after the participant lock.
-		rows, err := tx.Query(ctx, `SELECT id,upstream_id::text FROM managed_accounts WHERE source_id=$1 AND upstream_id=ANY($2::bigint[])`, p.Binding.SourceID, ids)
+		rows, err := tx.Query(ctx, `SELECT id,upstream_id::text FROM managed_accounts WHERE source_id=$1 AND upstream_id=ANY($2::bigint[])`, sourceID, ids)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for rows.Next() {
 			var id, upstream string
 			if err = rows.Scan(&id, &upstream); err != nil {
 				rows.Close()
-				return nil, err
+				return err
 			}
 			managed[upstream] = id
 		}
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
 	for _, id := range ids {
@@ -145,5 +149,5 @@ func (s *Service) walletUsageSources(ctx, network context.Context, tx pgx.Tx, to
 		}
 		out.Accounts = append(out.Accounts, source)
 	}
-	return out, nil
+	return nil
 }

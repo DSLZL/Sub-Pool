@@ -52,7 +52,7 @@ func captureStream(ctx context.Context, tx pgx.Tx, shape schema, scope string, s
 	footer := streamFooter{
 		Manifest: Manifest{
 			Format: streamFormat, Scope: scope, IncludeSecrets: secrets, SchemaFingerprint: shape.Fingerprint,
-			Tables: []TableCount{}, Excluded: excludedTables,
+			Tables: []TableCount{}, Excluded: archiveExclusions(shape),
 		},
 		Migrations: shape.Migrations, Sequences: []sequenceNext{}, Pending: []string{},
 	}
@@ -220,7 +220,7 @@ func (s *Service) loadStreamCandidate(ctx context.Context, tx pgx.Tx, shape sche
 		return footer, ErrInvalid
 	}
 	sourceShape := shape
-	for _, previous := range []func(schema) (schema, error){schemaBeforeBackgroundMonitoring, schemaBeforeBackgroundAuthority, schemaBeforeWeeklyIssuance, schemaBeforeSourceExpiry} {
+	for _, previous := range []func(schema) (schema, error){schemaBeforeBackgroundWorkers, schemaBeforeBackgroundMonitoring, schemaBeforeBackgroundAuthority, schemaBeforeWeeklyIssuance, schemaBeforeSourceExpiry} {
 		if meta.SchemaFingerprint == sourceShape.Fingerprint && reflect.DeepEqual(meta.Migrations, sourceShape.Migrations) {
 			break
 		}
@@ -264,7 +264,7 @@ func (s *Service) loadStreamCandidate(ctx context.Context, tx pgx.Tx, shape sche
 	}
 	m := footer.Manifest
 	if m.Format != streamFormat || m.Scope != decoder.scope || m.SchemaFingerprint != meta.SchemaFingerprint ||
-		!reflect.DeepEqual(footer.Migrations, meta.Migrations) || !reflect.DeepEqual(m.Excluded, excludedTables) ||
+		!reflect.DeepEqual(footer.Migrations, meta.Migrations) || !reflect.DeepEqual(m.Excluded, archiveExclusions(sourceShape)) ||
 		m.Rows != strconv.FormatInt(total, 10) || !reflect.DeepEqual(m.Tables, counts) ||
 		m.SourceCutoff.Location() != time.UTC || m.SourceCutoff.Year() < 1970 || m.SourceCutoff.Year() > 9998 ||
 		footer.BodySHA256 != fmt.Sprintf("%x", digest.Sum(nil)) || footer.Pending == nil ||

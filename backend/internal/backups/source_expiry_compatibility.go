@@ -10,6 +10,24 @@ import (
 
 const sourceExpiryMigration = "migrations/038_source_block_expiry.sql"
 const backgroundMonitoringMigration = "migrations/041_background_monitoring.sql"
+const backgroundWorkersMigration = "migrations/042_background_workers.sql"
+
+func schemaBeforeBackgroundWorkers(shape schema) (schema, error) {
+	previous := shape
+	previous.Migrations = maps.Clone(shape.Migrations)
+	delete(previous.Migrations, backgroundWorkersMigration)
+	previous.Tables = maps.Clone(shape.Tables)
+	delete(previous.Tables, "background_work_claims")
+	delete(previous.Tables, "upstream_request_budgets")
+	body, err := json.Marshal(slices.SortedFunc(maps.Values(previous.Tables), func(a, b tableSchema) int {
+		return strings.Compare(a.Name, b.Name)
+	}))
+	if err != nil {
+		return schema{}, err
+	}
+	previous.Fingerprint = hash(body)
+	return previous, nil
+}
 
 func schemaBeforeBackgroundMonitoring(shape schema) (schema, error) {
 	// Excluded rows still contribute their table descriptors to the archive fingerprint.
@@ -74,6 +92,18 @@ func schemaBeforeSourceExpiry(shape schema) (schema, error) {
 func compatibleSnapshot(shape schema, data snapshot) (snapshot, error) {
 	if data.SchemaFingerprint == shape.Fingerprint && reflect.DeepEqual(data.Migrations, shape.Migrations) {
 		return data, nil
+	}
+	if _, present := shape.Migrations[backgroundWorkersMigration]; present {
+		previous, err := schemaBeforeBackgroundWorkers(shape)
+		if err != nil {
+			return snapshot{}, err
+		}
+		upgraded, err := compatibleSnapshot(previous, data)
+		if err != nil || !reflect.DeepEqual(upgraded.Migrations, previous.Migrations) || !reflect.DeepEqual(upgraded.Excluded, archiveExclusions(previous)) {
+			return snapshot{}, ErrSchema
+		}
+		upgraded.SchemaFingerprint, upgraded.Migrations, upgraded.Excluded = shape.Fingerprint, shape.Migrations, archiveExclusions(shape)
+		return upgraded, nil
 	}
 	if _, present := shape.Migrations[backgroundMonitoringMigration]; present {
 		previous, err := schemaBeforeBackgroundMonitoring(shape)

@@ -14,7 +14,16 @@ import (
 
 // Runtime identities and target-local recovery material never travel in a business archive.
 var legacyExcludedTables = []string{"auth_sessions", "backup_archives", "monitoring_worker", "restore_plans"}
-var excludedTables = []string{"auth_sessions", "backup_archives", "backup_blob_chunks", "backup_blobs", "monitoring_worker", "restore_plans"}
+var beforeWorkerExclusions = []string{"auth_sessions", "backup_archives", "backup_blob_chunks", "backup_blobs", "monitoring_worker", "restore_plans"}
+var excludedTables = []string{"auth_sessions", "background_work_claims", "backup_archives", "backup_blob_chunks", "backup_blobs", "monitoring_worker", "restore_plans", "upstream_request_budgets"}
+
+func archiveExclusions(shape schema) []string {
+	if _, current := shape.Migrations[backgroundWorkersMigration]; current {
+		return excludedTables
+	}
+	return beforeWorkerExclusions
+}
+
 var singletonTables = []string{"connection_config", "monitoring_config", "notification_config", "security_config", "system_settings", "wallet_automation"}
 var businessTables = []string{
 	"account_events", "announcement_reads", "auth_api_keys", "auth_events", "auth_login_limits", "auth_users",
@@ -79,12 +88,16 @@ func columnSQL(columns []string) string {
 }
 
 func readSchema(ctx context.Context, tx pgx.Tx) (schema, error) {
-	s := schema{Tables: map[string]tableSchema{}}
-	if err := tx.QueryRow(ctx, `SELECT current_schema()`).Scan(&s.Namespace); err != nil {
-		return s, err
-	}
 	expected, err := database.MigrationManifest()
 	if err != nil {
+		return schema{}, err
+	}
+	return readSchemaWithManifest(ctx, tx, expected)
+}
+
+func readSchemaWithManifest(ctx context.Context, tx pgx.Tx, expected map[string]string) (schema, error) {
+	s := schema{Tables: map[string]tableSchema{}}
+	if err := tx.QueryRow(ctx, `SELECT current_schema()`).Scan(&s.Namespace); err != nil {
 		return s, err
 	}
 	rows, err := tx.Query(ctx, `SELECT name,digest FROM schema_migrations ORDER BY name`)
@@ -128,7 +141,7 @@ func readSchema(ctx context.Context, tx pgx.Tx) (schema, error) {
 	if err != nil {
 		return s, err
 	}
-	want := append(append(append([]string{}, businessTables...), excludedTables...), "schema_migrations")
+	want := append(append(append([]string{}, businessTables...), archiveExclusions(s)...), "schema_migrations")
 	sort.Strings(want)
 	if !reflect.DeepEqual(actual, want) {
 		return s, ErrSchema
@@ -230,7 +243,7 @@ func readSchema(ctx context.Context, tx pgx.Tx) (schema, error) {
 }
 
 func validateRows(ctx context.Context, tx pgx.Tx, shape schema, data snapshot) error {
-	if data.Format != fileFormat || data.SchemaFingerprint != shape.Fingerprint || !reflect.DeepEqual(data.Migrations, shape.Migrations) || !reflect.DeepEqual(data.Excluded, excludedTables) || len(data.Tables) != len(businessTables) {
+	if data.Format != fileFormat || data.SchemaFingerprint != shape.Fingerprint || !reflect.DeepEqual(data.Migrations, shape.Migrations) || !reflect.DeepEqual(data.Excluded, archiveExclusions(shape)) || len(data.Tables) != len(businessTables) {
 		return ErrSchema
 	}
 	for i, name := range businessTables {

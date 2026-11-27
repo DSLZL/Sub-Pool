@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -72,16 +73,25 @@ func (s *Service) RunCollector(ctx context.Context) {
 }
 
 func (s *Service) collectorLeader(ctx context.Context, conn *pgxpool.Conn) error {
+	generation, err := newAttemptID()
+	if err != nil {
+		return err
+	}
 	release, err := s.Runtime.Enter(ctx)
 	if err != nil {
 		return err
 	}
-	err = telemetry.RunStep(ctx, "collection_recovery", func() error { return recoverCollections(ctx, conn) })
+	err = startCollectorGeneration(ctx, conn, generation)
 	if err == nil {
-		err = telemetry.RunStep(ctx, "dispatch_recovery", func() error { return s.recoverDispatchIntents(ctx, true) })
-	}
-	if err == nil {
-		err = telemetry.RunStep(ctx, "pricing_recovery", func() error { return s.recoverPricingIntents(ctx) })
+		defer func() {
+			s.Heartbeat.Clear()
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+			if err := stopCollectorGeneration(cleanup, conn, generation); err != nil {
+				telemetry.Error(cleanup, "collector_generation_stop", err)
+			}
+		}()
+		err = telemetry.RunStep(ctx, "collection_recovery", func() error { return recoverCollections(ctx, conn) })
 	}
 	if err == nil {
 		err = telemetry.RunStep(ctx, "maintenance_recovery", func() error { return recoverMaintenance(ctx, conn) })
@@ -90,79 +100,120 @@ func (s *Service) collectorLeader(ctx context.Context, conn *pgxpool.Conn) error
 	if err != nil {
 		return err
 	}
-	nativeWalletAfter, weeklyAfter, allocationAfter := "", "", ""
-	var walletNext, weeklyNext, allocationNext time.Time
-	var walletErr, weeklyErr, allocationErr error
-	var groupUsageAfter string
+	ctx, cancel := context.WithCancel(context.WithValue(ctx, collectorGenerationKey{}, generation))
+	var workers sync.WaitGroup
+	defer func() {
+		cancel()
+		workers.Wait()
+	}()
+	start := func(count int, name string, run func(context.Context) (bool, error)) {
+		for range count {
+			workers.Go(func() {
+				for ctx.Err() == nil {
+					worked, err := telemetry.RunJob(ctx, name, func() (bool, error) { return run(ctx) })
+					if errors.Is(err, errCollectorSuperseded) {
+						cancel()
+						return
+					}
+					if (!worked || err != nil) && !collectorPause(ctx) {
+						return
+					}
+				}
+			})
+		}
+	}
+	start(2, "collection", s.collectQuota)
+	start(2, "usage_day", func(ctx context.Context) (bool, error) { return s.processUsageDay(ctx, s.pool) })
+
+	var estimateAfter, issuanceAfter, groupUsageAfter, walletAfter string
+	start(1, "native_weekly_estimates", func(ctx context.Context) (bool, error) {
+		var err error
+		estimateAfter, err = s.processNativeWeekly(ctx, estimateAfter)
+		return false, err
+	})
+	start(1, "weekly_wallet", func(ctx context.Context) (bool, error) {
+		var err error
+		groupUsageAfter, err = s.processWeeklyWalletUsage(ctx, groupUsageAfter)
+		if err == nil {
+			issuanceAfter, err = s.processWeeklyWallet(ctx, issuanceAfter)
+		}
+		return false, err
+	})
+	start(1, "wallet_recommendations", func(ctx context.Context) (bool, error) {
+		var err error
+		walletAfter, err = s.processNativeWalletNotifications(ctx, walletAfter)
+		return false, err
+	})
+	recoverDispatch := true
+	start(1, "collector_administration", func(ctx context.Context) (bool, error) {
+		var err error
+		worked, err := s.collectorAdministration(ctx, recoverDispatch)
+		if err == nil {
+			recoverDispatch = false
+		}
+		return worked, err
+	})
 	for ctx.Err() == nil {
-		processed, err := s.collectorCycle(ctx, conn)
+		step, stop := context.WithTimeout(ctx, 6*time.Second)
+		err := s.collectorCycle(step, conn)
+		stop()
 		if err != nil {
 			return err
 		}
-		if !time.Now().Before(allocationNext) {
-			groupUsageAfter, allocationErr = s.processWeeklyWalletUsage(ctx, groupUsageAfter)
-			done := telemetry.StartTask(ctx, "weekly_wallet")
-			if allocationErr == nil {
-				allocationAfter, allocationErr = s.processWeeklyWallet(ctx, allocationAfter)
-			}
-			done(allocationErr, "")
-			allocationNext = time.Now().Add(2 * time.Second)
-		}
-		if !time.Now().Before(walletNext) {
-			done := telemetry.StartTask(ctx, "wallet_recommendations")
-			nativeWalletAfter, walletErr = s.processNativeWalletNotifications(ctx, nativeWalletAfter)
-			done(walletErr, "")
-			walletNext = time.Now().Add(2 * time.Second)
-		}
-		if !time.Now().Before(weeklyNext) {
-			done := telemetry.StartTask(ctx, "native_weekly_estimates")
-			weeklyAfter, weeklyErr = s.processNativeWeekly(ctx, weeklyAfter)
-			done(weeklyErr, "")
-			weeklyNext = time.Now().Add(2 * time.Second)
-		}
-		var usageProcessed bool
-		usageErr := telemetry.RunStep(ctx, "usage_day", func() error {
-			var err error
-			usageProcessed, err = s.processUsageDay(ctx, conn)
-			return err
-		})
-		processed = processed || usageProcessed
-		if walletErr != nil || weeklyErr != nil || allocationErr != nil || usageErr != nil {
-			s.Heartbeat.Clear()
-		} else {
-			s.Heartbeat.Beat()
-		}
-		if !processed && !collectorPause(ctx) {
-			return nil
+		s.Heartbeat.Beat()
+		if !collectorPause(ctx) {
+			break
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
-func (s *Service) collectorCycle(ctx context.Context, conn *pgxpool.Conn) (bool, error) {
+func (s *Service) collectorCycle(ctx context.Context, conn *pgxpool.Conn) error {
+	release, err := s.Runtime.Enter(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err = telemetry.RunStep(ctx, "collection_schedule", func() error { return s.scheduleCollections(ctx, conn) }); err != nil {
+		return err
+	}
+	_, err = conn.Exec(ctx, `UPDATE monitoring_worker SET heartbeat_at=clock_timestamp() WHERE singleton`)
+	return err
+}
+
+func (s *Service) collectQuota(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
 	release, err := s.Runtime.Enter(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer release()
-	if _, err = conn.Exec(ctx, `UPDATE monitoring_worker SET heartbeat_at=$1 WHERE singleton`, time.Now().UTC()); err != nil {
+	return s.processCollection(ctx, s.pool)
+}
+
+func (s *Service) collectorAdministration(ctx context.Context, recoverDispatch bool) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	release, err := s.Runtime.Enter(ctx)
+	if err != nil {
 		return false, err
+	}
+	defer release()
+	if recoverDispatch {
+		if err = telemetry.RunStep(ctx, "dispatch_recovery", func() error { return s.recoverDispatchIntents(ctx, true) }); err != nil {
+			return false, err
+		}
 	}
 	if err = telemetry.RunStep(ctx, "pricing_recovery", func() error { return s.recoverPricingIntents(ctx) }); err != nil {
 		return false, err
 	}
-	if err = telemetry.RunStep(ctx, "collection_schedule", func() error { return s.scheduleCollections(ctx, conn) }); err != nil {
-		return false, err
-	}
-	if _, err = telemetry.RunJob(ctx, "maintenance", func() (bool, error) { return s.processMaintenance(ctx, conn) }); err != nil {
-		return false, err
-	}
-	dispatched, err := telemetry.RunJob(ctx, "dispatch_restore", func() (bool, error) { return s.processDispatchDue(ctx) })
+	maintained, err := telemetry.RunJob(ctx, "maintenance", func() (bool, error) { return s.processMaintenance(ctx, s.pool) })
 	if err != nil {
 		return false, err
 	}
-	collected, err := telemetry.RunJob(ctx, "collection", func() (bool, error) { return s.processCollection(ctx, conn) })
-	return dispatched || collected, err
+	dispatched, err := telemetry.RunJob(ctx, "dispatch_restore", func() (bool, error) { return s.processDispatchDue(ctx) })
+	return maintained || dispatched, err
 }
 
 func recoverCollections(ctx context.Context, conn *pgxpool.Conn) error {
@@ -205,6 +256,9 @@ func (s *Service) scheduleCollections(ctx context.Context, conn *pgxpool.Conn) e
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockCollectorWork(ctx, tx); err != nil {
+		return err
+	}
 	var setup string
 	if err = tx.QueryRow(ctx, `SELECT setup_state FROM monitoring_worker WHERE singleton`).Scan(&setup); err != nil {
 		return err
@@ -279,7 +333,8 @@ func (s *Service) finishCollection(ctx context.Context, tx pgx.Tx, j CollectionJ
 	if check != nil && check.retryAfter != nil && (retryAfter == nil || check.retryAfter.After(*retryAfter)) {
 		retryAfter = check.retryAfter
 	}
-	result, err := tx.Exec(ctx, `UPDATE collection_jobs SET state=$2,reason=$3,read_check=$4,finished_at=$5,retry_after=$6 WHERE id=$1 AND state='running'`, j.ID, state, reason, body, now, retryAfter)
+	result, err := tx.Exec(ctx, `UPDATE collection_jobs SET state=$2,reason=$3,read_check=$4,finished_at=$5,retry_after=$6
+		WHERE id=$1 AND state='running' AND started_at=$7`, j.ID, state, reason, body, now, retryAfter, j.StartedAt)
 	if err != nil {
 		return err
 	}
@@ -330,12 +385,15 @@ func (s *Service) finishCollection(ctx context.Context, tx pgx.Tx, j CollectionJ
 	return nil
 }
 
-func (s *Service) processCollection(ctx context.Context, conn *pgxpool.Conn) (bool, error) {
-	tx, err := conn.Begin(ctx)
+func (s *Service) processCollection(ctx context.Context, db workerDatabase) (bool, error) {
+	tx, err := db.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
+	if err = lockCollectorWork(ctx, tx); err != nil {
+		return false, err
+	}
 	j, err := scanJob(tx.QueryRow(ctx, `SELECT `+jobColumns+` FROM collection_jobs WHERE state='queued' ORDER BY collection_jobs.id LIMIT 1 FOR UPDATE SKIP LOCKED`))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, tx.Commit(ctx)
@@ -351,26 +409,44 @@ func (s *Service) processCollection(ctx context.Context, conn *pgxpool.Conn) (bo
 		return false, err
 	}
 	j.StartedAt = &started
-	err = s.executeCollection(ctx, conn, j)
+	err = s.executeCollection(ctx, db, j)
+	if errors.Is(err, auth.ErrConflict) {
+		return true, nil
+	}
+	if err != nil && collectorGeneration(ctx) != "" && !errors.Is(err, errCollectorSuperseded) {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		tx, cleanupErr := db.Begin(cleanup)
+		if cleanupErr == nil {
+			defer tx.Rollback(cleanup)
+			if cleanupErr = lockCollectorWork(cleanup, tx); cleanupErr == nil {
+				cleanupErr = s.finishCollection(cleanup, tx, j, "interrupted", "WORKER_INTERRUPTED", nil, nil, nil)
+			}
+		}
+		if cleanupErr != nil && !errors.Is(cleanupErr, auth.ErrConflict) {
+			telemetry.Error(cleanup, "collection_interrupt", cleanupErr)
+		}
+	}
 	return true, err
 }
 
-func (s *Service) executeCollection(ctx context.Context, conn *pgxpool.Conn, j CollectionJob) error {
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
-	tx, err := conn.Begin(ctx)
-	if err != nil {
-		return err
+func (s *Service) collectionBasis(ctx context.Context, tx pgx.Tx, j CollectionJob) (c storedConfig, a storedAccount, authorize func() error, err error) {
+	if err = lockCollectorWork(ctx, tx); err != nil {
+		return c, a, nil, err
 	}
-	defer tx.Rollback(ctx)
+	var claimed bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM collection_jobs WHERE id=$1 AND state='running' AND started_at=$2)`, j.ID, j.StartedAt).Scan(&claimed)
+	if err != nil || !claimed {
+		return c, a, nil, err
+	}
 	var reason string
 	var selected bool
 	var actor, revision *string
 	err = tx.QueryRow(ctx, `SELECT reason,selected,actor_id,actor_revision::text FROM collection_runs WHERE id=$1`, j.RunID).Scan(&reason, &selected, &actor, &revision)
 	if err != nil {
-		return err
+		return c, a, nil, err
 	}
-	authorize := func() error {
+	authorize = func() error {
 		if reason == "scheduled" {
 			return nil
 		}
@@ -384,22 +460,22 @@ func (s *Service) executeCollection(ctx context.Context, conn *pgxpool.Conn, j C
 		if auth.BackgroundAuthorityLost(err) {
 			err = s.finishCollection(ctx, tx, j, "skipped", "ACTOR_UNAVAILABLE", nil, nil, nil)
 			if errors.Is(err, auth.ErrConflict) {
-				return nil
+				err = nil
 			}
 		}
-		return err
+		return c, a, nil, err
 	}
 	policy, err := readMonitoringConfig(ctx, tx, false)
 	if err != nil {
-		return err
+		return c, a, nil, err
 	}
-	c, err := s.config(ctx, tx, false)
+	c, err = s.config(ctx, tx, false)
 	if err != nil {
-		return err
+		return c, a, nil, err
 	}
-	a, err := readManaged(ctx, tx, j.AccountID, c, true)
+	a, err = readManaged(ctx, tx, j.AccountID, c, true)
 	if err != nil {
-		return err
+		return c, a, nil, err
 	}
 	state, why := "", ""
 	switch {
@@ -419,19 +495,40 @@ func (s *Service) executeCollection(ctx context.Context, conn *pgxpool.Conn, j C
 		state, why = "skipped", "ACTIVE_QUERY_SIDE_EFFECT"
 	}
 	if state != "" {
-		return s.finishCollection(ctx, tx, j, state, why, nil, nil, authorize)
+		return c, a, nil, s.finishCollection(ctx, tx, j, state, why, nil, nil, authorize)
+	}
+	return c, a, authorize, nil
+}
+
+func (s *Service) executeCollection(ctx context.Context, db workerDatabase, j CollectionJob) error {
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	c, a, authorize, err := s.collectionBasis(ctx, tx, j)
+	if err != nil || authorize == nil {
+		return err
 	}
 	kind, secret, err := s.decrypt(c)
 	if err != nil {
 		return s.finishCollection(ctx, tx, j, "failed", "CONNECTION_UNAVAILABLE", nil, nil, authorize)
 	}
 	if err = authorize(); err != nil {
-		return s.finishCollection(ctx, tx, j, "skipped", "ACTOR_UNAVAILABLE", nil, nil, nil)
+		if auth.BackgroundAuthorityLost(err) {
+			return s.finishCollection(ctx, tx, j, "skipped", "ACTOR_UNAVAILABLE", nil, nil, nil)
+		}
+		return err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return err
 	}
 	path := "/api/v1/admin/accounts/" + a.UpstreamID
-	body, check := s.upstream.get(ctx, c.BaseURL, path, kind, secret, "quota.read", true)
+	body, check := s.upstream.get(allowUpstreamWait(ctx), c.BaseURL, path, kind, secret, "quota.read", true)
 	var snapshot *QuotaSnapshot
-	state, why = "failed", check.Reason
+	state, why := "failed", check.Reason
 	if check.State == "available" {
 		observed, valid := inspectAccount(body, a.UpstreamID, secret)
 		if !valid {
@@ -440,9 +537,6 @@ func (s *Service) executeCollection(ctx context.Context, conn *pgxpool.Conn, j C
 		} else if observed.identity != "verified" || !bytes.Equal(a.fingerprint, observed.fingerprint) {
 			check.State, check.Reason = "unverified", "RESOURCE_IDENTITY_CHANGED"
 			state, why = "conflict", check.Reason
-			if _, err = tx.Exec(ctx, `UPDATE managed_accounts SET identity_state='conflict',revision=revision+1 WHERE id=$1`, a.ID); err != nil {
-				return err
-			}
 		} else {
 			value, valid := passiveQuota(body)
 			if !valid {
@@ -460,20 +554,19 @@ func (s *Service) executeCollection(ctx context.Context, conn *pgxpool.Conn, j C
 			}
 		}
 	}
-	if err = authorize(); err != nil {
-		if !errors.Is(err, auth.ErrUnauthorized) && !errors.Is(err, auth.ErrForbidden) {
+	tx, err = db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	_, _, authorize, err = s.collectionBasis(ctx, tx, j)
+	if err != nil || authorize == nil {
+		return err
+	}
+	if state == "conflict" {
+		if _, err = tx.Exec(ctx, `UPDATE managed_accounts SET identity_state='conflict',revision=revision+1 WHERE id=$1`, a.ID); err != nil {
 			return err
 		}
-		// A session that expired during the read cannot persist protected observations.
-		if err = tx.Rollback(ctx); err != nil {
-			return err
-		}
-		tx, err = conn.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback(ctx)
-		return s.finishCollection(ctx, tx, j, "skipped", "ACTOR_UNAVAILABLE", nil, nil, nil)
 	}
 	return s.finishCollection(ctx, tx, j, state, why, &check, snapshot, authorize)
 }

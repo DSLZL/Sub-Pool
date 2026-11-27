@@ -405,6 +405,9 @@ func (s *Service) replace(ctx context.Context, conn *pgxpool.Conn, shape schema,
 	if _, err = tx.Exec(ctx, `UPDATE restore_plans SET state='expired',reason='TARGET_REPLACED',finished_at=clock_timestamp() WHERE state='ready' AND id<>$1`, id); err != nil {
 		return err
 	}
+	if _, err = tx.Exec(ctx, `DELETE FROM background_work_claims`); err != nil {
+		return err
+	}
 	task := "restore:" + id
 	if err = journal(ctx, tx, nil, &task, "backup.restore", "succeeded", id); err != nil {
 		return err

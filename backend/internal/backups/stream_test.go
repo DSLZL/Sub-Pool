@@ -94,7 +94,11 @@ func TestStreamPreIssuanceCatalogAndHistoryProtection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeMonitoring, err := schemaBeforeBackgroundMonitoring(current)
+	beforeWorkers, err := schemaBeforeBackgroundWorkers(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeMonitoring, err := schemaBeforeBackgroundMonitoring(beforeWorkers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +155,11 @@ func TestRestoreArchivesBeforeBackgroundAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeMonitoring, err := schemaBeforeBackgroundMonitoring(current)
+	beforeWorkers, err := schemaBeforeBackgroundWorkers(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeMonitoring, err := schemaBeforeBackgroundMonitoring(beforeWorkers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,15 +167,16 @@ func TestRestoreArchivesBeforeBackgroundAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = tx.Exec(ctx, `ALTER TABLE auth_users DROP COLUMN background_min_revision;
+	if _, err = tx.Exec(ctx, `DROP TABLE background_work_claims,upstream_request_budgets;
+		DELETE FROM schema_migrations WHERE name IN ('migrations/042_background_workers.sql','migrations/041_background_monitoring.sql','migrations/040_background_authority.sql');
+		ALTER TABLE auth_users DROP COLUMN background_min_revision;
 		ALTER TABLE monitoring_worker DROP COLUMN setup_state, DROP COLUMN background_results`); err != nil {
 		t.Fatal(err)
 	}
-	previous, err := readSchema(ctx, tx)
+	previous, err := readSchemaWithManifest(ctx, tx, projected.Migrations)
 	if err != nil || previous.Fingerprint != projected.Fingerprint {
 		t.Fatal("historical catalog projection diverged from the database", err)
 	}
-	previous.Migrations = projected.Migrations
 	legacy, err := capture(ctx, tx, previous, true)
 	if err != nil {
 		t.Fatal(err)
@@ -221,6 +230,11 @@ func TestRestoreArchivesBeforeBackgroundAuthority(t *testing.T) {
 }
 
 func TestRestoreArchivesBeforeBackgroundMonitoring(t *testing.T) {
+	t.Run("040", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, false) })
+	t.Run("041", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, true) })
+}
+
+func testRestorePreviousWorkerCatalog(t *testing.T, hasMonitoring bool) {
 	f := setup(t)
 	ctx := context.Background()
 	upstream := httptest.NewServer(fakesub2api.New(fakesub2api.Options{}))
@@ -235,7 +249,10 @@ func TestRestoreArchivesBeforeBackgroundMonitoring(t *testing.T) {
 		t.Fatal(err)
 	}
 	exec(t, f.pool, `UPDATE monitoring_config SET enabled=true,usage_enabled=true,interval_seconds=420,usage_interval_seconds=660;
-		UPDATE monitoring_worker SET setup_state='pending',background_results='{"usage":{"last_run_at":"2026-11-26T12:00:00Z"}}'`)
+		UPDATE monitoring_worker SET setup_state='pending',background_results='{"usage":{"last_run_at":"2026-11-26T12:00:00Z"}}';
+		INSERT INTO background_work_claims(kind,work_key,generation,token) VALUES('usage','old-work','old','token');
+		INSERT INTO upstream_request_budgets(origin,max_in_flight,requests_per_second,retry_at)
+			VALUES('http://127.0.0.1:80',4,10,'2099-12-31T00:00:00Z')`)
 	tx, err := f.pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -245,16 +262,27 @@ func TestRestoreArchivesBeforeBackgroundMonitoring(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous, err := schemaBeforeBackgroundMonitoring(current)
+	previous, err := schemaBeforeBackgroundWorkers(current)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = tx.Exec(ctx, `ALTER TABLE monitoring_worker DROP COLUMN setup_state, DROP COLUMN background_results`); err != nil {
+	if _, err = tx.Exec(ctx, `DROP TABLE background_work_claims,upstream_request_budgets;
+		DELETE FROM schema_migrations WHERE name='migrations/042_background_workers.sql'`); err != nil {
 		t.Fatal(err)
 	}
-	historical, err := readSchema(ctx, tx)
+	if !hasMonitoring {
+		previous, err = schemaBeforeBackgroundMonitoring(previous)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(ctx, `ALTER TABLE monitoring_worker DROP COLUMN setup_state, DROP COLUMN background_results;
+			DELETE FROM schema_migrations WHERE name='migrations/041_background_monitoring.sql'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	historical, err := readSchemaWithManifest(ctx, tx, previous.Migrations)
 	if err != nil || historical.Fingerprint != previous.Fingerprint {
-		t.Fatal("040 catalog projection diverged from the database", err)
+		t.Fatal("historical catalog projection diverged from the database", err)
 	}
 	legacy, err := capture(ctx, tx, previous, true)
 	if err != nil {
@@ -277,7 +305,7 @@ func TestRestoreArchivesBeforeBackgroundMonitoring(t *testing.T) {
 	}
 	converted, err := compatibleSnapshot(current, legacy)
 	if err != nil {
-		t.Fatal("040 JSON manifest was rejected", err)
+		t.Fatal("historical JSON manifest was rejected", err)
 	}
 	candidate, err := f.pool.Begin(ctx)
 	if err != nil {
@@ -285,7 +313,7 @@ func TestRestoreArchivesBeforeBackgroundMonitoring(t *testing.T) {
 	}
 	defer candidate.Rollback(ctx)
 	if err = validateRows(ctx, candidate, current, converted); err != nil {
-		t.Fatal("040 JSON candidate was rejected", err)
+		t.Fatal("historical JSON candidate was rejected", err)
 	}
 	if err = candidate.Rollback(ctx); err != nil {
 		t.Fatal(err)
@@ -296,16 +324,18 @@ func TestRestoreArchivesBeforeBackgroundMonitoring(t *testing.T) {
 	}
 	plan, err := f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(archive.Bytes()))
 	if err != nil || plan.State != "ready" || plan.BeforeArchiveID == nil {
-		t.Fatal("040 stream was rejected", plan.State, plan.Blockers, err)
+		t.Fatal("historical stream was rejected", plan.State, plan.Blockers, err)
 	}
 	downloadBytes(t, f, *plan.BeforeArchiveID, plan.ID)
 	plan, err = f.s.Apply(ctx, f.token, ApplyInput{plan.ID, plan.TargetBasis, true})
 	if err != nil || plan.State != "applied" {
-		t.Fatal("040 stream did not restore", plan.State, err)
+		t.Fatal("historical stream did not restore", plan.State, err)
 	}
 	var paused bool
 	err = f.pool.QueryRow(ctx, `SELECT NOT c.enabled AND NOT c.usage_enabled AND c.interval_seconds=420 AND c.usage_interval_seconds=660
 		AND w.setup_state='complete' AND w.background_results='{}'::jsonb AND w.heartbeat_at IS NULL
+		AND NOT EXISTS(SELECT 1 FROM background_work_claims)
+		AND EXISTS(SELECT 1 FROM upstream_request_budgets WHERE origin='http://127.0.0.1:80' AND retry_at='2099-12-31T00:00:00Z')
 		FROM monitoring_config c CROSS JOIN monitoring_worker w`).Scan(&paused)
 	if err != nil || !paused {
 		t.Fatal("restore did not pause monitoring and clear setup and history", err)

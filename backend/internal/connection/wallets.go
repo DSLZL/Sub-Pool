@@ -101,47 +101,76 @@ func latestWalletRead(ctx context.Context, tx pgx.Tx, id, binding string, confir
 	return &out, err
 }
 
+func (s *Service) walletRefreshBasis(ctx context.Context, tx pgx.Tx, in WalletExpected) (storedConfig, Participant, error) {
+	c, p, err := s.walletExpected(ctx, tx, in)
+	if err != nil {
+		return c, p, err
+	}
+	latest, err := latestWalletRead(ctx, tx, p.ID, p.Binding.ID, false)
+	if err == nil && in.LatestID != walletReadID(latest) {
+		err = auth.ErrConflict
+	}
+	return c, p, err
+}
+
+func (s *Service) checkWalletReadAccess(ctx context.Context, token string, in WalletExpected) error {
+	tx, _, err := s.begin(ctx, token, true)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, _, err = s.walletReferences(ctx, tx, in); err != nil {
+		return err
+	}
+	return s.finish(ctx, tx, token, true)
+}
+
 func (s *Service) RefreshWallet(ctx context.Context, token string, in WalletExpected) (WalletRead, error) {
 	if !validWalletExpected(in) {
 		return WalletRead{}, auth.ErrInput
 	}
-	tx, actor, err := s.begin(ctx, token, true)
+	tx, _, err := s.begin(ctx, token, true)
 	if err != nil {
 		return WalletRead{}, err
 	}
 	defer tx.Rollback(ctx)
-	c, p, err := s.walletExpected(ctx, tx, in)
+	c, p, err := s.walletRefreshBasis(ctx, tx, in)
 	if err != nil {
-		return WalletRead{}, err
-	}
-	latest, err := latestWalletRead(ctx, tx, p.ID, p.Binding.ID, false)
-	if err != nil || in.LatestID != walletReadID(latest) {
-		if err == nil {
-			err = auth.ErrConflict
-		}
 		return WalletRead{}, err
 	}
 	kind, secret, err := s.decrypt(c)
 	if err != nil {
 		return WalletRead{}, err
 	}
-	if _, err = s.auth.AuthorizeAdmin(ctx, tx, token); err != nil {
+	if err = s.finish(ctx, tx, token, true); err != nil {
 		return WalletRead{}, err
 	}
 	out := newWalletRead(c, p)
 	// Leave the handler time to persist the independent receipts and recheck authority.
-	network, cancel := context.WithTimeout(ctx, 10*time.Second)
+	network, cancel := context.WithTimeout(allowUpstreamWait(ctx), 10*time.Second)
 	defer cancel()
 	out.FieldAuthority = s.nativeWalletAuthority(network, c, p, kind, secret)
-	if _, err = s.auth.AuthorizeAdmin(ctx, tx, token); err != nil {
+	if err = s.checkWalletReadAccess(ctx, token, in); err != nil {
 		return WalletRead{}, err
 	}
 	qualified := s.readNativeWalletProfile(network, c, p, kind, secret, &out)
-	out.UsageSources, err = s.walletUsageSources(ctx, network, tx, token, c, p, kind, secret)
+	usage, accounts, err := s.walletUsageSources(ctx, network, token, in, c, p, kind, secret)
 	cancel()
 	if err != nil {
 		return WalletRead{}, err
 	}
+	tx, actor, err := s.begin(ctx, token, true)
+	if err != nil {
+		return WalletRead{}, err
+	}
+	defer tx.Rollback(ctx)
+	if _, _, err = s.walletRefreshBasis(ctx, tx, in); err != nil {
+		return WalletRead{}, err
+	}
+	if err = resolveWalletUsageAccounts(ctx, tx, p.Binding.SourceID, usage, accounts); err != nil {
+		return WalletRead{}, err
+	}
+	out.UsageSources = usage
 	body, err := json.Marshal(out.WalletReadSnapshot)
 	if err == nil {
 		err = tx.QueryRow(ctx, `INSERT INTO wallet_reads(participant_id,binding_id,source_id,connection_revision,attempted_at,snapshot) VALUES($1,$2,$3,$4,$5,$6) RETURNING id::text`, p.ID, p.Binding.ID, p.Binding.SourceID, c.Revision, out.AttemptedAt, body).Scan(&out.ID)

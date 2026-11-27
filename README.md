@@ -102,6 +102,8 @@ docker compose up -d --no-deps --no-build --wait app
 | `SUB_POOL_DB_MAX_CONNS` | Go 请求连接池上限，默认 `25`，使用正整数。后台池上限为 `8`，包含运行期锁连接。部署按两池每实例合计 `33` 的默认预算及其他数据库客户端预留连接。 |
 | `SUB_POOL_UPSTREAM_READ_TIMEOUT` | Sub2API 一次 GET 的总预算，默认 `15s`。包含响应体、重试和退避，受调用方截止时间约束。 |
 | `SUB_POOL_UPSTREAM_CONNECT_TIMEOUT` | Sub2API 拨号及 TLS 握手的阶段上限，默认 `5s`。使用带单位的正时长，例如 `5s`。 |
+| `SUB_POOL_UPSTREAM_MAX_IN_FLIGHT` | 每个 Sub2API 来源同时进行的请求数，默认 `4`。使用同一数据库的服务实例共享额度，配置值须一致。 |
+| `SUB_POOL_UPSTREAM_REQUESTS_PER_SECOND` | 每个 Sub2API 来源每秒可发起的请求数，默认 `10`。请求按间隔准入，重试也计入，遵循上游 429 的退避时间。 |
 | `SUB_POOL_DISABLE_UPSTREAM_WRITES` | 启动时开启紧急禁写。设为 `true` 后，暂停向上游派发计价、整账号调度及钱包写入。 |
 | `SUB_POOL_BACKUP_MAX_BYTES` | 单份新保护档案的实际字节上限，默认 `2000000000`（2 GB）。 |
 | `SUB_POOL_BACKUP_TIMEOUT` | 单次导出、下载、上传预检或恢复的时限，默认 `10m`。使用带单位的正时长。 |
