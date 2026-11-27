@@ -205,16 +205,30 @@ func (s *Service) scheduleCollections(ctx context.Context, conn *pgxpool.Conn) e
 		return err
 	}
 	defer tx.Rollback(ctx)
-	policy, err := readMonitoringConfig(ctx, tx, false)
+	var setup string
+	if err = tx.QueryRow(ctx, `SELECT setup_state FROM monitoring_worker WHERE singleton`).Scan(&setup); err != nil {
+		return err
+	}
+	pending := setup == monitoringSetupPending
+	policy, err := readMonitoringConfig(ctx, tx, pending)
 	if err != nil {
 		return err
 	}
-	if !policy.Enabled {
+	if !policy.Enabled && !pending {
 		return tx.Commit(ctx)
 	}
 	c, err := s.config(ctx, tx, false)
 	if err != nil {
 		return err
+	}
+	if pending {
+		policy, err = s.enableMonitoringDefaults(ctx, tx, policy, c)
+		if err != nil {
+			return err
+		}
+		if !policy.Enabled {
+			return tx.Commit(ctx)
+		}
 	}
 	accounts, err := loadCollectionAccounts(ctx, tx, c, true, []string{})
 	if err != nil {

@@ -32,8 +32,10 @@ func (h *MonitoringHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	method := http.MethodPost
 	var names, optional []string
 	switch r.URL.Path {
-	case "/api/v1/monitoring/config", "/api/v1/monitoring/status":
+	case "/api/v1/monitoring/config", "/api/v1/monitoring/status", "/api/v1/monitoring/background":
 		method = http.MethodGet
+	case "/api/v1/monitoring/notice/dismiss":
+		names = []string{"notice"}
 	case "/api/v1/monitoring/config/update":
 		names = []string{"revision", "enabled", "interval_seconds", "stale_after_seconds", "refresh_on_change", "near_reset_enabled", "near_reset_lead_seconds", "near_reset_interval_seconds", "stale_warnings_enabled"}
 		optional = []string{"usage_enabled", "usage_interval_seconds"}
@@ -55,9 +57,10 @@ func (h *MonitoringHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var input struct {
 			MonitoringConfig
 			CollectInput
-			ID    string `json:"id"`
-			After string `json:"after"`
-			Limit int    `json:"limit"`
+			ID     string `json:"id"`
+			After  string `json:"after"`
+			Limit  int    `json:"limit"`
+			Notice string `json:"notice"`
 		}
 		body, err := json.Marshal(fields)
 		if err != nil || json.Unmarshal(body, &input) != nil {
@@ -75,6 +78,10 @@ func (h *MonitoringHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return h.Service.UpdateMonitoringConfig(ctx, token, input.MonitoringConfig)
 		case "/api/v1/monitoring/status":
 			return h.Service.GetMonitoringStatus(ctx, token)
+		case "/api/v1/monitoring/background":
+			return h.Service.GetMonitoringBackground(ctx, token)
+		case "/api/v1/monitoring/notice/dismiss":
+			return h.Service.DismissMonitoringNotice(ctx, token, input.Notice)
 		case "/api/v1/monitoring/collect":
 			return h.Service.QueueCollection(ctx, token, input.CollectInput)
 		case "/api/v1/monitoring/runs/list":

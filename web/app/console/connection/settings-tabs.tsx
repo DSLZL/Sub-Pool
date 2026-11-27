@@ -1,12 +1,23 @@
 import { glossary, uiCopy } from "@/lib/glossary";
-import { Badge, Button, Card, Field, Grid, Input, KV, Select, Switch } from "@/components/ui";
+import { Badge, Button, Card, Field, Grid, Input, KV, Select, Switch, Table } from "@/components/ui";
 import type { ConnectionConsole } from "./use-connection-console";
+
+const backgroundTasks = [
+  ["collection", "采集"],
+  ["usage", "用量"],
+  ["wallet_notification", "钱包通知采样"],
+  ["estimate", "估算"],
+  ["issuance", "发放"],
+] as const;
+
+const unscheduled = { disabled: "已停用", waiting: "暂无可运行任务", unknown: "时间未知", scheduled: "时间未知" };
 
 export function CollectionTab({ view }: { view: ConnectionConsole["collection"] }) {
   const {
-    job, locked, setJob, saveJob, status, time, lastRun,
+    job, locked, setJob, saveJob, status, time, lastRun, tasks,
   } = view;
   return (
+    <>
     <Grid cols={2}>
       <Card title="采集安排">
         <div className="space-y-4">
@@ -47,6 +58,15 @@ export function CollectionTab({ view }: { view: ConnectionConsole["collection"] 
         />
       </Card>
     </Grid>
+    <Card title="后台任务状态">
+      <Table rows={backgroundTasks.map(([id, name]) => ({ id, name, task: tasks?.[id] }))} rowKey={row => row.id} cols={[
+        { key: "task", label: "任务", render: row => row.name, className: "whitespace-nowrap" },
+        { key: "last", label: "最近运行", render: ({ task }) => task ? task.last_run_at ? time(task.last_run_at) : "尚无记录" : "未读取" },
+        { key: "next", label: "下次计划", render: ({ task }) => task ? task.next_run_at ? time(task.next_run_at) : unscheduled[task.state] : "未读取" },
+        { key: "error", label: "最近错误", render: ({ task }) => task ? task.last_error ? <>{time(task.last_error.at)} · {task.last_error.code}</> : "暂无错误" : "未读取" },
+      ]} />
+    </Card>
+    </>
   );
 }
 

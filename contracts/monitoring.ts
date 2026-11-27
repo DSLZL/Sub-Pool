@@ -55,17 +55,33 @@ export const accountObservation = z.object({
 }).strict().refine(v => (v.freshness === "missing") === (v.snapshot === null))
   .refine(v => v.latest_attempt === null || v.latest_attempt.account_id === v.account_id);
 const paging = z.object({ after: count, limit: z.number().int().min(1).max(100) }).strict();
+const status = z.object({
+  enabled: z.boolean(), worker_seen_at: timestamp.nullable(), worker_recent: z.boolean(),
+  next_scheduled_at: timestamp.nullable(), last_success_at: timestamp.nullable(), latest_run: collectionRun.nullable(),
+  active_available: z.boolean(), active_reason: z.enum(["ACTIVE_QUERY_SIDE_EFFECT", "SIMULATED_PROTOCOL_ONLY"]),
+}).strict().refine(v => !v.worker_recent || v.worker_seen_at !== null)
+  .refine(v => v.enabled || v.next_scheduled_at === null)
+  .refine(v => v.active_available === (v.active_reason === "SIMULATED_PROTOCOL_ONLY"));
+const backgroundTask = z.object({
+  state: z.enum(["disabled", "waiting", "scheduled", "unknown"]),
+  last_run_at: timestamp.nullable(), next_run_at: timestamp.nullable(),
+  last_error: z.object({ at: timestamp, code: z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/) }).strict().nullable(),
+}).strict().refine(v => (v.state === "scheduled") === (v.next_run_at !== null));
+const monitoringNotice = z.object({ notice: z.enum(["defaults_enabled", "review_settings"]) }).strict();
 export const monitoringOutputs = {
   health: z.object({ status: z.literal("ok"), scope: z.literal("process") }).strict(),
   readiness: z.object({ status: z.enum(["ok", "unavailable"]), scope: z.literal("readiness") }).strict(),
   config: monitoringConfig, updateConfig: monitoringConfig,
-  status: z.object({
-    enabled: z.boolean(), worker_seen_at: timestamp.nullable(), worker_recent: z.boolean(),
-    next_scheduled_at: timestamp.nullable(), last_success_at: timestamp.nullable(), latest_run: collectionRun.nullable(),
-    active_available: z.boolean(), active_reason: z.enum(["ACTIVE_QUERY_SIDE_EFFECT", "SIMULATED_PROTOCOL_ONLY"]),
-  }).strict().refine(v => !v.worker_recent || v.worker_seen_at !== null)
-    .refine(v => v.enabled || v.next_scheduled_at === null)
-    .refine(v => v.active_available === (v.active_reason === "SIMULATED_PROTOCOL_ONLY")),
+  status,
+  background: z.object({
+    connection_revision: revision, config: monitoringConfig, monitoring: status,
+    tasks: z.object({
+      collection: backgroundTask, usage: backgroundTask, wallet_notification: backgroundTask,
+      estimate: backgroundTask, issuance: backgroundTask,
+    }).strict(),
+    notice: monitoringNotice.shape.notice.nullable(),
+  }).strict().refine(v => v.config.enabled === v.monitoring.enabled),
+  dismissNotice: monitoringNotice,
   runs: z.object({ runs: z.array(collectionRun).max(100), next_after: revision.nullable() }).strict()
     .refine(v => new Set(v.runs.map(r => r.id)).size === v.runs.length && (v.next_after === null || v.runs.at(-1)?.id === v.next_after)),
   run: z.object({ run: collectionRun, jobs: z.array(collectionJob).max(100), next_after: revision.nullable() }).strict()
@@ -84,6 +100,8 @@ export const monitoringContract = {
   config: base.route({ method: "GET", path: "/api/v1/monitoring/config" }).input(z.object({}).strict()).output(monitoringConfig),
   updateConfig: base.route({ method: "POST", path: "/api/v1/monitoring/config/update" }).input(configFields.refine(validConfig)).output(monitoringConfig),
   status: base.route({ method: "GET", path: "/api/v1/monitoring/status" }).input(z.object({}).strict()).output(monitoringOutputs.status),
+  background: base.route({ method: "GET", path: "/api/v1/monitoring/background" }).input(z.object({}).strict()).output(monitoringOutputs.background),
+  dismissNotice: base.route({ method: "POST", path: "/api/v1/monitoring/notice/dismiss" }).input(monitoringNotice).output(monitoringNotice),
   collect: base.route({ method: "POST", path: "/api/v1/monitoring/collect" }).input(z.object({
     source_id: objectID, connection_revision: revision, all: z.boolean(),
     account_ids: z.array(objectID).max(500).refine(v => new Set(v).size === v.length),
@@ -98,3 +116,4 @@ export type CollectionJob = z.infer<typeof collectionJob>;
 export type AccountObservation = z.infer<typeof accountObservation>;
 export type QuotaWindow = z.infer<typeof quotaWindow>;
 export type MonitoringStatus = z.infer<typeof monitoringOutputs.status>;
+export type MonitoringBackground = z.infer<typeof monitoringOutputs.background>;

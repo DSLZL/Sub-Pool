@@ -15,7 +15,7 @@ import (
 	"sub-pool/backend/internal/auth"
 )
 
-func (s *Service) processUsageDay(ctx context.Context, leader *pgxpool.Conn) (bool, error) {
+func (s *Service) processUsageDay(ctx context.Context, leader *pgxpool.Conn) (_ bool, runErr error) {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	release, err := s.Runtime.Enter(ctx)
@@ -30,6 +30,9 @@ func (s *Service) processUsageDay(ctx context.Context, leader *pgxpool.Conn) (bo
 	if err != nil {
 		return false, err
 	}
+	started := time.Now().UTC()
+	var reason string
+	defer func() { s.recordBackgroundAttempt(ctx, backgroundUsage, config, started, reason, runErr) }()
 	kind, secret, err := s.decrypt(config)
 	if err != nil {
 		return false, err
@@ -41,6 +44,9 @@ func (s *Service) processUsageDay(ctx context.Context, leader *pgxpool.Conn) (bo
 	stop()
 	if err != nil {
 		return false, err
+	}
+	if batch.read.State != "available" && batch.read.Reason == batch.reason {
+		reason = batch.reason
 	}
 	return true, s.saveUsageDayBatch(ctx, leader, job, config, account, batch, rebind, now)
 }

@@ -7,14 +7,13 @@ import { requestFailureText } from "@/lib/request-id";
 import { createAccountsClient, createConnectionClient, createMonitoringClient } from "@sub-pool/contracts/client";
 import type { ConnectionConfiguration, ConnectionDiagnostic, ConnectionImpact, ConnectionWriteCapability, ConnectionWriteGrants, DiscoveredAccount, SystemSettings } from "@sub-pool/contracts/connection";
 import type { ManagedAccount } from "@sub-pool/contracts/accounts";
-import type { MonitoringConfig } from "@sub-pool/contracts/monitoring";
+import type { MonitoringBackground, MonitoringConfig } from "@sub-pool/contracts/monitoring";
 import type { Cap } from "@/components/ui";
 import { useApp } from "@/lib/store";
 import { useUpstreamWriteReload } from "@/lib/use-upstream-write-availability";
 import { capabilityNames, checkDetails, checkSummary, checkText, connectionFailure, displayTime, monitoringDraft, monitoringSave, readConnectionImpact, readDiscoveredPages, readManagedPages } from "@/lib/connection-data";
 import { useGuardedMutation } from "@/lib/use-guarded-mutation";
 
-type WorkerStatus = Awaited<ReturnType<ReturnType<typeof createMonitoringClient>["status"]>>;
 type Candidates = Awaited<ReturnType<typeof readDiscoveredPages>>;
 export const grantNames: Record<ConnectionWriteCapability, string> = { pricing: "计价", scheduling: "调度", wallet: "钱包" };
 function capState(state?: string): Cap {
@@ -28,7 +27,8 @@ export function useConnectionConsole() {
   const [saved, setSaved] = useState<ConnectionConfiguration | null>(null);
   const [policy, setPolicy] = useState<MonitoringConfig | null>(null);
   const [settings, setSettings] = useState<SystemSettings | null>(null);
-  const [status, setStatus] = useState<WorkerStatus | null>(null);
+  const [background, setBackground] = useState<MonitoringBackground | null>(null);
+  const status = background?.monitoring ?? null;
   const lastRun = status?.latest_run;
   const [ready, setReady] = useState(false);
   const { pending, blocked, setBlocked, activate, isActive, isBusy, run } = useGuardedMutation();
@@ -81,28 +81,29 @@ export function useConnectionConsole() {
       setGrantConfirm(null);
       setGrantPassword("");
       const connection = createConnectionClient(window.location.origin), monitoring = createMonitoringClient(window.location.origin);
-      const [config, system, monitoringPolicy, worker, grants] = await Promise.all([
+      const [config, system, worker, grants] = await Promise.all([
         connection.get({}, { signal }), connection.settings({}, { signal }),
-        monitoring.config({}, { signal }), monitoring.status({}, { signal }),
+        monitoring.background({}, { signal }),
         connection.writeGrants({}, { signal }).catch(() => null),
       ]);
+      if (worker.connection_revision !== config.revision) throw new Error("Connection changed while reading background tasks");
       const accounts = await readManagedPages(after => createAccountsClient(window.location.origin).list({ after, search: "", limit: 100 }, { signal }), config.revision);
       let found: Candidates | null = null;
       if (discover && config.source_id && config.credential_set) {
         const sourceID = config.source_id;
         found = await readDiscoveredPages(page => connection.discover({ revision: config.revision, source_id: sourceID, page, search: "" }, { signal }), sourceID, config.revision);
       }
-      return { config, system, monitoringPolicy, worker, grants, accounts, found };
+      return { config, system, worker, grants, accounts, found };
     },
-    apply: ({ config, system, monitoringPolicy, worker, grants, accounts, found }) => {
+    apply: ({ config, system, worker, grants, accounts, found }) => {
       setSaved(config);
       setUrl(config.base_url);
       setSettings(system);
       setTz(system.timezone);
-      setPolicy(monitoringPolicy);
+      setPolicy(worker.config);
       void refreshSettings();
-      setJob(monitoringDraft(monitoringPolicy));
-      setStatus(worker);
+      setJob(monitoringDraft(worker.config));
+      setBackground(worker);
       setAccs(accounts);
       setCandidates(found);
       setReady(true);
@@ -112,6 +113,7 @@ export function useConnectionConsole() {
     },
     onFailure: error => {
       setAccs([]);
+      setBackground(null);
       showFailure(error, false);
     },
   }), [run, refreshSettings, setBlocked, showFailure]);
@@ -192,7 +194,7 @@ export function useConnectionConsole() {
     const savedConnection = await operate("save", signal => createConnectionClient(window.location.origin).save({ revision: saved.revision, base_url: clear ? saved.base_url : url,
       credential_action: clear ? "clear" : secret ? "replace" : urlChanged ? "clear" : "keep", credential: clear ? "" : secret,
       confirmation: !clear && urlChanged ? "更换地址" : "" }, { signal }), result => {
-      setSaved(result.configuration); setUrl(result.configuration.base_url); setTest(null); setCandidates(null); setStatus(null); setImpact(null); setBlocked(true);
+      setSaved(result.configuration); setUrl(result.configuration.base_url); setTest(null); setCandidates(null); setBackground(null); setImpact(null); setBlocked(true);
       setWriteGrants(null);
       setNotice({ text: "连接已保存。", unknown: false });
       toast({ tone: "ok", title: clear ? "凭据已清除" : "已保存", body: result.source_changed ? "旧记录保留。" : "请测试连接。" });
@@ -221,13 +223,26 @@ export function useConnectionConsole() {
       return;
     }
     const sourceID = saved.source_id;
-    await operate("adopt", signal => createAccountsClient(window.location.origin).adopt({ source_id: sourceID, connection_revision: saved.revision,
+    let accepted = false;
+    const adopted = await operate("adopt", signal => createAccountsClient(window.location.origin).adopt({ source_id: sourceID, connection_revision: saved.revision,
       upstream_id: addOpen.upstream_id, name, monitoring: true, source_mode: "passive" }, { signal }), result => {
       if (!result.account) { setNotice({ text: checkText(result.read), unknown: false }); return; }
       const account = result.account;
+      accepted = true;
       setAccs(values => [...values, account]); setAddOpen(null);
       toast({ tone: "ok", title: "账号已纳管", body: "账号已保存。" });
     });
+    if (adopted && accepted) {
+      await operate("background", async signal => {
+        const fresh = await createMonitoringClient(window.location.origin).background({}, { signal });
+        if (fresh.connection_revision !== saved.revision) throw new Error("Connection changed while reading background tasks");
+        return fresh;
+      }, fresh => {
+        setBackground(fresh);
+        setPolicy(fresh.config);
+        setJob(monitoringDraft(fresh.config));
+      }, false);
+    }
   };
   const editName = (account: ManagedAccount) => {
     if (!isAdmin || isBusy() || !ready || blocked) return;
@@ -241,7 +256,7 @@ export function useConnectionConsole() {
       setNotice({ text: "核对间隔。", unknown: false }); return;
     }
     void operate("policy", signal => createMonitoringClient(window.location.origin).updateConfig(input, { signal }), result => {
-      setPolicy(result); setStatus(null); toast({ tone: "ok", title: "已保存", body: "查看任务。" });
+      setPolicy(result); setBackground(null); toast({ tone: "ok", title: "已保存", body: "查看任务。" });
     }).then(saved => { if (saved) void load(); });
   };
   const saveTimezone = () => {
@@ -249,6 +264,15 @@ export function useConnectionConsole() {
     void operate("timezone", signal => createConnectionClient(window.location.origin).updateSettings({ revision: settings.revision, timezone: tz }, { signal }), result => {
       setSettings(result); setTz(result.timezone); void refreshSettings(); toast({ tone: "ok", title: "已保存时区" });
     });
+  };
+  const dismissCollectionNotice = () => {
+    const notice = background?.notice;
+    if (!notice) return;
+    void operate("collectionNotice", async signal => {
+      const receipt = await createMonitoringClient(window.location.origin).dismissNotice({ notice }, { signal });
+      if (receipt.notice !== notice) throw new Error("Collection notice changed");
+      return receipt.notice;
+    }, cleared => setBackground(previous => previous?.notice === cleared ? { ...previous, notice: null } : previous));
   };
   const locked = !!pending || !ready || blocked;
   const testing = pending === "test";
@@ -327,7 +351,8 @@ export function useConnectionConsole() {
 
   return {
     isAdmin, tab, pending, notice, changeTab,
-    canReload: !ready || blocked || !!notice || !!candidates && candidates.read.state !== "available",
+    collectionNotice: background?.notice, dismissCollectionNotice, locked,
+    canReload: tab === "job" || !ready || blocked || !!notice || !!candidates && candidates.read.state !== "available",
     reload: () => void load(tab === "acc"),
     connection: {
       saved, url, newSecret, urlChanged, credSet, locked, shownTest, testing, pending, time,
@@ -335,7 +360,7 @@ export function useConnectionConsole() {
     },
     capability: { grantView, pending, time, locked, saved, capabilities, reloadGrants, openGrant, runTest },
     accounts: { accs, pending, ready, locked, editName, status, updateAccount, candidates, discovered, q, setQ, openAdoption },
-    collection: { job, locked, setJob, saveJob, status, time, lastRun },
+    collection: { job, locked, setJob, saveJob, status, time, lastRun, tasks: background?.tasks },
     settings: { tz, locked, setTz, settings, saveTimezone },
     dialogs: {
       grantConfirm, closeGrant, updateWriteGrant, locked, grantPassword, grantView, enablingGrant, saved, setGrantPassword, notice,

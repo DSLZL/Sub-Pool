@@ -86,6 +86,10 @@ func (s *Service) UpdateMonitoringConfig(ctx context.Context, token string, inpu
 		WHERE singleton`, input.Enabled, input.IntervalSeconds, input.StaleAfterSeconds, input.RefreshOnChange, input.NearResetEnabled,
 		input.NearResetLeadSeconds, input.NearResetIntervalSeconds, input.StaleWarningsEnabled, time.Now().UTC(), input.UsageEnabled, input.UsageIntervalSeconds)
 	if err == nil {
+		_, err = tx.Exec(ctx, `UPDATE monitoring_worker SET setup_state='complete'
+			WHERE singleton AND (setup_state=$1 OR (setup_state='review_settings' AND $2))`, monitoringSetupPending, input.Enabled && input.UsageEnabled)
+	}
+	if err == nil {
 		c, err = readMonitoringConfig(ctx, tx, true)
 	}
 	if err == nil {
@@ -419,13 +423,21 @@ func (s *Service) GetMonitoringStatus(ctx context.Context, token string) (Monito
 	if err != nil {
 		return MonitoringStatus{}, err
 	}
-	result := MonitoringStatus{Enabled: policy.Enabled, ActiveReason: "ACTIVE_QUERY_SIDE_EFFECT"}
 	c, err := s.config(ctx, tx, false)
 	if err != nil {
 		return MonitoringStatus{}, err
 	}
+	result, err := s.readMonitoringStatus(ctx, tx, policy, c)
+	if err != nil {
+		return MonitoringStatus{}, err
+	}
+	return result, s.finish(ctx, tx, token, true)
+}
+
+func (s *Service) readMonitoringStatus(ctx context.Context, tx pgx.Tx, policy MonitoringConfig, c storedConfig) (MonitoringStatus, error) {
+	result := MonitoringStatus{Enabled: policy.Enabled, ActiveReason: "ACTIVE_QUERY_SIDE_EFFECT"}
 	var latestID *string
-	err = tx.QueryRow(ctx, `SELECT heartbeat_at,
+	err := tx.QueryRow(ctx, `SELECT heartbeat_at,
 		(SELECT id::text FROM collection_runs ORDER BY collection_runs.id DESC LIMIT 1),
 		(SELECT max(finished_at) FROM collection_jobs WHERE state='succeeded')
 		FROM monitoring_worker WHERE singleton`).Scan(&result.WorkerSeenAt, &latestID, &result.LastSuccessAt)
@@ -461,5 +473,5 @@ func (s *Service) GetMonitoringStatus(ctx context.Context, token string) (Monito
 			}
 		}
 	}
-	return result, s.finish(ctx, tx, token, true)
+	return result, nil
 }

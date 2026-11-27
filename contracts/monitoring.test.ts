@@ -66,6 +66,29 @@ test("monitoring status keeps historical success distinct from latest failure an
   await assert.rejects(malformed.status({}));
 });
 
+test("background status validates the exact five tasks, UTC plans and public error codes", async () => {
+  const idle = { state: "disabled", last_run_at: null, next_run_at: null, last_error: null };
+  const usage = { state: "scheduled", last_run_at: timestamp, next_run_at: timestamp, last_error: { at: timestamp, code: "UPSTREAM_ERROR" } };
+  const output = {
+    connection_revision: "2",
+    config: { revision: "2", enabled: true, interval_seconds: 300, stale_after_seconds: 1800, refresh_on_change: true,
+      near_reset_enabled: false, near_reset_lead_seconds: 600, near_reset_interval_seconds: 60, stale_warnings_enabled: true,
+      usage_enabled: true, usage_interval_seconds: 300, saved_at: timestamp },
+    monitoring: { enabled: true, worker_seen_at: null, worker_recent: false, next_scheduled_at: null,
+      last_success_at: null, latest_run: null, active_available: false, active_reason: "ACTIVE_QUERY_SIDE_EFFECT" },
+    tasks: { collection: idle, usage, wallet_notification: idle, estimate: idle, issuance: { ...idle, state: "unknown" } },
+    notice: "defaults_enabled",
+  };
+  const client = createMonitoringClient("https://example.test", async () => Response.json(output));
+  assert.deepEqual(await client.background({}), output);
+  const withUsage = (task: typeof usage) => ({ ...output, tasks: { ...output.tasks, usage: task } });
+  assert.equal(monitoringOutputs.background.safeParse(withUsage({ ...usage, state: "unknown" })).success, false);
+  assert.equal(monitoringOutputs.background.safeParse(withUsage({ ...usage, next_run_at: "2026-11-06T09:00:00+08:00" })).success, false);
+  assert.equal(monitoringOutputs.background.safeParse(withUsage({ ...usage, last_error: { ...usage.last_error, code: "upstream body" } })).success, false);
+  assert.equal(monitoringOutputs.background.safeParse({ ...output, tasks: { ...output.tasks, native_wallet_write: idle } }).success, false);
+  assert.equal(monitoringOutputs.dismissNotice.safeParse({ notice: "pending" }).success, false);
+});
+
 test("real Go PostgreSQL background collection and scoped observations through oRPC", {
   skip: !process.env.SUB_POOL_TEST_MONITORING_ORIGIN, timeout: 30000,
 }, async () => {

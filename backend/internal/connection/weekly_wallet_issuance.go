@@ -63,8 +63,14 @@ func (s *Service) weeklyIssuanceRecommendation(ctx context.Context, tx pgx.Tx, t
 	return out, err
 }
 
-func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant string, manual *weeklyWalletManual) (weeklyWalletEntry, error) {
+func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant string, manual *weeklyWalletManual) (_ weeklyWalletEntry, runErr error) {
 	var entry weeklyWalletEntry
+	var statusConfig storedConfig
+	var started time.Time
+	var reason string
+	if manual == nil {
+		defer func() { s.recordBackgroundAttempt(ctx, backgroundIssuance, statusConfig, started, reason, runErr) }()
+	}
 	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
 		return entry, err
@@ -100,7 +106,9 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 		if !weekly {
 			return entry, nil
 		}
-		return entry, s.recoverWeeklyIssuance(ctx, tx, env.config, env.member, id)
+		statusConfig = env.config
+		started, reason, err = s.recoverWeeklyIssuance(ctx, tx, env.config, env.member, id)
+		return entry, err
 	}
 	entry, _, actor, grant, err := s.weeklyIssuanceCandidate(ctx, tx, env, pool, manual)
 	if err != nil {
@@ -110,6 +118,7 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 		return entry, weeklyIssuanceConflict(manual)
 	}
 	c := env.config
+	statusConfig, started = c, time.Now().UTC()
 	var intent *WalletApplication
 	entry.State = "applied"
 	if entry.Issuance.Amount != "0" {
@@ -118,7 +127,11 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 			return entry, err
 		}
 		before, frozen, verified := s.nativeWalletUserFields(ctx, c, kind, secret, env.member.Binding.UpstreamUserID)
-		if !verified || !s.weeklyWalletWriteAvailable(ctx, c, kind, secret, true) {
+		if !verified {
+			reason = "WALLET_FIELDS_UNVERIFIED"
+			return entry, weeklyIssuanceConflict(manual)
+		}
+		if !s.weeklyWalletWriteAvailable(ctx, c, kind, secret, true) {
 			return entry, weeklyIssuanceConflict(manual)
 		}
 		entry.Issuance.Balance, entry.Issuance.Frozen = before, frozen
@@ -234,6 +247,9 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 	if err = dispatch.Commit(ctx); err != nil {
 		return entry, err
 	}
+	if entry.State != "applied" {
+		reason = intent.Reason
+	}
 	return entry, authorityErr
 }
 
@@ -244,19 +260,23 @@ func weeklyIssuanceConflict(manual *weeklyWalletManual) error {
 	return nil
 }
 
-func (s *Service) recoverWeeklyIssuance(ctx context.Context, tx pgx.Tx, c storedConfig, member Participant, id string) error {
+func (s *Service) recoverWeeklyIssuance(ctx context.Context, tx pgx.Tx, c storedConfig, member Participant, id string) (time.Time, string, error) {
 	out, err := scanWalletApplication(tx.QueryRow(ctx, `SELECT `+walletApplicationColumns+` FROM wallet_application_requests r WHERE r.id=$1`, id))
 	if err != nil {
-		return err
+		return time.Time{}, "", err
 	}
 	if out.State != "pending" || out.Details == nil || out.Details.NativeAdjustment == nil ||
 		out.Details.Input.SourceID != member.Binding.SourceID || out.Details.UpstreamUserID != member.Binding.UpstreamUserID {
-		return nil
+		return time.Time{}, "", nil
 	}
+	started := time.Now().UTC()
 	s.observeNativeWalletApplication(ctx, c, &out)
 	out.Details.Reasons = []string{out.Reason}
 	if err = saveWalletApplicationResult(ctx, tx, &out, "", "weekly_wallet"); err != nil {
-		return err
+		return started, "", err
 	}
-	return tx.Commit(ctx)
+	if err = tx.Commit(ctx); err != nil || out.State == "applied" {
+		return started, "", err
+	}
+	return started, out.Reason, nil
 }

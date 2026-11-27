@@ -279,6 +279,17 @@ func TestNativeWeeklyCollectorDurablePaginationAndManagedRefresh(t *testing.T) {
 	if state := read().NativeWeekly.State; state != "usage_denied" {
 		t.Fatal("denial omitted from current state", state)
 	}
+	var retryAt time.Time
+	if err := db.QueryRow(ctx, `UPDATE native_weekly_estimates SET retry_at=clock_timestamp()+interval '5 minutes'
+		WHERE result IS NULL RETURNING retry_at`).Scan(&retryAt); err != nil {
+		t.Fatal(err)
+	}
+	background, err := s.GetMonitoringBackground(ctx, token)
+	estimate := background.Tasks[backgroundEstimate]
+	if err != nil || estimate.LastRunAt == nil || estimate.LastError == nil || estimate.LastError.Code != "USAGE_DENIED" ||
+		estimate.NextRunAt == nil || !estimate.NextRunAt.Equal(retryAt) {
+		t.Fatal("estimate status omitted an actual error or applicable retry", estimate, err)
+	}
 	deny.Store(false)
 	retry()
 	repeat.Store(true)

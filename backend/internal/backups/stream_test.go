@@ -9,8 +9,11 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"testing"
+	"time"
 
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/connection"
+	"sub-pool/backend/internal/fakesub2api"
 )
 
 func TestStreamRejectsWrongKeyReorderedTruncatedAndExtendedFiles(t *testing.T) {
@@ -91,7 +94,11 @@ func TestStreamPreIssuanceCatalogAndHistoryProtection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeBackgroundAuthority, err := schemaBeforeBackgroundAuthority(current)
+	beforeMonitoring, err := schemaBeforeBackgroundMonitoring(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeBackgroundAuthority, err := schemaBeforeBackgroundAuthority(beforeMonitoring)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,11 +151,16 @@ func TestRestoreArchivesBeforeBackgroundAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	projected, err := schemaBeforeBackgroundAuthority(current)
+	beforeMonitoring, err := schemaBeforeBackgroundMonitoring(current)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = tx.Exec(ctx, `ALTER TABLE auth_users DROP COLUMN background_min_revision`); err != nil {
+	projected, err := schemaBeforeBackgroundAuthority(beforeMonitoring)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `ALTER TABLE auth_users DROP COLUMN background_min_revision;
+		ALTER TABLE monitoring_worker DROP COLUMN setup_state, DROP COLUMN background_results`); err != nil {
 		t.Fatal(err)
 	}
 	previous, err := readSchema(ctx, tx)
@@ -205,6 +217,136 @@ func TestRestoreArchivesBeforeBackgroundAuthority(t *testing.T) {
 	}
 	if err = f.pool.QueryRow(ctx, `SELECT background_min_revision FROM auth_users WHERE id=$1`, f.admin.ID).Scan(&minimum); err != nil || minimum != 7 {
 		t.Fatal("stream restore widened background authority", minimum, err)
+	}
+}
+
+func TestRestoreArchivesBeforeBackgroundMonitoring(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	upstream := httptest.NewServer(fakesub2api.New(fakesub2api.Options{}))
+	defer upstream.Close()
+	initial, err := f.connection.Get(ctx, f.token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.connection.Save(ctx, f.token, connection.SaveInput{
+		Revision: initial.Revision, BaseURL: upstream.URL, CredentialAction: "replace", Credential: "adm_sc_test_only_secret",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	exec(t, f.pool, `UPDATE monitoring_config SET enabled=true,usage_enabled=true,interval_seconds=420,usage_interval_seconds=660;
+		UPDATE monitoring_worker SET setup_state='pending',background_results='{"usage":{"last_run_at":"2026-11-26T12:00:00Z"}}'`)
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	current, err := readSchema(ctx, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous, err := schemaBeforeBackgroundMonitoring(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `ALTER TABLE monitoring_worker DROP COLUMN setup_state, DROP COLUMN background_results`); err != nil {
+		t.Fatal(err)
+	}
+	historical, err := readSchema(ctx, tx)
+	if err != nil || historical.Fingerprint != previous.Fingerprint {
+		t.Fatal("040 catalog projection diverged from the database", err)
+	}
+	legacy, err := capture(ctx, tx, previous, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var archive bytes.Buffer
+	encoder, err := newStreamEncoder(&archive, f.s.key, fullScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	footer, err := captureStream(ctx, tx, previous, fullScope, true, encoder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = encoder.finish(footer); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	converted, err := compatibleSnapshot(current, legacy)
+	if err != nil {
+		t.Fatal("040 JSON manifest was rejected", err)
+	}
+	candidate, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer candidate.Rollback(ctx)
+	if err = validateRows(ctx, candidate, current, converted); err != nil {
+		t.Fatal("040 JSON candidate was rejected", err)
+	}
+	if err = candidate.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	legacy.Migrations[backgroundAuthorityMigration] = "wrong"
+	if _, err = compatibleSnapshot(current, legacy); err == nil {
+		t.Fatal("accepted an incompatible manifest with the same business fingerprint")
+	}
+	plan, err := f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(archive.Bytes()))
+	if err != nil || plan.State != "ready" || plan.BeforeArchiveID == nil {
+		t.Fatal("040 stream was rejected", plan.State, plan.Blockers, err)
+	}
+	downloadBytes(t, f, *plan.BeforeArchiveID, plan.ID)
+	plan, err = f.s.Apply(ctx, f.token, ApplyInput{plan.ID, plan.TargetBasis, true})
+	if err != nil || plan.State != "applied" {
+		t.Fatal("040 stream did not restore", plan.State, err)
+	}
+	var paused bool
+	err = f.pool.QueryRow(ctx, `SELECT NOT c.enabled AND NOT c.usage_enabled AND c.interval_seconds=420 AND c.usage_interval_seconds=660
+		AND w.setup_state='complete' AND w.background_results='{}'::jsonb AND w.heartbeat_at IS NULL
+		FROM monitoring_config c CROSS JOIN monitoring_worker w`).Scan(&paused)
+	if err != nil || !paused {
+		t.Fatal("restore did not pause monitoring and clear setup and history", err)
+	}
+	token := login(t, f, f.admin.Username)
+	config, err := f.connection.Get(ctx, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.connection.Test(ctx, token, connection.TestInput{Revision: config.Revision, BaseURL: config.BaseURL}); err != nil {
+		t.Fatal(err)
+	}
+	config, err = f.connection.Get(ctx, token)
+	if err != nil || config.SourceID == nil {
+		t.Fatal("could not read the reverified connection", err)
+	}
+	adopted, err := f.connection.Adopt(ctx, token, connection.AdoptInput{SourceID: *config.SourceID,
+		ConnectionRevision: config.Revision, UpstreamID: "1", Name: "After recovery", Monitoring: true, SourceMode: "passive"})
+	if err != nil || adopted.Account == nil {
+		t.Fatal("could not adopt after verification", adopted.Read, err)
+	}
+	run, cancel := context.WithTimeout(ctx, 8*time.Second)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.connection.RunCollector(run)
+	}()
+	defer func() { cancel(); <-done }()
+	tick := time.NewTicker(30 * time.Millisecond)
+	defer tick.Stop()
+	for !f.connection.Heartbeat.Recent(time.Minute) {
+		select {
+		case <-run.Done():
+			t.Fatal("restored collector did not finish a pass")
+		case <-tick.C:
+		}
+	}
+	status, err := f.connection.GetMonitoringBackground(ctx, token)
+	if err != nil || status.Config.Enabled || status.Config.UsageEnabled || status.Notice != nil ||
+		status.Tasks["collection"].LastRunAt != nil || status.Tasks["usage"].LastRunAt != nil {
+		t.Fatal("reverification or adoption restarted collection after recovery", status, err)
 	}
 }
 

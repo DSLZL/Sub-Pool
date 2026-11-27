@@ -122,6 +122,7 @@ func TestMaintenanceSessionExpiryDuringActualDatabaseWait(t *testing.T) {
 
 func TestMaintenanceCollectorLeaderRunsQueuedLocalWorkWithoutCollection(t *testing.T) {
 	s, db, token, c, calls := maintenanceFixture(t)
+	savePausedMonitoring(t, s, token)
 	ctx := context.Background()
 	a := passiveManaged(t, s, token, c, 1)
 	fact := collectObservation(t, s, db, token, c, a)

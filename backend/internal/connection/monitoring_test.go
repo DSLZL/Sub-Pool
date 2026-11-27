@@ -147,6 +147,19 @@ func passiveManaged(t *testing.T, s *Service, token string, c Configuration, id 
 	return v.Account
 }
 
+func savePausedMonitoring(t *testing.T, s *Service, token string) {
+	t.Helper()
+	ctx := context.Background()
+	policy, err := s.GetMonitoringConfig(ctx, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.Enabled, policy.UsageEnabled = false, false
+	if _, err = s.UpdateMonitoringConfig(ctx, token, policy); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func queueAccount(t *testing.T, s *Service, token string, c Configuration, ids ...string) CollectionRun {
 	t.Helper()
 	r, err := s.QueueCollection(context.Background(), token, CollectInput{SourceID: *c.SourceID, ConnectionRevision: c.Revision, AccountIDs: ids})
@@ -547,6 +560,7 @@ func TestMonitoringIntentAndResultAuditFailuresRollBackAndRecoverUnknown(t *test
 
 func TestMonitoringLeaderReplacementPreservesSuccessAndInterruptsAbandonedReads(t *testing.T) {
 	s, pool, token := setup(t)
+	savePausedMonitoring(t, s, token)
 	ctx := context.Background()
 	server, f := monitoringServer(t)
 	c := save(t, s, token, server.URL)

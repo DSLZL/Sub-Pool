@@ -9,6 +9,38 @@ import (
 )
 
 const sourceExpiryMigration = "migrations/038_source_block_expiry.sql"
+const backgroundMonitoringMigration = "migrations/041_background_monitoring.sql"
+
+func schemaBeforeBackgroundMonitoring(shape schema) (schema, error) {
+	// Excluded rows still contribute their table descriptors to the archive fingerprint.
+	previous := shape
+	previous.Migrations = maps.Clone(shape.Migrations)
+	delete(previous.Migrations, backgroundMonitoringMigration)
+	previous.Tables = maps.Clone(shape.Tables)
+	worker := previous.Tables["monitoring_worker"]
+	worker.Columns = slices.DeleteFunc(slices.Clone(worker.Columns), func(c column) bool {
+		return c.Name == "setup_state" || c.Name == "background_results"
+	})
+	worker.Constraints = slices.DeleteFunc(slices.Clone(worker.Constraints), func(definition string) bool {
+		name, _, _ := strings.Cut(definition, ":")
+		switch name {
+		case "monitoring_worker_setup_state_check", "monitoring_worker_setup_state_not_null",
+			"monitoring_worker_background_results_check", "monitoring_worker_background_results_not_null":
+			return true
+		default:
+			return false
+		}
+	})
+	previous.Tables[worker.Name] = worker
+	descriptor, err := json.Marshal(slices.SortedFunc(maps.Values(previous.Tables), func(a, b tableSchema) int {
+		return strings.Compare(a.Name, b.Name)
+	}))
+	if err != nil {
+		return schema{}, err
+	}
+	previous.Fingerprint = hash(descriptor)
+	return previous, nil
+}
 
 // Derive the exact 037 catalog used to authenticate pre-expiry archive contents.
 func schemaBeforeSourceExpiry(shape schema) (schema, error) {
@@ -40,8 +72,23 @@ func schemaBeforeSourceExpiry(shape schema) (schema, error) {
 }
 
 func compatibleSnapshot(shape schema, data snapshot) (snapshot, error) {
-	if data.SchemaFingerprint == shape.Fingerprint {
+	if data.SchemaFingerprint == shape.Fingerprint && reflect.DeepEqual(data.Migrations, shape.Migrations) {
 		return data, nil
+	}
+	if _, present := shape.Migrations[backgroundMonitoringMigration]; present {
+		previous, err := schemaBeforeBackgroundMonitoring(shape)
+		if err != nil {
+			return snapshot{}, err
+		}
+		upgraded, err := compatibleSnapshot(previous, data)
+		if err != nil || !reflect.DeepEqual(upgraded.Migrations, previous.Migrations) {
+			return snapshot{}, ErrSchema
+		}
+		upgraded.SchemaFingerprint, upgraded.Migrations = shape.Fingerprint, shape.Migrations
+		return upgraded, nil
+	}
+	if data.SchemaFingerprint == shape.Fingerprint {
+		return snapshot{}, ErrSchema
 	}
 	if _, present := shape.Migrations[backgroundAuthorityMigration]; present {
 		return compatibleBackgroundAuthoritySnapshot(shape, data)

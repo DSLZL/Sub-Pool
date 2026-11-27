@@ -161,19 +161,21 @@ func (s *Service) usageDays(ctx context.Context, token string, input UsageCaptur
 	return result, s.finish(ctx, tx, token, true)
 }
 
+const usageDayScheduleCandidates = `FROM managed_accounts a
+		CROSS JOIN LATERAL (SELECT max(day) AS day FROM usage_day_jobs
+			WHERE source_id=a.source_id AND account_id=a.id AND scheduled AND checkpoint->>'weekly_only' IS DISTINCT FROM 'true') prior
+		CROSS JOIN LATERAL (SELECT greatest((a.created_at AT TIME ZONE 'UTC')::date,$3::date,prior.day+1) AS day) d
+		WHERE a.source_id=$1 AND a.monitoring AND a.identity_state='verified' AND a.resource_fingerprint IS NOT NULL
+			AND a.observed_connection_revision=$2::bigint`
+
 func scheduleUsageDays(ctx context.Context, tx pgx.Tx, policy MonitoringConfig, c storedConfig, now time.Time) error {
 	if c.SourceID == nil || !c.CredentialSet || !policy.Enabled || !policy.UsageEnabled || policy.UsageEnabledAt == nil {
 		return nil
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO usage_day_jobs AS j
 		(source_id,account_id,day,connection_revision,fingerprint,scheduled)
-		SELECT a.source_id,a.id,d.day,$2::bigint,a.resource_fingerprint,true
-		FROM managed_accounts a
-		CROSS JOIN LATERAL (SELECT max(day) AS day FROM usage_day_jobs
-			WHERE source_id=a.source_id AND account_id=a.id AND scheduled AND checkpoint->>'weekly_only' IS DISTINCT FROM 'true') prior
-		CROSS JOIN LATERAL (SELECT greatest((a.created_at AT TIME ZONE 'UTC')::date,$3::date,prior.day+1) AS day) d
-		WHERE a.source_id=$1 AND a.monitoring AND a.identity_state='verified' AND a.resource_fingerprint IS NOT NULL
-			AND a.observed_connection_revision=$2::bigint AND d.day <= $4::date
+		SELECT a.source_id,a.id,d.day,$2::bigint,a.resource_fingerprint,true `+usageDayScheduleCandidates+`
+		AND d.day <= $4::date
 		ORDER BY d.day,a.id LIMIT 32
 		ON CONFLICT(source_id,account_id,day) DO UPDATE SET scheduled=true,actor_id=NULL,actor_revision=NULL,
 			session_digest=NULL,revision=j.revision+1,
@@ -184,6 +186,15 @@ func scheduleUsageDays(ctx context.Context, tx pgx.Tx, policy MonitoringConfig, 
 		*c.SourceID, c.Revision, policy.UsageEnabledAt.UTC().Truncate(24*time.Hour), now.Truncate(24*time.Hour))
 	return err
 }
+
+const usageDayWork = `FROM usage_day_jobs j
+	JOIN managed_accounts a ON a.id=j.account_id
+	WHERE j.source_id=$1 AND j.state NOT IN ('complete','blocked') AND j.reason<>'SCOPED_READ'
+		AND a.monitoring AND a.identity_state='verified' AND (
+		  (NOT j.scheduled OR $2 AND j.checkpoint->>'weekly_only' IS DISTINCT FROM 'true')
+		    AND a.read_check->>'state'='available' AND a.observed_connection_revision=$3::text::bigint
+		  OR j.scheduled AND $4 AND j.checkpoint #>> '{weekly,connection_revision}'=$3
+		    AND j.checkpoint #>> '{weekly,account_revision}'=a.revision::text)`
 
 func (s *Service) nextUsageDay(ctx context.Context, leader *pgxpool.Conn) (usageDayJob, storedConfig, storedAccount, MonitoringConfig, error) {
 	var j usageDayJob
@@ -209,16 +220,9 @@ func (s *Service) nextUsageDay(ctx context.Context, leader *pgxpool.Conn) (usage
 	if err = scheduleUsageDays(ctx, tx, policy, c, now); err != nil {
 		return j, c, a, policy, err
 	}
-	j, err = scanUsageDay(tx.QueryRow(ctx, `SELECT `+usageDayColumns+` FROM usage_day_jobs j
-		JOIN managed_accounts a ON a.id=j.account_id
-		WHERE j.source_id=$1 AND j.state NOT IN ('complete','blocked') AND j.reason<>'SCOPED_READ'
-			AND a.monitoring AND a.identity_state='verified' AND (
-			  (NOT j.scheduled OR $2 AND j.checkpoint->>'weekly_only' IS DISTINCT FROM 'true')
-			    AND a.read_check->>'state'='available' AND a.observed_connection_revision=$3::text::bigint
-			  OR j.scheduled AND $5 AND j.checkpoint #>> '{weekly,connection_revision}'=$3
-			    AND j.checkpoint #>> '{weekly,account_revision}'=a.revision::text)
-			AND (j.retry_at<=clock_timestamp() OR j.reason='DAY_OPEN' AND j.day<$4::date)
-		ORDER BY j.updated_at,j.day,j.account_id LIMIT 1`, *c.SourceID, policy.Enabled && policy.UsageEnabled, c.Revision, now.Truncate(24*time.Hour), policy.Enabled))
+	j, err = scanUsageDay(tx.QueryRow(ctx, `SELECT `+usageDayColumns+` `+usageDayWork+`
+		AND (j.retry_at<=clock_timestamp() OR j.reason='DAY_OPEN' AND j.day<$5::date)
+		ORDER BY j.updated_at,j.day,j.account_id LIMIT 1`, *c.SourceID, policy.Enabled && policy.UsageEnabled, c.Revision, policy.Enabled, now.Truncate(24*time.Hour)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		if commit := tx.Commit(ctx); commit != nil {
 			err = commit

@@ -20,6 +20,7 @@ import (
 func TestRetiredTemporaryRoundsPreserveReadOnlyHistory(t *testing.T) {
 	ctx := context.Background()
 	s, db, token, config, calls := estimateFixture(t)
+	savePausedMonitoring(t, s, token)
 	account := passiveManaged(t, s, token, config, 1)
 	var actor, revision string
 	if err := db.QueryRow(ctx, `SELECT id,revision::text FROM auth_users WHERE role='admin' AND enabled LIMIT 1`).Scan(&actor, &revision); err != nil {

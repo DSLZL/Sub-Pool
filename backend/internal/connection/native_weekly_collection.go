@@ -259,8 +259,12 @@ func (s *Service) prepareNativeWeekly(ctx context.Context, tx pgx.Tx, a storedAc
 	return job, err
 }
 
+const nativeWeeklyScheduledAccounts = `FROM managed_accounts
+	WHERE source_id=$1 AND monitoring AND source_mode='passive' AND identity_state='verified'
+	AND snapshot #>> '{account,platform}'='openai' AND snapshot #>> '{account,type}'='oauth'`
+
 // The collector leader owns the estimate checkpoint. Only the daily collector reads upstream usage.
-func (s *Service) processNativeWeekly(ctx context.Context, after string) (string, error) {
+func (s *Service) processNativeWeekly(ctx context.Context, after string) (_ string, runErr error) {
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	release, err := s.Runtime.Enter(ctx)
@@ -282,9 +286,7 @@ func (s *Service) processNativeWeekly(ctx context.Context, after string) (string
 		return after, err
 	}
 	var account string
-	err = tx.QueryRow(ctx, `SELECT id FROM managed_accounts
-	 WHERE source_id=$1 AND monitoring AND source_mode='passive' AND identity_state='verified'
-	 AND snapshot #>> '{account,platform}'='openai' AND snapshot #>> '{account,type}'='oauth'
+	err = tx.QueryRow(ctx, `SELECT id `+nativeWeeklyScheduledAccounts+`
 	 ORDER BY (id <= $2),id LIMIT 1`, c.SourceID, after).Scan(&account)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
@@ -303,6 +305,23 @@ func (s *Service) processNativeWeekly(ctx context.Context, after string) (string
 	if err = tx.Commit(ctx); err != nil || job == nil {
 		return account, err
 	}
+	started := time.Now().UTC()
+	defer func() {
+		var reason string
+		switch job.Work.State {
+		case "usage_denied":
+			reason = "USAGE_DENIED"
+		case "usage_rate_limited":
+			reason = "RATE_LIMITED"
+		case "pagination_changed":
+			reason = "PAGINATION_CHANGED"
+		case "usage_invalid":
+			reason = "INVALID_RESPONSE"
+		case "cost_unavailable":
+			reason = "ACTUAL_COST_UNAVAILABLE"
+		}
+		s.recordBackgroundAttempt(ctx, backgroundEstimate, c, started, reason, runErr)
+	}()
 	local, err := s.pool.Begin(ctx)
 	if err != nil {
 		return account, err

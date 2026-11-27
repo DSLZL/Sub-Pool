@@ -104,6 +104,71 @@ func TestUsageDaysUpgradePreservesSettingsAndStartsDisabled(t *testing.T) {
 	}
 }
 
+func TestBackgroundMonitoringMigrationKeepsExistingSettings(t *testing.T) {
+	const next = "migrations/041_background_monitoring.sql"
+	names, err := fs.Glob(migrations, "migrations/*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := fstest.MapFS{}
+	for _, name := range names {
+		if name >= next {
+			continue
+		}
+		data, err := fs.ReadFile(migrations, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before[name] = &fstest.MapFile{Data: data}
+	}
+	for _, test := range []struct {
+		name     string
+		existing bool
+		managed  bool
+		state    string
+	}{
+		{"fresh", false, false, "pending"},
+		{"existing without accounts", true, false, "complete"},
+		{"existing with disabled collection", true, true, "review_settings"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pool := testdb.Open(t)
+			ctx := context.Background()
+			if err := apply(ctx, pool, before); err != nil {
+				t.Fatal(err)
+			}
+			if test.existing {
+				if _, err := pool.Exec(ctx, `INSERT INTO auth_users(id,username,role,password_hash,created_at)
+					VALUES ('AAAAAAAAAAAAAAAAAAAAAA','admin','admin','fixture',now())`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.managed {
+				if _, err := pool.Exec(ctx, `INSERT INTO connection_sources VALUES ('AAAAAAAAAAAAAAAAAAAAAA','https://example.invalid',now());
+					INSERT INTO managed_accounts(id,source_id,upstream_id,name,monitoring,source_mode,identity_state,snapshot,read_check,last_attempt_at,observed_at,observed_connection_revision,created_at,saved_at)
+					VALUES ('AAAAAAAAAAAAAAAAAAAAAA','AAAAAAAAAAAAAAAAAAAAAA',1,'Preserved',false,'passive','unverified','{}','{}',now(),now(),1,now(),now());
+					UPDATE monitoring_config SET usage_enabled=true,interval_seconds=720,usage_interval_seconds=960,revision=2,saved_at=now()`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				if err := Migrate(ctx, pool); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var state string
+			var enabled, usage bool
+			var interval, usageInterval int
+			err := pool.QueryRow(ctx, `SELECT w.setup_state,c.enabled,c.usage_enabled,c.interval_seconds,c.usage_interval_seconds
+				FROM monitoring_worker w CROSS JOIN monitoring_config c`).Scan(&state, &enabled, &usage, &interval, &usageInterval)
+			if err != nil || state != test.state || enabled || usage != test.managed ||
+				test.managed && (interval != 720 || usageInterval != 960) {
+				t.Fatalf("upgrade changed collection policy or setup state: %s %v %v %d %d %v", state, enabled, usage, interval, usageInterval, err)
+			}
+		})
+	}
+}
+
 func TestSecurityUpgradePreservesExistingHistoryAndBackfillsOnce(t *testing.T) {
 	pool := testdb.Open(t)
 	ctx := context.Background()

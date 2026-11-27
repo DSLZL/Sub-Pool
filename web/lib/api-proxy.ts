@@ -50,6 +50,7 @@ const outputs = {
     "/health/ready": monitoringOutputs.readiness,
     "/api/v1/monitoring/config": monitoringOutputs.config, "/api/v1/monitoring/config/update": monitoringOutputs.updateConfig,
     "/api/v1/monitoring/status": monitoringOutputs.status, "/api/v1/monitoring/collect": monitoringOutputs.collect,
+    "/api/v1/monitoring/background": monitoringOutputs.background, "/api/v1/monitoring/notice/dismiss": monitoringOutputs.dismissNotice,
     "/api/v1/monitoring/runs/list": monitoringOutputs.runs, "/api/v1/monitoring/runs/get": monitoringOutputs.run,
     "/api/v1/monitoring/accounts/get": monitoringOutputs.account,
   }),
@@ -173,6 +174,7 @@ const outputs = {
 };
 const reads = new Set(["/api/v1/security/public", "/api/v1/security/config", "/api/v1/security/source", "/api/v1/api-keys/access", "/api/v1/api-keys/catalog", "/health", "/health/ready", "/api/v1/auth/session", "/api/v1/access", "/api/v1/connection", "/api/v1/connection/impact", "/api/v1/settings", "/api/v1/monitoring/config", "/api/v1/monitoring/status"]);
 reads.add("/api/v1/connection/write-grants");
+reads.add("/api/v1/monitoring/background");
 
 export function trustedOrigin(value: string, allowLoopbackHTTP: boolean) {
   const url = new URL(value);

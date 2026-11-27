@@ -422,6 +422,12 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 		if actualWrites != 1 || writeRevision != changedSession.User.Revision {
 			t.Fatal("issuance did not dispatch once after the password change", actualWrites, writeRevision, changedSession.User.Revision)
 		}
+		background, err := s.GetMonitoringBackground(ctx, token)
+		issuance := background.Tasks[backgroundIssuance]
+		if err != nil || issuance.LastRunAt == nil || issuance.LastError != nil ||
+			issuance.NextRunAt != nil || issuance.State != "unknown" {
+			t.Fatal("issuing recorded a false plan or omitted the actual attempt", issuance, err)
+		}
 	}
 	step()
 	now := status()

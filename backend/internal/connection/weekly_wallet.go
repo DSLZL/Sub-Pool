@@ -95,6 +95,8 @@ func previousWeeklyWallet(ctx context.Context, tx pgx.Tx, p weeklyWalletPool, me
 	return &out, err
 }
 
+const weeklyWalletWorkerPools = `p.enabled AND (p.weekly_wallet->>'enabled'='true' OR p.weekly_wallet->>'auto_allocate'='true')`
+
 // Round robin keeps a blocked wallet from delaying the other members.
 func (s *Service) processWeeklyWallet(ctx context.Context, after string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -110,7 +112,7 @@ func (s *Service) processWeeklyWallet(ctx context.Context, after string) (string
 	 JOIN pool_contracts c ON c.pool_id=p.id AND c.revision=p.revision
 	 JOIN pool_contract_participants m ON m.contract_id=c.id
 	 JOIN participants x ON x.id=m.participant_id AND x.enabled AND x.deleted_at IS NULL
-	 WHERE p.enabled AND (p.weekly_wallet->>'enabled'='true' OR p.weekly_wallet->>'auto_allocate'='true')
+	 WHERE `+weeklyWalletWorkerPools+`
 	 ORDER BY ((m.participant_id,p.id)<=($1,$2)),m.participant_id,p.id LIMIT 1`, afterMember, afterPool).Scan(&pool, &member)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil

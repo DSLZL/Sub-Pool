@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { expect, test, type APIResponse, type Page, type Response } from "@playwright/test";
+import type { MonitoringBackground } from "../contracts/monitoring";
 import { fixtureBearer, fixtureKey, startServices } from "./services";
 
 const account = "Browser account";
@@ -216,6 +217,40 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
       await dialog.getByRole("button", { name: /保存|确认|纳管/ }).click();
       await expect(dialog).toBeHidden();
       await expect(page.getByRole("switch", { name: account + "的本地监控" })).toHaveAttribute("aria-checked", "true");
+      await test.step("首次纳管默认启用并呈现后台任务真实状态", async () => {
+        const background = async () => json<MonitoringBackground>(await page.request.get(app.origin + "/api/v1/monitoring/background"));
+        await expect.poll(async () => {
+          const current = await background();
+          return {
+            config: current.config, notice: current.notice,
+            collection: current.tasks.collection.last_run_at !== null,
+            usage: current.tasks.usage.last_run_at !== null,
+          };
+        }, { timeout: 30_000 }).toMatchObject({
+          config: { enabled: true, usage_enabled: true, interval_seconds: 300, usage_interval_seconds: 300 },
+          notice: "defaults_enabled", collection: true, usage: true,
+        });
+        await tab(page, "采集设置").click();
+        await expect(page.getByRole("switch", { name: "定时采集", exact: true })).toHaveAttribute("aria-checked", "true");
+        await expect(page.getByRole("switch", { name: /^定时采集用量/ })).toHaveAttribute("aria-checked", "true");
+        const table = page.getByRole("table").filter({ has: page.getByRole("columnheader", { name: "最近运行" }) });
+        await expect(table.getByRole("columnheader")).toHaveText(["任务", "最近运行", "下次计划", "最近错误"]);
+        for (const name of ["采集", "用量", "钱包通知采样", "估算", "发放"]) {
+          await expect(table.getByRole("cell", { name, exact: true })).toBeVisible();
+        }
+        const banner = page.getByText(/首次纳管后已开启定时采集与用量采集/);
+        await expect(banner).toBeVisible();
+        const viewport = page.viewportSize();
+        await page.setViewportSize({ width: 390, height: 844 });
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+        if (viewport) await page.setViewportSize(viewport);
+        await button(page, "知道了").click();
+        await expect(banner).toBeHidden();
+        expect((await background()).notice).toBeNull();
+        await button(page, "重读").click();
+        await expect(button(page, "保存")).toBeEnabled();
+        await expect(banner).toBeHidden();
+      });
       await setSchedule(page, true);
       await expect(async () => {
         await open("/console/observations");
@@ -1056,6 +1091,13 @@ test("周额度原生链路从可信估算到次周预发", async ({ page }) => 
     await button(page, "确认开启").click();
     await expect(button(page, "撤销钱包授权")).toBeVisible();
     await setSchedule(page, false);
+    // This fixture supplies the initial quota observation after adoption.
+    const [paused] = await Promise.all([
+      page.waitForResponse(response => response.url().endsWith("/api/v1/monitoring/config/update") && response.request().method() === "POST"),
+      button(page, "保存").click(),
+    ]);
+    expect(await json(paused)).toMatchObject({ enabled: false, usage_enabled: false });
+    await expect(button(page, "保存")).toBeEnabled();
     await tab(page, "账号纳管").click();
     await button(page, "纳管").click();
     const dialog = page.getByRole("dialog");
