@@ -123,6 +123,9 @@ func revokeLegacyInitialPasswords(ctx context.Context, tx pgx.Tx) (int, error) {
 		if err = revokeUserCredentials(ctx, tx, id, now); err != nil {
 			return 0, err
 		}
+		if err = revokeBackgroundAuthority(ctx, tx, id, now); err != nil {
+			return 0, err
+		}
 		if err = recordLocalCredentialEvent(ctx, tx, now, id, revision, "user.revoke_legacy_initial_password", "local:legacy-initial-password"); err != nil {
 			return 0, err
 		}

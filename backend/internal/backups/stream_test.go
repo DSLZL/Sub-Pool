@@ -91,8 +91,15 @@ func TestStreamPreIssuanceCatalogAndHistoryProtection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous, err := schemaBeforeWeeklyIssuance(current)
+	beforeBackgroundAuthority, err := schemaBeforeBackgroundAuthority(current)
 	if err != nil {
+		t.Fatal(err)
+	}
+	previous, err := schemaBeforeWeeklyIssuance(beforeBackgroundAuthority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `ALTER TABLE auth_users DROP COLUMN background_min_revision`); err != nil {
 		t.Fatal(err)
 	}
 	var raw bytes.Buffer
@@ -107,13 +114,13 @@ func TestStreamPreIssuanceCatalogAndHistoryProtection(t *testing.T) {
 	if err = encoder.finish(footer); err != nil {
 		t.Fatal(err)
 	}
-	if err = tx.Commit(ctx); err != nil {
+	if err = tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	legacy := raw.Bytes()
 	plan, err := f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(legacy))
 	if err != nil || plan.State != "ready" {
-		t.Fatalf("039 could not read a 038 protected archive: %s %v %v", plan.State, plan.Blockers, err)
+		t.Fatalf("current schema could not read a 038 protected archive: %s %v %v", plan.State, plan.Blockers, err)
 	}
 	seedEveryBusinessTable(t, f)
 	// Only the 039 ledgers should account for the protected-history blocker in this fixture.
@@ -121,6 +128,83 @@ func TestStreamPreIssuanceCatalogAndHistoryProtection(t *testing.T) {
 	plan, err = f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(legacy))
 	if err != nil || plan.State != "blocked" || !contains(plan.Blockers, "WEEKLY_WALLET_HISTORY_CHANGED") {
 		t.Fatalf("038 archive erased confirmed issuance history: %s %v %v", plan.State, plan.Blockers, err)
+	}
+}
+
+func TestRestoreArchivesBeforeBackgroundAuthority(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	exec(t, f.pool, `UPDATE auth_users SET revision=7 WHERE id=$1`, f.admin.ID)
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	current, err := readSchema(ctx, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projected, err := schemaBeforeBackgroundAuthority(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `ALTER TABLE auth_users DROP COLUMN background_min_revision`); err != nil {
+		t.Fatal(err)
+	}
+	previous, err := readSchema(ctx, tx)
+	if err != nil || previous.Fingerprint != projected.Fingerprint {
+		t.Fatal("historical catalog projection diverged from the database", err)
+	}
+	previous.Migrations = projected.Migrations
+	legacy, err := capture(ctx, tx, previous, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var archive bytes.Buffer
+	encoder, err := newStreamEncoder(&archive, f.s.key, fullScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	footer, err := captureStream(ctx, tx, previous, fullScope, true, encoder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = encoder.finish(footer); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	converted, err := compatibleSnapshot(current, legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer candidate.Rollback(ctx)
+	if err = validateRows(ctx, candidate, current, converted); err != nil {
+		t.Fatal("legacy JSON candidate was rejected", err)
+	}
+	var minimum int64
+	if err = candidate.QueryRow(ctx, `SELECT background_min_revision FROM `+tempTable("auth_users")+` WHERE id=$1`, f.admin.ID).Scan(&minimum); err != nil || minimum != 7 {
+		t.Fatal("legacy JSON widened background authority", minimum, err)
+	}
+	if err = candidate.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(archive.Bytes()))
+	if err != nil || plan.State != "ready" || plan.BeforeArchiveID == nil {
+		t.Fatal("previous streamed archive was rejected", plan.State, plan.Blockers, err)
+	}
+	downloadBytes(t, f, *plan.BeforeArchiveID, plan.ID)
+	plan, err = f.s.Apply(ctx, f.token, ApplyInput{plan.ID, plan.TargetBasis, true})
+	if err != nil || plan.State != "applied" {
+		t.Fatal("previous streamed archive did not restore", plan.State, err)
+	}
+	if err = f.pool.QueryRow(ctx, `SELECT background_min_revision FROM auth_users WHERE id=$1`, f.admin.ID).Scan(&minimum); err != nil || minimum != 7 {
+		t.Fatal("stream restore widened background authority", minimum, err)
 	}
 }
 

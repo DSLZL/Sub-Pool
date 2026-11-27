@@ -147,13 +147,16 @@ func (s *Service) processMaintenance(ctx context.Context, conn *pgxpool.Conn) (b
 		return false, err
 	}
 	err = s.executeMaintenance(ctx, conn, p.ID)
-	if errors.Is(err, auth.ErrUnauthorized) || errors.Is(err, auth.ErrForbidden) {
+	if auth.BackgroundAuthorityLost(err) {
 		tx, err = conn.Begin(ctx)
 		if err != nil {
 			return true, err
 		}
 		defer tx.Rollback(ctx)
 		p, err = scanMaintenance(tx.QueryRow(ctx, `SELECT `+maintenanceColumns+` FROM maintenance_plans WHERE id=$1 AND state='running' FOR UPDATE`, p.ID))
+		if errors.Is(err, auth.ErrNotFound) {
+			return true, nil
+		}
 		if err == nil {
 			err = finishMaintenance(ctx, tx, p, "failed", "ACTOR_UNAVAILABLE", nil)
 		}
@@ -170,16 +173,21 @@ func (s *Service) executeMaintenance(ctx context.Context, conn *pgxpool.Conn, id
 	}
 	defer tx.Rollback(ctx)
 	var actor, revision string
-	var digest []byte
-	if err = tx.QueryRow(ctx, `SELECT queued_actor_id,queued_actor_revision::text,queued_digest FROM maintenance_plans WHERE id=$1`, id).Scan(&actor, &revision, &digest); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT queued_actor_id,queued_actor_revision::text FROM maintenance_plans WHERE id=$1`, id).Scan(&actor, &revision); err != nil {
 		return err
 	}
-	authorize := func() error { return s.auth.AuthorizeQueuedAdmin(ctx, tx, digest, actor, revision) }
+	authorize := func() error {
+		_, err := s.auth.AuthorizeBackgroundAdmin(ctx, tx, actor, revision)
+		return err
+	}
 	if err = authorize(); err != nil {
-		if !errors.Is(err, auth.ErrUnauthorized) && !errors.Is(err, auth.ErrForbidden) {
+		if !auth.BackgroundAuthorityLost(err) {
 			return err
 		}
 		p, e := scanMaintenance(tx.QueryRow(ctx, `SELECT `+maintenanceColumns+` FROM maintenance_plans WHERE id=$1 AND state='running' FOR UPDATE`, id))
+		if errors.Is(e, auth.ErrNotFound) {
+			return nil
+		}
 		if e != nil {
 			return e
 		}
@@ -201,7 +209,7 @@ func (s *Service) executeMaintenance(ctx context.Context, conn *pgxpool.Conn, id
 		return tx.Commit(ctx)
 	}
 	if err = authorize(); err != nil {
-		if !errors.Is(err, auth.ErrUnauthorized) && !errors.Is(err, auth.ErrForbidden) {
+		if !auth.BackgroundAuthorityLost(err) {
 			return err
 		}
 		return finishMaintenance(ctx, tx, p, "failed", "ACTOR_UNAVAILABLE", nil)
@@ -217,7 +225,7 @@ func (s *Service) executeMaintenance(ctx context.Context, conn *pgxpool.Conn, id
 		return finishMaintenance(ctx, tx, p, "expired", "BASIS_CHANGED", authorize)
 	}
 	if err = authorize(); err != nil {
-		if !errors.Is(err, auth.ErrUnauthorized) && !errors.Is(err, auth.ErrForbidden) {
+		if !auth.BackgroundAuthorityLost(err) {
 			return err
 		}
 		return finishMaintenance(ctx, tx, p, "failed", "ACTOR_UNAVAILABLE", nil)

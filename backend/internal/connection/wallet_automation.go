@@ -29,7 +29,7 @@ type walletAutomationAuthority struct {
 
 func (s *Service) walletApplicationActor(ctx context.Context, tx pgx.Tx, token string, automatic *walletAutomationAuthority) (auth.Identity, error) {
 	if automatic != nil {
-		return s.auth.AuthorizeAutomationAdmin(ctx, tx, automatic.ActorID, automatic.ActorRevision)
+		return s.auth.AuthorizeBackgroundAdmin(ctx, tx, automatic.ActorID, automatic.ActorRevision)
 	}
 	return s.authorize(ctx, tx, token, true)
 }

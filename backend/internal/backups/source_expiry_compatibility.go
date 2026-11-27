@@ -43,6 +43,9 @@ func compatibleSnapshot(shape schema, data snapshot) (snapshot, error) {
 	if data.SchemaFingerprint == shape.Fingerprint {
 		return data, nil
 	}
+	if _, present := shape.Migrations[backgroundAuthorityMigration]; present {
+		return compatibleBackgroundAuthoritySnapshot(shape, data)
+	}
 	if _, present := shape.Migrations[weeklyIssuanceMigration]; present {
 		previous, err := schemaBeforeWeeklyIssuance(shape)
 		if err != nil {

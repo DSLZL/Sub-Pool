@@ -182,7 +182,7 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 	env, active, err = s.weeklyWalletGroupEnvironment(ctx, dispatch, participant, manual)
 	var authorityErr error
 	if err != nil {
-		if !weeklyIssuanceAuthorityLost(err) {
+		if !auth.BackgroundAuthorityLost(err) {
 			return entry, err
 		}
 		authorityErr = err
@@ -190,7 +190,7 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 	if active {
 		current, _, _, _, err := s.weeklyIssuanceCandidate(ctx, dispatch, env, pool, manual)
 		if err != nil {
-			if !weeklyIssuanceAuthorityLost(err) {
+			if !auth.BackgroundAuthorityLost(err) {
 				return entry, err
 			}
 			authorityErr = err
@@ -203,7 +203,7 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 			err = s.postNativeWalletAdjustment(ctx, dispatch, env.config, kind, secret, grant, intent, func() (bool, error) {
 				if manual != nil {
 					if _, err := s.auth.AuthorizeAdminSession(ctx, dispatch, manual.token); err != nil {
-						if weeklyIssuanceAuthorityLost(err) {
+						if auth.BackgroundAuthorityLost(err) {
 							authorityErr = err
 							return false, nil
 						}
@@ -242,10 +242,6 @@ func weeklyIssuanceConflict(manual *weeklyWalletManual) error {
 		return auth.ErrConflict
 	}
 	return nil
-}
-
-func weeklyIssuanceAuthorityLost(err error) bool {
-	return errors.Is(err, auth.ErrUnauthorized) || errors.Is(err, auth.ErrForbidden) || errors.Is(err, auth.ErrPasswordChangeRequired)
 }
 
 func (s *Service) recoverWeeklyIssuance(ctx context.Context, tx pgx.Tx, c storedConfig, member Participant, id string) error {

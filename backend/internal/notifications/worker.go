@@ -215,10 +215,11 @@ func (s *Service) dispatch(ctx context.Context, conn *pgxpool.Conn, id string) e
 		if n.details.ActorID == nil || n.actorRevision == nil {
 			return auth.ErrUnauthorized
 		}
-		return s.auth.AuthorizeQueuedAdmin(ctx, tx, n.digest, *n.details.ActorID, *n.actorRevision)
+		_, err := s.auth.AuthorizeBackgroundAdmin(ctx, tx, *n.details.ActorID, *n.actorRevision)
+		return err
 	}
 	if e = authorize(); e != nil {
-		if errors.Is(e, auth.ErrUnauthorized) || errors.Is(e, auth.ErrForbidden) {
+		if auth.BackgroundAuthorityLost(e) {
 			return finish(ctx, tx, n, delivery{state: "skipped", reason: "ACTOR_UNAVAILABLE"})
 		}
 		return e
@@ -266,7 +267,7 @@ func (s *Service) dispatch(ctx context.Context, conn *pgxpool.Conn, id string) e
 		return finish(ctx, tx, n, delivery{state: "skipped", reason: "SECRET_STORAGE_UNAVAILABLE"})
 	}
 	if e = authorize(); e != nil {
-		if errors.Is(e, auth.ErrUnauthorized) || errors.Is(e, auth.ErrForbidden) {
+		if auth.BackgroundAuthorityLost(e) {
 			return finish(ctx, tx, n, delivery{state: "skipped", reason: "ACTOR_UNAVAILABLE"})
 		}
 		return e

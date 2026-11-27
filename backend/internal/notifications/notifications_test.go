@@ -383,7 +383,7 @@ func TestResendUsesOnlyFixedEndpointAndRequiresAnUnambiguousReceipt(t *testing.T
 	}
 }
 
-func TestQueuedTestsRecheckActorAndConfigurationAfterObservedWait(t *testing.T) {
+func TestQueuedTestsKeepAuthorityAfterSessionExpiryAndCheckConfiguration(t *testing.T) {
 	s, token := setup(t)
 	sink := newSink(t)
 	c := sinkConfig(t, s, token, sink)
@@ -442,8 +442,36 @@ func TestQueuedTestsRecheckActorAndConfigurationAfterObservedWait(t *testing.T) 
 	}
 	var state, reason string
 	e = s.pool.QueryRow(context.Background(), `SELECT state,reason FROM notifications WHERE id=$1`, n.ID).Scan(&state, &reason)
-	if e != nil || state != "skipped" || reason != "ACTOR_UNAVAILABLE" || sink.count.Load() != 0 {
-		t.Fatal("expired actor dispatched", state, reason, e)
+	if e != nil || state != "accepted" || reason != "TRANSPORT_ACCEPTED" || sink.count.Load() != 1 {
+		t.Fatal("session expiry stopped the queued test email", state, reason, e)
+	}
+}
+
+func TestClaimedTestEmailRechecksRevokedOwnerBeforeSending(t *testing.T) {
+	s, token := setup(t)
+	ctx := context.Background()
+	sink := newSink(t)
+	c := sinkConfig(t, s, token, sink)
+	n := request(t, s, token, c.Revision, 1)
+	exec(t, s.pool, `UPDATE notifications SET state='dispatching',reason='DISPATCHING',started_at=clock_timestamp() WHERE id=$1`, n.ID)
+	owner, err := s.auth.Current(ctx, token, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.auth.ResetAdministratorPassword(ctx, owner.User.Username, "RecoveredTest123"); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if err = s.dispatch(ctx, conn, n.ID); err != nil {
+		t.Fatal(err)
+	}
+	var state, reason string
+	if err = conn.QueryRow(ctx, `SELECT state,reason FROM notifications WHERE id=$1`, n.ID).Scan(&state, &reason); err != nil || state != "skipped" || reason != "ACTOR_UNAVAILABLE" || sink.count.Load() != 0 {
+		t.Fatal("claimed test bypassed revoked authority", state, reason, err)
 	}
 }
 

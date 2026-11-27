@@ -111,6 +111,9 @@ func (s *Service) ResetAdministratorPassword(ctx context.Context, username, next
 	if err = revokeUserCredentials(ctx, tx, id, now); err != nil {
 		return err
 	}
+	if err = revokeBackgroundAuthority(ctx, tx, id, now); err != nil {
+		return err
+	}
 	if err = recordLocalCredentialEvent(ctx, tx, now, id, revision, "user.reset_password_local", "local:reset-password"); err != nil {
 		return err
 	}

@@ -220,20 +220,17 @@ func (s *Service) loadStreamCandidate(ctx context.Context, tx pgx.Tx, shape sche
 		return footer, ErrInvalid
 	}
 	sourceShape := shape
-	if meta.SchemaFingerprint != shape.Fingerprint || !reflect.DeepEqual(meta.Migrations, shape.Migrations) {
-		sourceShape, err = schemaBeforeWeeklyIssuance(shape)
+	for _, previous := range []func(schema) (schema, error){schemaBeforeBackgroundAuthority, schemaBeforeWeeklyIssuance, schemaBeforeSourceExpiry} {
+		if meta.SchemaFingerprint == sourceShape.Fingerprint && reflect.DeepEqual(meta.Migrations, sourceShape.Migrations) {
+			break
+		}
+		sourceShape, err = previous(sourceShape)
 		if err != nil {
 			return footer, err
 		}
-		if meta.SchemaFingerprint != sourceShape.Fingerprint || !reflect.DeepEqual(meta.Migrations, sourceShape.Migrations) {
-			sourceShape, err = schemaBeforeSourceExpiry(sourceShape)
-			if err != nil {
-				return footer, err
-			}
-			if meta.SchemaFingerprint != sourceShape.Fingerprint || !reflect.DeepEqual(meta.Migrations, sourceShape.Migrations) {
-				return footer, ErrSchema
-			}
-		}
+	}
+	if meta.SchemaFingerprint != sourceShape.Fingerprint || !reflect.DeepEqual(meta.Migrations, sourceShape.Migrations) {
+		return footer, ErrSchema
 	}
 	canonical, _ := json.Marshal(meta)
 	if !bytes.Equal(canonical, header) {
@@ -291,6 +288,11 @@ func (s *Service) loadStreamCandidate(ctx context.Context, tx pgx.Tx, shape sche
 	if _, exists := sourceShape.Tables["weekly_wallet_issuances"]; !exists {
 		sequence := shape.Tables["weekly_wallet_issuances"].Columns[0].Sequence
 		sequences = append(sequences, sequenceNext{Table: "weekly_wallet_issuances", Column: "id", Next: sequence.Start})
+	}
+	if shape.Migrations[backgroundAuthorityMigration] != "" && sourceShape.Migrations[backgroundAuthorityMigration] == "" {
+		if _, err = tx.Exec(ctx, `UPDATE `+tempTable("auth_users")+` SET background_min_revision=revision`); err != nil {
+			return footer, err
+		}
 	}
 	if err = validateCandidate(ctx, tx, shape, m.IncludeSecrets, sequences); err != nil {
 		return footer, err

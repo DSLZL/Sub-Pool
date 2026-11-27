@@ -30,7 +30,7 @@ type UsageDays struct {
 
 type usageDayJob struct {
 	source, account, connection string
-	fingerprint, digest         []byte
+	fingerprint                 []byte
 	actor, actorRevision        *string
 	revision                    int64
 	day                         time.Time
@@ -42,12 +42,12 @@ type usageDayJob struct {
 	ranges                      []usageDayRange
 }
 
-const usageDayColumns = `j.source_id,j.account_id,j.connection_revision::text,j.fingerprint,j.session_digest,
+const usageDayColumns = `j.source_id,j.account_id,j.connection_revision::text,j.fingerprint,
 	j.actor_id,j.actor_revision::text,j.revision,j.day,j.scheduled,j.work_capture_id::text,j.published_capture_id::text,j.state,j.reason,j.checkpoint`
 
 func scanUsageDay(row pgx.Row) (usageDayJob, error) {
 	var j usageDayJob
-	err := row.Scan(&j.source, &j.account, &j.connection, &j.fingerprint, &j.digest,
+	err := row.Scan(&j.source, &j.account, &j.connection, &j.fingerprint,
 		&j.actor, &j.actorRevision, &j.revision, &j.day, &j.scheduled, &j.workCapture, &j.published, &j.state, &j.reason, &j.checkpoint)
 	return j, err
 }
@@ -248,9 +248,9 @@ func (s *Service) nextUsageDay(ctx context.Context, leader *pgxpool.Conn) (usage
 		return j, c, a, policy, pgx.ErrNoRows
 	}
 	if !j.scheduled {
-		err = s.auth.AuthorizeQueuedAdmin(ctx, tx, j.digest, *j.actor, *j.actorRevision)
+		_, err = s.auth.AuthorizeBackgroundAdmin(ctx, tx, *j.actor, *j.actorRevision)
 		if err != nil {
-			if !errors.Is(err, auth.ErrForbidden) && !errors.Is(err, auth.ErrUnauthorized) && !errors.Is(err, auth.ErrPasswordChangeRequired) {
+			if !auth.BackgroundAuthorityLost(err) {
 				return j, c, a, policy, err
 			}
 			_, err = tx.Exec(ctx, `UPDATE usage_day_jobs SET state='blocked',reason='AUTHORITY_CHANGED',revision=revision+1,updated_at=now()

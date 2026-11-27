@@ -414,7 +414,7 @@ func TestMonitoringCooldownFailureRetentionAndRawSourceFreshness(t *testing.T) {
 	}
 }
 
-func TestMonitoringQueuedBindingsAndSessionRevocationPreventDispatch(t *testing.T) {
+func TestMonitoringQueuedBindingsAndLogout(t *testing.T) {
 	s, pool, token := setup(t)
 	ctx := context.Background()
 	server, f := monitoringServer(t)
@@ -447,7 +447,6 @@ func TestMonitoringQueuedBindingsAndSessionRevocationPreventDispatch(t *testing.
 			if err := s.auth.Logout(ctx, token); err != nil {
 				t.Fatal(err)
 			}
-			want = "ACTOR_UNAVAILABLE"
 		}
 		processQueued(t, s)
 		if change == "logout" {
@@ -458,8 +457,15 @@ func TestMonitoringQueuedBindingsAndSessionRevocationPreventDispatch(t *testing.
 			token = fresh
 		}
 		v, err := s.GetCollectionRun(ctx, token, r.ID, "0", 100)
-		if err != nil || v.Jobs[0].Reason != want || f.calls.Load() != before {
-			t.Fatalf("%s queued work retargeted or outlived authority: %+v %v", change, v, err)
+		if err != nil || len(v.Jobs) != 1 {
+			t.Fatalf("%s queued work readback: %+v %v", change, v, err)
+		}
+		if change == "logout" {
+			if v.Jobs[0].State != "succeeded" || f.calls.Load() <= before {
+				t.Fatalf("logout stopped authorized collection: %+v", v.Jobs[0])
+			}
+		} else if v.Jobs[0].Reason != want || f.calls.Load() != before {
+			t.Fatalf("%s retargeted queued work: %+v", change, v.Jobs[0])
 		}
 	}
 }
@@ -736,11 +742,11 @@ func TestMonitoringQueuedSessionExpiryAfterObservedNetworkAndConfigWait(t *testi
 				}
 				var state string
 				var facts int
-				if err := pool.QueryRow(ctx, `SELECT reason FROM collection_jobs WHERE run_id=$1`, r.ID).Scan(&state); err != nil || state != "ACTOR_UNAVAILABLE" {
-					t.Fatal("expired queued actor persisted protected result")
+				if err := pool.QueryRow(ctx, `SELECT state FROM collection_jobs WHERE run_id=$1`, r.ID).Scan(&state); err != nil || state != "succeeded" {
+					t.Fatal("session expiry stopped queued collection", state, err)
 				}
-				if err := pool.QueryRow(ctx, `SELECT count(*) FROM quota_observations`).Scan(&facts); err != nil || facts != 0 {
-					t.Fatal("late response became a protected snapshot")
+				if err := pool.QueryRow(ctx, `SELECT count(*) FROM quota_observations`).Scan(&facts); err != nil || facts != 1 {
+					t.Fatal("authorized snapshot was not persisted", facts, err)
 				}
 			} else {
 				locker, err := pool.Begin(ctx)

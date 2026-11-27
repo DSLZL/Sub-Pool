@@ -90,19 +90,14 @@ func TestPendingPasswordGatesBrowserKeysAndAutomation(t *testing.T) {
 	}
 	requireKeyState(t, s, readKey, ErrPasswordChangeRequired)
 	requireKeyState(t, s, managementKey, ErrPasswordChangeRequired)
-	digest, err := tokenDigest(token)
-	if err != nil {
-		t.Fatal(err)
-	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	queued := s.AuthorizeQueuedAdmin(ctx, tx, digest, admin.ID, admin.Revision)
-	_, automation := s.AuthorizeAutomationAdmin(ctx, tx, admin.ID, admin.Revision)
+	_, background := s.AuthorizeBackgroundAdmin(ctx, tx, admin.ID, admin.Revision)
 	_ = tx.Rollback(ctx)
-	if !errors.Is(queued, ErrPasswordChangeRequired) || !errors.Is(automation, ErrPasswordChangeRequired) {
-		t.Fatal("background authority did not enforce the restriction", queued, automation)
+	if !errors.Is(background, ErrPasswordChangeRequired) {
+		t.Fatal("background authority did not enforce the restriction", background)
 	}
 	if err := s.Logout(ctx, token); err != nil {
 		t.Fatal("restricted session could not log out", err)

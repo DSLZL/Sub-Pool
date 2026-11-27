@@ -348,8 +348,8 @@ func (s *Service) weeklyWalletGroupCandidate(ctx context.Context, tx pgx.Tx, env
 		if manual != nil {
 			p.actorID = actor.ID
 		} else if p.ID == anchor && p.current(c) {
-			identity, authErr := s.auth.AuthorizeAutomationAdmin(ctx, tx, p.Control.ActorID, p.Control.ActorRevision)
-			if authErr != nil && !errors.Is(authErr, auth.ErrUnauthorized) && !errors.Is(authErr, auth.ErrForbidden) {
+			identity, authErr := s.auth.AuthorizeBackgroundAdmin(ctx, tx, p.Control.ActorID, p.Control.ActorRevision)
+			if authErr != nil && !auth.BackgroundAuthorityLost(authErr) {
 				return entry, driver, issues, "", authErr
 			}
 			p.actorID = identity.ID

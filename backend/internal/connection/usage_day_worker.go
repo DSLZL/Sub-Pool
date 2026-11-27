@@ -79,8 +79,8 @@ func (s *Service) saveUsageDayBatch(ctx context.Context, leader *pgxpool.Conn, j
 	}
 	var authorityErr error
 	if !job.scheduled {
-		authorityErr = s.auth.AuthorizeQueuedAdmin(ctx, tx, job.digest, *job.actor, *job.actorRevision)
-		if authorityErr != nil && !errors.Is(authorityErr, auth.ErrForbidden) && !errors.Is(authorityErr, auth.ErrUnauthorized) && !errors.Is(authorityErr, auth.ErrPasswordChangeRequired) {
+		_, authorityErr = s.auth.AuthorizeBackgroundAdmin(ctx, tx, *job.actor, *job.actorRevision)
+		if authorityErr != nil && !auth.BackgroundAuthorityLost(authorityErr) {
 			return authorityErr
 		}
 	}

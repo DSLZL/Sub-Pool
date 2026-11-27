@@ -103,7 +103,7 @@ func TestFailedCollectionNotificationIsAtomicDeduplicatedAndNotAPermanentFailure
 	}
 }
 
-func TestCollectionNotificationWaitCannotCommitAnExpiredManualActor(t *testing.T) {
+func TestCollectionNotificationWaitOutlivesExpiredSession(t *testing.T) {
 	s, _, token := setup(t)
 	ctx := context.Background()
 	server, f := monitoringServer(t)
@@ -154,18 +154,18 @@ func TestCollectionNotificationWaitCannotCommitAnExpiredManualActor(t *testing.T
 	if e = block.Commit(ctx); e != nil {
 		t.Fatal(e)
 	}
-	if e = <-done; e == nil {
-		t.Fatal("expired collection actor committed after event wait")
+	if e = <-done; e != nil {
+		t.Fatal("session expiry stopped authorized failure reporting", e)
 	}
 	var count int
-	if e = s.pool.QueryRow(ctx, `SELECT count(*) FROM notifications`).Scan(&count); e != nil || count != 0 {
-		t.Fatal("expired collection produced notification", e)
+	if e = s.pool.QueryRow(ctx, `SELECT count(*) FROM notifications WHERE kind='collection_failed'`).Scan(&count); e != nil || count != 1 {
+		t.Fatal("failed collection did not commit its notification", count, e)
 	}
 	if e = recoverCollections(ctx, conn); e != nil {
 		t.Fatal(e)
 	}
 	var state string
-	if e = s.pool.QueryRow(ctx, `SELECT state FROM collection_jobs`).Scan(&state); e != nil || state != "interrupted" {
-		t.Fatal("rolled-back result was asserted successful", state, e)
+	if e = s.pool.QueryRow(ctx, `SELECT state FROM collection_jobs`).Scan(&state); e != nil || state != "failed" {
+		t.Fatal("collection failure lost its terminal result", state, e)
 	}
 }

@@ -352,8 +352,7 @@ func (s *Service) executeCollection(ctx context.Context, conn *pgxpool.Conn, j C
 	var reason string
 	var selected bool
 	var actor, revision *string
-	var digest []byte
-	err = tx.QueryRow(ctx, `SELECT reason,selected,actor_id,actor_revision::text,actor_digest FROM collection_runs WHERE id=$1`, j.RunID).Scan(&reason, &selected, &actor, &revision, &digest)
+	err = tx.QueryRow(ctx, `SELECT reason,selected,actor_id,actor_revision::text FROM collection_runs WHERE id=$1`, j.RunID).Scan(&reason, &selected, &actor, &revision)
 	if err != nil {
 		return err
 	}
@@ -364,11 +363,15 @@ func (s *Service) executeCollection(ctx context.Context, conn *pgxpool.Conn, j C
 		if actor == nil || revision == nil {
 			return auth.ErrUnauthorized
 		}
-		return s.auth.AuthorizeQueuedAdmin(ctx, tx, digest, *actor, *revision)
+		_, err := s.auth.AuthorizeBackgroundAdmin(ctx, tx, *actor, *revision)
+		return err
 	}
 	if err = authorize(); err != nil {
-		if errors.Is(err, auth.ErrUnauthorized) || errors.Is(err, auth.ErrForbidden) {
-			return s.finishCollection(ctx, tx, j, "skipped", "ACTOR_UNAVAILABLE", nil, nil, nil)
+		if auth.BackgroundAuthorityLost(err) {
+			err = s.finishCollection(ctx, tx, j, "skipped", "ACTOR_UNAVAILABLE", nil, nil, nil)
+			if errors.Is(err, auth.ErrConflict) {
+				return nil
+			}
 		}
 		return err
 	}

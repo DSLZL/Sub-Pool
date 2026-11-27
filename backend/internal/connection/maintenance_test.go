@@ -295,12 +295,19 @@ func TestMaintenanceQueuedAuthorityAndInterruptedRecoveryDoNotReplay(t *testing.
 				t.Fatal(err)
 			}
 			p, err = scanMaintenance(conn.QueryRow(ctx, `SELECT `+maintenanceColumns+` FROM maintenance_plans WHERE id=$1`, p.ID))
-			if err != nil || p.State != "failed" || p.ResultID != nil || p.FinishedAt == nil {
-				t.Fatal("unqualified/crashed queued principal was replayed", p, err)
+			if err != nil || p.FinishedAt == nil {
+				t.Fatal("queued maintenance did not finish", p, err)
+			}
+			if condition == "expired" {
+				if p.State != "applied" || p.ResultID == nil {
+					t.Fatal("session expiry stopped authorized maintenance", p)
+				}
+			} else if p.State != "failed" || p.ResultID != nil {
+				t.Fatal("unqualified/crashed queued work was applied", p)
 			}
 			processed, err := s.processMaintenance(ctx, conn)
 			if err != nil || processed {
-				t.Fatal("failed job was automatically replayed", processed, err)
+				t.Fatal("terminal job was automatically replayed", processed, err)
 			}
 		})
 	}

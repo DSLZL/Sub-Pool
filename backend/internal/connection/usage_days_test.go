@@ -1,7 +1,9 @@
 package connection
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"math/big"
 	"net/http"
@@ -15,6 +17,80 @@ import (
 	"sub-pool/backend/internal/auth"
 	"sub-pool/backend/internal/fakesub2api"
 )
+
+func TestManualUsageDayContinuesAfterLogoutOrExpiry(t *testing.T) {
+	for _, endSession := range []string{"logout", "expiry"} {
+		t.Run(endSession, func(t *testing.T) {
+			s, pool, token := setup(t)
+			ctx := context.Background()
+			day := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -1)
+			upstream := httptest.NewServer(fakesub2api.New(fakesub2api.Options{At: day.Add(time.Hour), UsageRows: 900, UsageSpacing: time.Second}))
+			defer upstream.Close()
+			c := save(t, s, token, upstream.URL)
+			a := adoptManaged(t, s, token, c, 1, "Queued day")
+			input := UsageCaptureInput{AccountReadInput: readInput(a, c), StartAt: day.Format(time.RFC3339), EndAt: day.AddDate(0, 0, 1).Format(time.RFC3339)}
+			body, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const origin = "http://127.0.0.1:3000"
+			boundary, err := auth.NewHandler(s.auth, origin, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			usage := &UsageHandler{Service: s, Boundary: boundary}
+			call := func(handler http.Handler, path string, body []byte, status int) {
+				t.Helper()
+				r := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+				r.Header.Set("Origin", origin)
+				r.Header.Set("Content-Type", "application/json")
+				r.AddCookie(&http.Cookie{Name: "sub_pool_dev_session", Value: token})
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, r)
+				if w.Code != status {
+					t.Fatalf("%s returned %d, want %d: %s", path, w.Code, status, w.Body)
+				}
+			}
+			call(usage, "/api/v1/usage/days/queue", body, http.StatusOK)
+			conn, err := pool.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Release()
+			if did, err := s.processUsageDay(ctx, conn); err != nil || !did {
+				t.Fatal("first batch did not run", did, err)
+			}
+			var state string
+			if err = conn.QueryRow(ctx, `SELECT state FROM usage_day_jobs WHERE account_id=$1`, a.ID).Scan(&state); err != nil || state != "collecting" {
+				t.Fatal("expected an incomplete first batch", state, err)
+			}
+			if endSession == "logout" {
+				call(boundary, "/api/v1/auth/logout", []byte(`{}`), http.StatusOK)
+			} else {
+				exec(t, pool, `UPDATE auth_sessions SET created_at=clock_timestamp()-interval '1 hour',idle_expires_at=clock_timestamp()-interval '1 second'`)
+			}
+			call(usage, "/api/v1/usage/days/queue", body, http.StatusUnauthorized)
+			for range 4 {
+				if did, err := s.processUsageDay(ctx, conn); err != nil || !did {
+					t.Fatal("queued work could not continue", did, err)
+				}
+				if err = conn.QueryRow(ctx, `SELECT state FROM usage_day_jobs WHERE account_id=$1`, a.ID).Scan(&state); err != nil {
+					t.Fatal(err)
+				}
+				if state == "complete" {
+					break
+				}
+			}
+			var facts int
+			err = conn.QueryRow(ctx, `SELECT count(*) FROM usage_day_jobs j
+				JOIN usage_captures c ON c.id=j.published_capture_id AND c.snapshot->>'source_id'=j.source_id AND c.account_id=j.account_id AND NOT c.staging
+				JOIN usage_capture_facts f ON f.capture_id=c.id WHERE j.account_id=$1 AND j.source_id=$2 AND j.day=$3::date`, a.ID, *c.SourceID, day.Format(weeklyDate)).Scan(&facts)
+			if err != nil || state != "complete" || facts != 900 {
+				t.Fatal("published day disagrees with the queued fixture", state, facts, err)
+			}
+		})
+	}
+}
 
 func TestUsageDayResumesAndPublishesFiftyThousandFacts(t *testing.T) {
 	testUsageDayResumesAndPublishes(t, 50000, time.Second)
@@ -326,31 +402,31 @@ func TestUsageDaysRecheckChangedFactsAndScheduleOpenDay(t *testing.T) {
 	if day := status(openInput); day.State != "blocked" || day.Reason != "COLLECTION_DISABLED" || day.Records != "106" {
 		t.Fatalf("disabled automatic work changed its checkpoint: %+v", day)
 	}
-	revoked := input(empty.AddDate(0, 0, -1), empty)
-	if _, err = s.QueueUsageDays(ctx, token, revoked); err != nil {
+	loggedOut := input(empty.AddDate(0, 0, -1), empty)
+	if _, err = s.QueueUsageDays(ctx, token, loggedOut); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.auth.Logout(ctx, token); err != nil {
 		t.Fatal(err)
 	}
-	process(false)
+	process(true)
 	var state, reason string
-	err = pool.QueryRow(ctx, `SELECT state,reason FROM usage_day_jobs WHERE account_id=$1 AND day=$2::date`, a.ID, revoked.StartAt[:10]).Scan(&state, &reason)
-	if err != nil || state != "blocked" || reason != "AUTHORITY_CHANGED" {
-		t.Fatalf("revoked session retained manual execution authority: %s %s %v", state, reason, err)
+	err = pool.QueryRow(ctx, `SELECT state,reason FROM usage_day_jobs WHERE account_id=$1 AND day=$2::date`, a.ID, loggedOut.StartAt[:10]).Scan(&state, &reason)
+	if err != nil || state != "complete" {
+		t.Fatalf("logout stopped authorized usage collection: %s %s %v", state, reason, err)
 	}
 	_, fresh, err := s.auth.Login(ctx, "admin", "TestPassword123", netip.MustParseAddr("127.0.0.1"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.QueueUsageDays(ctx, fresh, revoked); err != nil {
+	if _, err = s.QueueUsageDays(ctx, fresh, loggedOut); err != nil {
 		t.Fatal(err)
 	}
 	replacement := httptest.NewServer(closedInitial)
 	defer replacement.Close()
 	save(t, s, fresh, replacement.URL)
 	process(false)
-	if _, err = s.UsageDayStatus(ctx, fresh, revoked); !errors.Is(err, auth.ErrConflict) {
+	if _, err = s.UsageDayStatus(ctx, fresh, loggedOut); !errors.Is(err, auth.ErrConflict) {
 		t.Fatalf("old source job was eligible after rebinding: %v", err)
 	}
 	old, err := s.GetUsageCapture(ctx, fresh, UsageQuery{ID: legacy.ID, After: "0", Limit: 1, Grain: "day"})

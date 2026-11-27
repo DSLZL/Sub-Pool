@@ -7,12 +7,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/database"
 )
 
 func TestWeeklyWalletDebtCarriesWithoutChargingUsageTwice(t *testing.T) {
@@ -65,6 +67,8 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 	hideProof, blockAccount, hideBalance, blockAffiliate := false, false, false, false
 	frozen := 0
 	var ledger []map[string]any
+	var walletReadStarted, allowWalletRead chan struct{}
+	var firstWriteOwnerRevision string
 	share, cost := "100", json.Number("2.4")
 	if manual {
 		share, cost = "40", json.Number("6")
@@ -110,6 +114,11 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 			}
 			respond(w, map[string]any{"items": items, "total": total, "page": 1, "page_size": size})
 		case "/api/v1/admin/users/21":
+			if walletReadStarted != nil {
+				close(walletReadStarted)
+				walletReadStarted = nil
+				<-allowWalletRead
+			}
 			row := nativeUserRow(21)
 			row["frozen_balance"] = frozen
 			if hideBalance {
@@ -135,6 +144,11 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 				delta = -delta
 			} else if in.Operation != "add" {
 				t.Error("absolute balance replacement attempted")
+			}
+			if !manual && writes == 0 {
+				if err := db.QueryRow(r.Context(), `SELECT revision::text FROM auth_users WHERE username='weekly-owner'`).Scan(&firstWriteOwnerRevision); err != nil {
+					t.Error("cannot identify the owner at dispatch", err)
+				}
 			}
 			balance += delta
 			writes++
@@ -307,7 +321,108 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 	mu.Lock()
 	blockAffiliate = false
 	mu.Unlock()
-	step()
+	if manual {
+		step()
+	} else {
+		upgrade := func() {
+			t.Helper()
+			exec(t, db, `ALTER TABLE auth_users DROP COLUMN background_min_revision;
+				DELETE FROM schema_migrations WHERE name='migrations/040_background_authority.sql'`)
+			if err := database.Migrate(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+		}
+		assertPaused := func() {
+			t.Helper()
+			step()
+			mu.Lock()
+			actualWrites := writes
+			mu.Unlock()
+			if got := status(); got.State != "paused" || len(got.Issuances) != 0 || actualWrites != 0 {
+				t.Fatal("paused control was authorized to issue", got.State, actualWrites)
+			}
+		}
+		exec(t, db, `UPDATE auth_users SET revision=revision+1 WHERE username='admin'`)
+		upgrade()
+		assertPaused()
+		configure(true, false)
+		upgrade()
+		if got := status(); got.State != "enabled" {
+			t.Fatal("upgrade paused a previously valid control", got.State)
+		}
+
+		const recoveredPassword = "RecoveredWeekly123"
+		const changedPassword = "TestPassword123"
+		if err = s.auth.ResetAdministratorPassword(ctx, "admin", recoveredPassword); err != nil {
+			t.Fatal(err)
+		}
+		_, token, err = s.auth.Login(ctx, "admin", recoveredPassword, netip.MustParseAddr("127.0.0.1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertPaused()
+		configure(true, false)
+
+		exec(t, db, `UPDATE auth_users SET must_change_password=true WHERE username='admin'`)
+		step()
+		mu.Lock()
+		actualWrites := writes
+		mu.Unlock()
+		if actualWrites != 0 {
+			t.Fatal("forced password change did not block issuance", actualWrites)
+		}
+		exec(t, db, `UPDATE auth_users SET must_change_password=false WHERE username='admin'`)
+		owner, err := s.auth.Current(ctx, token, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		grants := auth.Grants{Features: []string{}, AccountIDs: []string{}, ParticipantIDs: []string{}}
+		if _, err = s.auth.UpdateUser(ctx, token, auth.UserUpdate{ID: owner.User.ID, Revision: owner.User.Revision, Username: "weekly-owner", Role: "admin", Enabled: true, Grants: grants}); err != nil {
+			t.Fatal(err)
+		}
+		if got := status(); got.State != "enabled" {
+			t.Fatal("profile update paused issuance", got.State)
+		}
+
+		started, release := make(chan struct{}), make(chan struct{})
+		mu.Lock()
+		walletReadStarted, allowWalletRead = started, release
+		mu.Unlock()
+		var released sync.Once
+		unblock := func() { released.Do(func() { close(release) }) }
+		defer unblock()
+		done := make(chan error, 1)
+		go func() { done <- s.runWeeklyWallet(ctx, pool.PoolID, member.ID) }()
+		select {
+		case <-started:
+		case err := <-done:
+			t.Fatal("issuance finished before the intent wallet read", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("issuance did not reach the intent wallet read")
+		}
+		changed := make(chan error, 1)
+		go func() { changed <- s.auth.ChangePassword(ctx, token, recoveredPassword, changedPassword) }()
+		awaitMaintenanceLock(t, db, "auth_users")
+		unblock()
+		if err = <-changed; err != nil {
+			t.Fatal(err)
+		}
+		if err = <-done; err != nil {
+			t.Fatal(err)
+		}
+		var changedSession auth.Session
+		changedSession, token, err = s.auth.Login(ctx, "weekly-owner", changedPassword, netip.MustParseAddr("127.0.0.1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		actualWrites = writes
+		writeRevision := firstWriteOwnerRevision
+		mu.Unlock()
+		if actualWrites != 1 || writeRevision != changedSession.User.Revision {
+			t.Fatal("issuance did not dispatch once after the password change", actualWrites, writeRevision, changedSession.User.Revision)
+		}
+	}
 	step()
 	now := status()
 	if len(now.Entries) != historical || len(now.Issuances) != 1 || now.Issuances[0].State != "applied" || now.Issuances[0].Issuance.Amount != advanceAmount {

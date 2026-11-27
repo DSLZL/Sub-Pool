@@ -44,8 +44,8 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 			if !p.current(env.config) {
 				continue
 			}
-			actor, err = s.auth.AuthorizeAutomationAdmin(ctx, tx, p.Control.ActorID, p.Control.ActorRevision)
-			if errors.Is(err, auth.ErrUnauthorized) || errors.Is(err, auth.ErrForbidden) || errors.Is(err, auth.ErrPasswordChangeRequired) {
+			actor, err = s.auth.AuthorizeBackgroundAdmin(ctx, tx, p.Control.ActorID, p.Control.ActorRevision)
+			if auth.BackgroundAuthorityLost(err) {
 				continue
 			}
 			if err != nil {
@@ -96,9 +96,13 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 			}
 			if item != nil && item.Phase != "" {
 				plan.Contributions = append(plan.Contributions, *item)
+				actorRevision := actor.Revision
+				if manual == nil {
+					actorRevision = p.Control.ActorRevision
+				}
 				authority = append(authority, weeklyIssuanceAuthority{
 					PoolID: p.ID, PoolRevision: p.Revision, ContractID: p.ContractID, ControlRevision: p.Control.Revision,
-					AccountID: id, AccountRevision: account.Revision, ActorID: actor.ID, ActorRevision: actor.Revision,
+					AccountID: id, AccountRevision: account.Revision, ActorID: actor.ID, ActorRevision: actorRevision,
 				})
 			}
 		}

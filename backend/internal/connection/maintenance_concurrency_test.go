@@ -27,7 +27,7 @@ func awaitMaintenanceLock(t *testing.T, db *pgxpool.Pool, table string) {
 	t.Fatalf("maintenance never reached the observed %s lock", table)
 }
 
-func TestMaintenancePreflightAndWorkerRejectAuthorityExpiringDuringActualDatabaseWait(t *testing.T) {
+func TestMaintenanceSessionExpiryDuringActualDatabaseWait(t *testing.T) {
 	for _, stage := range []string{"preflight-account", "worker-audit"} {
 		t.Run(stage, func(t *testing.T) {
 			s, db, token, c, calls := maintenanceFixture(t)
@@ -105,12 +105,12 @@ func TestMaintenancePreflightAndWorkerRejectAuthorityExpiringDuringActualDatabas
 					t.Fatal(err)
 				}
 				p, err = scanMaintenance(db.QueryRow(ctx, `SELECT `+maintenanceColumns+` FROM maintenance_plans WHERE id=$1`, p.ID))
-				if err != nil || p.State != "failed" || p.Reason != "ACTOR_UNAVAILABLE" || p.ResultID != nil {
-					t.Fatal("late audit wait retained an unauthorized applied result", p, err)
+				if err != nil || p.State != "applied" || p.ResultID == nil {
+					t.Fatal("session expiry stopped queued maintenance after audit wait", p, err)
 				}
 				var succeeded int
-				if err = db.QueryRow(ctx, `SELECT count(*) FROM management_events WHERE action='maintenance.apply' AND outcome='succeeded'`).Scan(&succeeded); err != nil || succeeded != 0 {
-					t.Fatal("rolled-back application retained a successful audit", succeeded, err)
+				if err = db.QueryRow(ctx, `SELECT count(*) FROM management_events WHERE action='maintenance.apply' AND outcome='succeeded'`).Scan(&succeeded); err != nil || succeeded != 1 {
+					t.Fatal("completed maintenance did not record its audit", succeeded, err)
 				}
 			}
 			if requests != calls.Load() || before != maintenanceFactSnapshot(t, db) {

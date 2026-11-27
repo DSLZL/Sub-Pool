@@ -503,7 +503,11 @@ func (s *Service) UpdateUser(ctx context.Context, token string, input UserUpdate
 		return ManagedUser{}, usernameConflict(err)
 	}
 	if roleChanged || !input.Enabled || input.NewPassword != "" {
-		err = revokeUserCredentials(ctx, tx, input.ID, time.Now().UTC())
+		now := time.Now().UTC()
+		err = revokeUserCredentials(ctx, tx, input.ID, now)
+		if err == nil && user.Role == "admin" && (roleChanged || user.Enabled && !input.Enabled) {
+			err = revokeBackgroundAuthority(ctx, tx, input.ID, now)
+		}
 	}
 	if err == nil {
 		action := "user.update"
@@ -571,6 +575,11 @@ func (s *Service) deleteUser(ctx context.Context, token, id, revision, confirmat
 	}
 	if err = revokeUserCredentials(ctx, tx, id, now); err != nil {
 		return err
+	}
+	if user.Role == "admin" {
+		if err = revokeBackgroundAuthority(ctx, tx, id, now); err != nil {
+			return err
+		}
 	}
 	if err = userEvent(ctx, tx, actor.ID, id, "user.delete"); err != nil {
 		return err

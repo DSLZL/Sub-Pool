@@ -190,10 +190,10 @@ func (s *Service) weeklyWalletStatus(ctx context.Context, tx pgx.Tx, c storedCon
 	if p.Control.Enabled || p.Control.AutoAllocate {
 		out.State = "paused"
 		if p.current(c) {
-			_, err := s.auth.AuthorizeAutomationAdmin(ctx, tx, p.Control.ActorID, p.Control.ActorRevision)
+			_, err := s.auth.AuthorizeBackgroundAdmin(ctx, tx, p.Control.ActorID, p.Control.ActorRevision)
 			if err == nil {
 				out.State = "enabled"
-			} else if !errors.Is(err, auth.ErrUnauthorized) && !errors.Is(err, auth.ErrForbidden) {
+			} else if !auth.BackgroundAuthorityLost(err) {
 				return out, err
 			}
 		}
