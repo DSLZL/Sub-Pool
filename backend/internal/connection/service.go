@@ -36,6 +36,7 @@ type Service struct {
 	aead                   cipher.AEAD
 	allowHTTP              bool
 	upstream               *upstreamClient
+	clock                  func() time.Time
 }
 
 func New(pool *pgxpool.Pool, identity *auth.Service, key []byte, allowLoopbackHTTP bool) (*Service, error) {
@@ -73,7 +74,16 @@ func (s *Service) ForBackground(pool *pgxpool.Pool, identity *auth.Service) *Ser
 		aead:                   s.aead,
 		allowHTTP:              s.allowHTTP,
 		upstream:               s.upstream,
+		clock:                  s.clock,
 	}
+}
+
+// Monitoring time drives coverage windows and due work. Network and lease deadlines use wall time.
+func (s *Service) monitoringNow() time.Time {
+	if s.clock != nil {
+		return s.clock().UTC()
+	}
+	return time.Now().UTC()
 }
 
 type Configuration struct {

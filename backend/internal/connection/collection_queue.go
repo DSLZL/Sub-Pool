@@ -34,7 +34,7 @@ func (s *Service) queueRun(ctx context.Context, tx pgx.Tx, reason string, actor 
 		actorID = &actor.ID
 		actorRevision = &actor.Revision
 	}
-	now := time.Now().UTC().Truncate(time.Microsecond)
+	now := s.monitoringNow().Truncate(time.Microsecond)
 	var runID string
 	err := tx.QueryRow(ctx, `INSERT INTO collection_runs(reason,actor_id,actor_revision,actor_digest,selected,created_at) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id::text`, reason, actorID, actorRevision, digest, selected, now).Scan(&runID)
 	if err != nil {

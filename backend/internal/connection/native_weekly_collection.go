@@ -204,7 +204,7 @@ func readNativeWeeklyWork(ctx context.Context, tx pgx.Tx, account, key string) (
 }
 
 func (s *Service) prepareNativeWeekly(ctx context.Context, tx pgx.Tx, a storedAccount, c storedConfig, policy MonitoringConfig) (*nativeWeeklyJob, error) {
-	now := time.Now().UTC()
+	now := s.monitoringNow()
 	view, plan, err := readNativeWeeklyPlan(ctx, tx, a, c, policy, now)
 	if err != nil || len(plan.Points) == 0 || view.State == "source_stale" {
 		return nil, err
@@ -374,7 +374,7 @@ func (s *Service) saveNativeWeeklyWork(ctx context.Context, account string, job 
 	if err != nil {
 		return err
 	}
-	now := time.Now().UTC()
+	now := s.monitoringNow()
 	view, plan, err := readNativeWeeklyPlan(ctx, tx, a, c, policy, now)
 	if err != nil {
 		return err

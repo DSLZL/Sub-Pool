@@ -125,6 +125,8 @@ func (s *Service) collectorLeader(ctx context.Context, conn *pgxpool.Conn) error
 	start(2, "collection", s.collectQuota)
 	start(2, "usage_day", func(ctx context.Context) (bool, error) { return s.processUsageDay(ctx, s.pool) })
 	start(1, "read_projection", s.processReadProjections)
+	start(1, "wallet_sample", s.processScheduledWallet)
+	start(1, "wallet_recommendations", s.processWeeklyWalletRecommendation)
 
 	var estimateAfter, issuanceAfter, groupUsageAfter, walletAfter string
 	start(1, "native_weekly_estimates", func(ctx context.Context) (bool, error) {
@@ -140,7 +142,7 @@ func (s *Service) collectorLeader(ctx context.Context, conn *pgxpool.Conn) error
 		}
 		return false, err
 	})
-	start(1, "wallet_recommendations", func(ctx context.Context) (bool, error) {
+	start(1, "wallet_notifications", func(ctx context.Context) (bool, error) {
 		var err error
 		walletAfter, err = s.processNativeWalletNotifications(ctx, walletAfter)
 		return false, err
@@ -290,7 +292,7 @@ func (s *Service) scheduleCollections(ctx context.Context, conn *pgxpool.Conn) e
 		return err
 	}
 	due := []storedAccount{}
-	now := time.Now().UTC()
+	now := s.monitoringNow()
 	for _, a := range accounts {
 		if !a.Monitoring || !a.SourceCurrent || a.SourceMode != "passive" || a.IdentityState != "verified" {
 			continue
@@ -317,7 +319,7 @@ func (s *Service) scheduleCollections(ctx context.Context, conn *pgxpool.Conn) e
 }
 
 func (s *Service) finishCollection(ctx context.Context, tx pgx.Tx, j CollectionJob, state, reason string, check *Check, snapshot *QuotaSnapshot, authorize func() error) error {
-	now := time.Now().UTC().Truncate(time.Microsecond)
+	now := s.monitoringNow().Truncate(time.Microsecond)
 	var body []byte
 	var err error
 	if check != nil {
@@ -409,7 +411,7 @@ func (s *Service) processCollection(ctx context.Context, db workerDatabase) (boo
 	if err != nil {
 		return false, err
 	}
-	started := time.Now().UTC().Truncate(time.Microsecond)
+	started := s.monitoringNow().Truncate(time.Microsecond)
 	if _, err = tx.Exec(ctx, `UPDATE collection_jobs SET state='running',reason='RUNNING',started_at=$2 WHERE id=$1`, j.ID, started); err != nil {
 		return false, err
 	}
@@ -536,6 +538,10 @@ func (s *Service) executeCollection(ctx context.Context, db workerDatabase, j Co
 	path := "/api/v1/admin/accounts/" + a.UpstreamID
 	body, check := s.upstream.get(allowUpstreamWait(ctx), c.BaseURL, path, kind, secret, "quota.read", true)
 	var snapshot *QuotaSnapshot
+	var accountSnapshot *AccountSnapshot
+	accountCheck := check
+	accountCheck.ID = "accounts.read"
+	observedAt := s.monitoringNow().Truncate(time.Microsecond)
 	state, why := "failed", check.Reason
 	if check.State == "available" {
 		observed, valid := inspectAccount(body, a.UpstreamID, secret)
@@ -546,6 +552,7 @@ func (s *Service) executeCollection(ctx context.Context, db workerDatabase, j Co
 			check.State, check.Reason = "unverified", "RESOURCE_IDENTITY_CHANGED"
 			state, why = "conflict", check.Reason
 		} else {
+			accountSnapshot = &observed.AccountSnapshot
 			value, valid := passiveQuota(body)
 			if !valid {
 				check = invalid(check)
@@ -555,7 +562,7 @@ func (s *Service) executeCollection(ctx context.Context, db workerDatabase, j Co
 				state, why = "skipped", check.Reason
 			} else {
 				value.SourceID, value.ConnectionRevision, value.AccountRevision = a.SourceID, c.Revision, a.Revision
-				value.ReceivedAt = ceilMicrosecond(time.Now().UTC())
+				value.ReceivedAt = ceilMicrosecond(s.monitoringNow())
 				snapshot = &value
 				check.Reason = "VERIFIED_PASSIVE_SNAPSHOT"
 				state, why = "succeeded", check.Reason
@@ -573,6 +580,20 @@ func (s *Service) executeCollection(ctx context.Context, db workerDatabase, j Co
 	}
 	if state == "conflict" {
 		if _, err = tx.Exec(ctx, `UPDATE managed_accounts SET identity_state='conflict',revision=revision+1 WHERE id=$1`, a.ID); err != nil {
+			return err
+		}
+	} else if accountSnapshot != nil {
+		metadata, err := json.Marshal(accountSnapshot)
+		if err != nil {
+			return err
+		}
+		read, err := json.Marshal(accountCheck)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE managed_accounts SET snapshot=$2,read_check=$3,last_attempt_at=$4,
+			observed_at=$5,observed_connection_revision=$6 WHERE id=$1 AND last_attempt_at<=$4`,
+			a.ID, metadata, read, j.StartedAt, observedAt, c.Revision); err != nil {
 			return err
 		}
 	}

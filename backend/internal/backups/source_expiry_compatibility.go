@@ -14,6 +14,7 @@ const backgroundWorkersMigration = "migrations/042_background_workers.sql"
 const usageProjectionMigration = "migrations/043_usage_fact_projection.sql"
 const weeklyProjectionMigration = "migrations/044_weekly_observation_projection.sql"
 const usageSegmentMigration = "migrations/045_usage_segment_summary.sql"
+const scheduledWalletMigration = "migrations/046_scheduled_wallets.sql"
 
 func schemaBeforeUsageSegments(shape schema) (schema, error) {
 	if _, present := shape.Migrations[usageSegmentMigration]; !present {
@@ -25,7 +26,7 @@ func schemaBeforeUsageSegments(shape schema) (schema, error) {
 	previous.Tables = maps.Clone(shape.Tables)
 	progress := previous.Tables["usage_projection_progress"]
 	progress.Columns = slices.DeleteFunc(slices.Clone(progress.Columns), func(c column) bool {
-		return c.Name == "segment_summary"
+		return c.Name == "segment_bounds" || c.Name == "segment_summary"
 	})
 	previous.Tables[progress.Name] = progress
 	return withCatalogFingerprint(previous)
@@ -128,6 +129,9 @@ func schemaBeforeSourceExpiry(shape schema) (schema, error) {
 func compatibleSnapshot(shape schema, data snapshot) (snapshot, error) {
 	if data.SchemaFingerprint == shape.Fingerprint && reflect.DeepEqual(data.Migrations, shape.Migrations) {
 		return data, nil
+	}
+	if _, present := shape.Migrations[scheduledWalletMigration]; present {
+		return compatibleScheduledWalletSnapshot(shape, data)
 	}
 	var priorCatalog func(schema) (schema, error)
 	if _, present := shape.Migrations[usageSegmentMigration]; present {

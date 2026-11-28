@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -82,6 +81,8 @@ type WeeklyWalletRecommendation struct {
 	Proposal      *weeklyWalletProposal  `json:"proposal"`
 	Issues        []weeklyIssuanceIssue  `json:"issues,omitempty"`
 	Reference     *weeklyWalletReference `json:"reference,omitempty"`
+	GeneratedAt   *time.Time             `json:"generated_at"`
+	Queued        bool                   `json:"recalculation_queued"`
 }
 
 type WeeklyWalletApplyInput struct {
@@ -89,48 +90,6 @@ type WeeklyWalletApplyInput struct {
 	ParticipantID string     `json:"participant_id"`
 	Basis         string     `json:"basis"`
 	Cutoff        *time.Time `json:"cutoff,omitempty"`
-}
-
-func (s *Service) GetWeeklyWalletRecommendation(ctx context.Context, token, participant string) (WeeklyWalletRecommendation, error) {
-	out, env, err := s.readWeeklyIssuanceRecommendation(ctx, token, participant)
-	if err != nil || out.Proposal == nil {
-		return out, err
-	}
-	kind, secret, err := s.decrypt(env.config)
-	if err != nil {
-		return WeeklyWalletRecommendation{}, err
-	}
-	balance, frozen := s.nativeWalletFields(allowUpstreamWait(ctx), env.config, kind, secret, env.member.Binding.UpstreamUserID)
-	current, live, err := s.readWeeklyIssuanceRecommendation(ctx, token, participant)
-	if err != nil {
-		return WeeklyWalletRecommendation{}, err
-	}
-	if live.config.Revision != env.config.Revision || live.member.Revision != env.member.Revision ||
-		live.member.Binding.ID != env.member.Binding.ID || !reflect.DeepEqual(out, current) {
-		return WeeklyWalletRecommendation{}, auth.ErrConflict
-	}
-	current.Proposal.Issuance.Balance, current.Proposal.Issuance.Frozen = balance, frozen
-	return current, nil
-}
-
-func (s *Service) readWeeklyIssuanceRecommendation(ctx context.Context, token, participant string) (WeeklyWalletRecommendation, weeklyWalletGroupEnvironment, error) {
-	out := WeeklyWalletRecommendation{ParticipantID: participant, State: "unavailable"}
-	if !managedID(participant) {
-		return out, weeklyWalletGroupEnvironment{}, auth.ErrInput
-	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return out, weeklyWalletGroupEnvironment{}, err
-	}
-	defer tx.Rollback(ctx)
-	out, env, err := s.weeklyIssuanceRecommendation(ctx, tx, token, out)
-	if err == nil {
-		_, err = s.auth.AuthorizeAdminSession(ctx, tx, token)
-	}
-	if err != nil {
-		return out, env, err
-	}
-	return out, env, tx.Commit(ctx)
 }
 
 func (s *Service) ApplyWeeklyWallet(ctx context.Context, token string, input WeeklyWalletApplyInput) (weeklyWalletEntry, error) {

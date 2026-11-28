@@ -214,8 +214,7 @@ func (s *Service) nativeWalletFinancialBasis(ctx context.Context, tx pgx.Tx, env
 }
 
 func currentNativeWalletRead(read WalletRead, env weeklyWalletGroupEnvironment) bool {
-	return read.BindingID == env.member.Binding.ID && read.SourceID == nativeFinancialSource(env.config) &&
-		read.ConnectionRevision == env.config.Revision && read.ParticipantRevision == env.member.Revision
+	return read.SourceID == nativeFinancialSource(env.config) && currentWalletSample(read, env.config, env.member)
 }
 
 func qualifiedNativeWalletRead(read WalletRead) bool {

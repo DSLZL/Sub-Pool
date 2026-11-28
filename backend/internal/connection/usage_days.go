@@ -219,16 +219,20 @@ func (s *Service) nextUsageDay(ctx context.Context, db workerDatabase) (usageDay
 	if c.SourceID == nil || !c.CredentialSet || !c.SecretStorageAvailable {
 		return j, c, a, policy, pgx.ErrNoRows
 	}
-	now := time.Now().UTC()
+	now := s.monitoringNow()
 	if err = scheduleUsageDays(ctx, tx, policy, c, now); err != nil {
 		return j, c, a, policy, err
 	}
+	var retryClock *time.Time
+	if s.clock != nil {
+		retryClock = &now
+	}
 	j, err = scanUsageDay(tx.QueryRow(ctx, `SELECT `+usageDayColumns+` `+usageDayWork+`
-		AND (j.retry_at<=clock_timestamp() OR j.reason='DAY_OPEN' AND j.day<$5::date)
+		AND (j.retry_at<=COALESCE($6::timestamptz,clock_timestamp()) OR j.reason='DAY_OPEN' AND j.day<$5::date)
 		AND NOT EXISTS(SELECT 1 FROM background_work_claims claim WHERE claim.kind='usage' AND claim.expires_at>clock_timestamp()
 			AND claim.work_key=j.source_id||'/'||j.account_id||'/'||to_char(j.day,'YYYY-MM-DD'))
 		ORDER BY j.updated_at,j.day,j.account_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED`,
-		*c.SourceID, policy.Enabled && policy.UsageEnabled, c.Revision, policy.Enabled, now.Truncate(24*time.Hour)))
+		*c.SourceID, policy.Enabled && policy.UsageEnabled, c.Revision, policy.Enabled, now.Truncate(24*time.Hour), retryClock))
 	if errors.Is(err, pgx.ErrNoRows) {
 		if commit := tx.Commit(ctx); commit != nil {
 			err = commit
@@ -288,7 +292,7 @@ func (s *Service) prepareUsageDay(ctx context.Context, db workerDatabase, j usag
 	if err != nil {
 		return j, c, a, policy, err
 	}
-	j.ranges, err = usageDayScanRanges(ctx, tx, policy, c, a, j, time.Now().UTC())
+	j.ranges, err = usageDayScanRanges(ctx, tx, policy, c, a, j, s.monitoringNow())
 	if err != nil {
 		return j, c, a, policy, err
 	}

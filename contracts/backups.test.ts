@@ -17,8 +17,8 @@ const plan = () => ({
 });
 
 test("backups require complete current table counts, protected material and explicit runtime exclusions", () => {
-  assert.equal(backupsVersion, "backup-v2"); assert.equal(backupManifest.parse(manifest()).tables.length, 57);
-  const beforeIssuance = ["weekly_wallet_issuance_phases", "weekly_wallet_issuances"];
+  assert.equal(backupsVersion, "backup-v2"); assert.equal(backupManifest.parse(manifest()).tables.length, 58);
+  const beforeIssuance = ["weekly_wallet_recommendations", "weekly_wallet_issuance_phases", "weekly_wallet_issuances"];
   const beforeNativeFinancial = [...beforeIssuance, "native_wallet_financial_samples"];
   const beforeGroups = [...beforeNativeFinancial, "weekly_wallet_groups"];
   const beforeGrants = [...beforeGroups, "upstream_write_grants"];
@@ -44,6 +44,8 @@ test("backups require complete current table counts, protected material and expl
   const upgradeExcluded = ["auth_sessions", "background_work_claims", "backup_archives", "backup_blob_chunks", "backup_blobs", "monitoring_worker",
     "restore_plans", "upstream_request_budgets", "usage_fact_projections", "usage_projection_progress", "weekly_observation_checkpoints", "weekly_observation_projections"];
   assert.ok(backupArchive.safeParse({ ...streamed, excluded: upgradeExcluded }).success);
+  assert.ok(backupArchive.safeParse({ ...streamed, excluded: [...upgradeExcluded, "weekly_wallet_recommendation_queue"] }).success);
+  assert.ok(backupArchive.safeParse({ ...streamed, excluded: upgradeExcluded, tables: streamed.tables.filter(table => table.name !== "weekly_wallet_recommendations") }).success);
   assert.equal(backupArchive.safeParse({ ...streamed, excluded: upgradeExcluded.slice(0, -1) }).success, false);
   assert.ok(backupArchive.safeParse({ ...streamed, tables: streamed.tables.filter(table => !beforeIssuance.includes(table.name)) }).success);
   assert.equal(backupFile.safeParse({ archive: streamed, filename: `sub-pool-${id}.spbak`, content }).success, false);

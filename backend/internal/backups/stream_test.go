@@ -95,7 +95,8 @@ func TestStreamPreIssuanceCatalogAndHistoryProtection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeProjections, err := schemaBeforeReadProjections(current)
+	beforeWallets := dropScheduledWalletsForTest(t, tx, current)
+	beforeProjections, err := schemaBeforeReadProjections(beforeWallets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +161,8 @@ func TestRestoreArchivesBeforeBackgroundAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeProjections, err := schemaBeforeReadProjections(current)
+	beforeWallets := dropScheduledWalletsForTest(t, tx, current)
+	beforeProjections, err := schemaBeforeReadProjections(beforeWallets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,6 +246,23 @@ func TestRestoreArchivesBeforeBackgroundMonitoring(t *testing.T) {
 	t.Run("041", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 41) })
 	t.Run("042", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 42) })
 	t.Run("044", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 44) })
+	t.Run("045", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 45) })
+}
+
+func dropScheduledWalletsForTest(t *testing.T, tx pgx.Tx, shape schema) schema {
+	t.Helper()
+	previous, err := schemaBeforeScheduledWallets(shape)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(context.Background(), `DROP TABLE weekly_wallet_recommendation_queue,weekly_wallet_recommendations;
+		ALTER TABLE wallet_reads DROP COLUMN "trigger";
+		ALTER TABLE background_work_claims DROP CONSTRAINT background_work_claims_kind_check,
+			ADD CONSTRAINT background_work_claims_kind_check CHECK (kind IN ('leader', 'usage', 'estimate', 'issuance'));
+		DELETE FROM schema_migrations WHERE name='migrations/046_scheduled_wallets.sql'`); err != nil {
+		t.Fatal(err)
+	}
+	return previous
 }
 
 func dropReadProjectionsForTest(t *testing.T, tx pgx.Tx) {
@@ -283,9 +302,12 @@ func testRestorePreviousWorkerCatalog(t *testing.T, migration int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous, err := schemaBeforeUsageSegments(current)
-	if err != nil {
-		t.Fatal(err)
+	previous := dropScheduledWalletsForTest(t, tx, current)
+	if migration < 45 {
+		previous, err = schemaBeforeUsageSegments(previous)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	if migration < 44 {
 		previous, err = schemaBeforeReadProjections(previous)
@@ -293,9 +315,11 @@ func testRestorePreviousWorkerCatalog(t *testing.T, migration int) {
 			t.Fatal(err)
 		}
 		dropReadProjectionsForTest(t, tx)
-	} else if _, err = tx.Exec(ctx, `ALTER TABLE usage_projection_progress DROP COLUMN segment_summary;
-		DELETE FROM schema_migrations WHERE name='migrations/045_usage_segment_summary.sql'`); err != nil {
-		t.Fatal(err)
+	} else if migration < 45 {
+		if _, err = tx.Exec(ctx, `ALTER TABLE usage_projection_progress DROP COLUMN segment_bounds, DROP COLUMN segment_summary;
+			DELETE FROM schema_migrations WHERE name='migrations/045_usage_segment_summary.sql'`); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if migration < 42 {
 		previous, err = schemaBeforeBackgroundWorkers(previous)

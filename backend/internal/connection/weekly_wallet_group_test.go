@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -194,7 +195,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 	mu.Lock()
 	beforeBlockedReads := usageReads
 	mu.Unlock()
-	blocked, err := s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
+	blocked, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 	if err != nil || blocked.State != "ready" || len(blocked.Issues) != 1 || blocked.Issues[0].AccountID != b.ID ||
 		blocked.Proposal == nil || blocked.Proposal.Issuance == nil || blocked.Proposal.Delta != "60.83333333" {
 		details, _ := json.Marshal(blocked)
@@ -230,7 +231,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 	mu.Lock()
 	readsBeforeProposal := usageReads
 	mu.Unlock()
-	preview, err := s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
+	preview, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 	if err != nil || preview.State != "ready" || preview.Proposal == nil || preview.Proposal.Basis != nil ||
 		preview.Proposal.Issuance == nil || preview.Proposal.Delta != "68.33333333" {
 		t.Fatalf("ungranted cross-pool preview: %+v %v", preview, err)
@@ -250,7 +251,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 		t.Fatal("preview dispatched a native adjustment", before, sent)
 	}
 	setTestWriteGrant(t, s, token, writeWallet, true)
-	quote, err := s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
+	quote, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 	if err != nil || quote.Proposal == nil || quote.Proposal.Basis == nil || quote.Proposal.Issuance == nil {
 		t.Fatalf("weekly recommendation: %+v %v", quote, err)
 	}
@@ -268,6 +269,39 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 		t.Fatalf("credit was assigned to the wrong contribution: %+v", plan.Contributions)
 	}
 	in := WeeklyWalletApplyInput{PoolID: quote.Pool.ID, ParticipantID: member.ID, Basis: *quote.Proposal.Basis}
+	if !automatic {
+		empty := auth.Grants{Features: []string{}, AccountIDs: []string{}, ParticipantIDs: []string{}}
+		admin, err := s.auth.CreateUser(ctx, token, auth.UserCreate{Username: "second-admin", Password: "SecondPassword123",
+			Enabled: true, Role: "admin", CurrentPassword: "TestPassword123", Grants: empty})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, secondToken, err := s.auth.Login(ctx, admin.Username, "SecondPassword123", netip.MustParseAddr("127.0.0.1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		secondView, err := s.GetWeeklyWalletRecommendation(ctx, secondToken, member.ID)
+		if err != nil || secondView.Proposal == nil || secondView.Proposal.Basis == nil ||
+			*secondView.Proposal.Basis == in.Basis || secondView.Proposal.Delta != quote.Proposal.Delta ||
+			secondView.GeneratedAt == nil || quote.GeneratedAt == nil || !secondView.GeneratedAt.Equal(*quote.GeneratedAt) {
+			t.Fatalf("the saved recommendation was not bound to its reader: %+v %v", secondView, err)
+		}
+		if _, err = s.ApplyWeeklyWallet(ctx, secondToken, in); !errors.Is(err, auth.ErrConflict) {
+			t.Fatal("a different administrator accepted the original basis", err)
+		}
+		if _, err = s.QueueWeeklyWalletRecommendation(ctx, secondToken, member.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.auth.UpdateUser(ctx, token, auth.UserUpdate{ID: admin.ID, Revision: admin.Revision, Username: admin.Username, Role: "admin",
+			CurrentPassword: "TestPassword123", Grants: empty}); err != nil {
+			t.Fatal(err)
+		}
+		var queued bool
+		err = db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM weekly_wallet_recommendation_queue WHERE binding_id=$1)`, member.Binding.ID).Scan(&queued)
+		if err != nil || queued {
+			t.Fatal("disabled administrator still owns queued work", queued, err)
+		}
+	}
 	setTestWriteGrant(t, s, token, writeWallet, false)
 	if _, err = s.ApplyWeeklyWallet(ctx, token, in); !errors.Is(err, auth.ErrConflict) {
 		t.Fatal("revoked wallet grant accepted a saved group proposal", err)
@@ -276,7 +310,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 	if _, err = s.ApplyWeeklyWallet(ctx, token, in); !errors.Is(err, auth.ErrConflict) {
 		t.Fatal("replacement wallet grant revived an old group proposal", err)
 	}
-	fresh, err := s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
+	fresh, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 	if err != nil || fresh.Proposal == nil || fresh.Proposal.Basis == nil || fresh.Proposal.Issuance == nil {
 		t.Fatalf("fresh proposal for the current grant: %+v %v", fresh, err)
 	}
@@ -293,7 +327,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 	if _, err = s.ApplyWeeklyWallet(ctx, token, in); !errors.Is(err, auth.ErrConflict) {
 		t.Fatal("a group proposal from the old connection revision was accepted", err)
 	}
-	refreshed, err := s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
+	refreshed, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 	if err != nil || refreshed.Proposal == nil || refreshed.Proposal.Basis == nil || refreshed.Proposal.Issuance == nil ||
 		refreshed.Proposal.Delta != quote.Proposal.Delta ||
 		!equalStringPtr(refreshed.Proposal.Issuance.Contributions[0].EstimateID, plan.Contributions[0].EstimateID) {
@@ -316,7 +350,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 				t.Fatal(err)
 			}
 		}
-		concurrent, err := s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
+		concurrent, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 		if err != nil || concurrent.Proposal == nil || concurrent.Proposal.Basis == nil {
 			t.Fatal("both entry points need the same current entitlement", concurrent, err)
 		}
@@ -418,7 +452,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 		})
 	exec(t, db, `UPDATE usage_day_jobs SET retry_at=now() WHERE reason='DAY_OPEN'`)
 	fillUsage()
-	zero, err := s.GetWeeklyWalletRecommendation(ctx, token, other.ID)
+	zero, err := recomputeWeeklyWalletForTest(t, s, ctx, token, other.ID)
 	if err != nil || zero.Proposal == nil || zero.Proposal.Basis == nil || zero.Proposal.Issuance == nil || zero.Proposal.Delta != "0" {
 		t.Fatalf("zero-share proposal: %+v %v", zero, err)
 	}

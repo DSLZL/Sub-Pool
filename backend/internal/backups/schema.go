@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -17,11 +18,15 @@ var legacyExcludedTables = []string{"auth_sessions", "backup_archives", "monitor
 var beforeWorkerExclusions = []string{"auth_sessions", "backup_archives", "backup_blob_chunks", "backup_blobs", "monitoring_worker", "restore_plans"}
 var beforeReadProjectionExclusions = []string{"auth_sessions", "background_work_claims", "backup_archives", "backup_blob_chunks", "backup_blobs", "monitoring_worker", "restore_plans", "upstream_request_budgets"}
 var readProjectionTables = []string{"usage_fact_projections", "usage_projection_progress", "weekly_observation_checkpoints", "weekly_observation_projections"}
-var excludedTables = append(append([]string{}, beforeReadProjectionExclusions...), readProjectionTables...)
+var beforeScheduledWalletExclusions = append(append([]string{}, beforeReadProjectionExclusions...), readProjectionTables...)
+var excludedTables = append(slices.Clone(beforeScheduledWalletExclusions), "weekly_wallet_recommendation_queue")
 
 func archiveExclusions(shape schema) []string {
-	if _, current := shape.Migrations[weeklyProjectionMigration]; current {
+	if _, current := shape.Migrations[scheduledWalletMigration]; current {
 		return excludedTables
+	}
+	if _, current := shape.Migrations[weeklyProjectionMigration]; current {
+		return beforeScheduledWalletExclusions
 	}
 	if _, current := shape.Migrations[backgroundWorkersMigration]; current {
 		return beforeReadProjectionExclusions
@@ -38,7 +43,7 @@ var businessTables = []string{
 	"pool_contract_accounts", "pool_contract_participants", "pool_contracts", "pool_events", "pools", "pricing_changes", "pricing_events", "quota_observations",
 	"security_config", "source_blocks", "system_events", "system_settings", "temporary_events", "temporary_exits", "temporary_rounds", "upstream_write_grants", "usage_attributions", "usage_capture_facts",
 	"usage_captures", "usage_day_jobs", "usage_events", "wallet_application_requests", "wallet_application_results", "wallet_automation", "wallet_reads", "wallet_recommendations", "weekly_wallet_allocations", "weekly_wallet_groups",
-	"weekly_wallet_issuance_phases", "weekly_wallet_issuances",
+	"weekly_wallet_issuance_phases", "weekly_wallet_issuances", "weekly_wallet_recommendations",
 }
 
 type column struct {
@@ -147,6 +152,9 @@ func readSchemaWithManifest(ctx context.Context, tx pgx.Tx, expected map[string]
 		return s, err
 	}
 	want := append(append(append([]string{}, businessTables...), archiveExclusions(s)...), "schema_migrations")
+	if _, current := s.Migrations[scheduledWalletMigration]; !current {
+		want = slices.DeleteFunc(want, func(name string) bool { return name == "weekly_wallet_recommendations" })
+	}
 	sort.Strings(want)
 	if !reflect.DeepEqual(actual, want) {
 		return s, ErrSchema

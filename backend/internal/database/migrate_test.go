@@ -548,7 +548,7 @@ func TestWalletApplicationUpgradePreservesReceiptsWithoutInventingOperations(t *
 			t.Fatal(err)
 		}
 	}
-	const evidence = `SELECT jsonb_build_array((SELECT to_jsonb(r) FROM wallet_reads r),(SELECT to_jsonb(r) FROM wallet_recommendations r),(SELECT to_jsonb(b) FROM participant_bindings b))::text`
+	const evidence = `SELECT jsonb_build_array((SELECT to_jsonb(r)-'trigger' FROM wallet_reads r),(SELECT to_jsonb(r) FROM wallet_recommendations r),(SELECT to_jsonb(b) FROM participant_bindings b))::text`
 	var original, retained string
 	if err = pool.QueryRow(ctx, evidence).Scan(&original); err != nil {
 		t.Fatal(err)
@@ -562,7 +562,7 @@ func TestWalletApplicationUpgradePreservesReceiptsWithoutInventingOperations(t *
 		t.Fatal("application migration rewrote native receipts, advice or bindings", err)
 	}
 	var empty bool
-	if err = pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM wallet_application_requests)=0 AND (SELECT password_hash='preserved-hash' FROM auth_users)`).Scan(&empty); err != nil || !empty {
-		t.Fatal("application migration invented operations or changed credentials", err)
+	if err = pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM wallet_application_requests)=0 AND (SELECT trigger IS NULL FROM wallet_reads) AND (SELECT password_hash='preserved-hash' FROM auth_users)`).Scan(&empty); err != nil || !empty {
+		t.Fatal("application migration invented operations or a wallet trigger, or changed credentials", err)
 	}
 }

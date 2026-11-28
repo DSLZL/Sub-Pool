@@ -190,7 +190,7 @@ func capture(ctx context.Context, tx pgx.Tx, shape schema, includeSecrets bool) 
 	}
 	data.CreatedAt = data.CreatedAt.UTC()
 	bytesRead, totalRows := 0, 0
-	for _, name := range businessTables {
+	for _, name := range archiveBusinessTables(shape) {
 		t := shape.Tables[name]
 		item := tableData{Name: name, Columns: names(t.Columns), Rows: []json.RawMessage{}}
 		rows, err := tx.Query(ctx, `SELECT row_to_json(r)::text FROM `+shape.table(name)+` r ORDER BY `+columnSQL(t.Primary))

@@ -5,7 +5,7 @@ import type { ConnectionConsole } from "./use-connection-console";
 const backgroundTasks = [
   ["collection", "采集"],
   ["usage", "用量"],
-  ["wallet_notification", "钱包通知采样"],
+  ["wallet_notification", "钱包采样"],
   ["estimate", "估算"],
   ["issuance", "发放"],
 ] as const;

@@ -99,6 +99,7 @@ const outputs = {
     "/api/v1/pools/history": poolsOutputs.history, "/api/v1/pools/usage-evidence": poolsOutputs.evidence,
     "/api/v1/pools/weekly-wallet": poolsOutputs.weeklyWallet, "/api/v1/pools/weekly-wallet/configure": poolsOutputs.weeklyWallet,
     "/api/v1/pools/weekly-wallet/recommendation": poolsOutputs.weeklyWalletRecommendation,
+    "/api/v1/pools/weekly-wallet/recommendation/recalculate": poolsOutputs.weeklyWalletRecalculation,
     "/api/v1/pools/weekly-wallet/apply": poolsOutputs.weeklyWalletSettlement,
   }),
   ...versionedSchemas(observationsVersion, {

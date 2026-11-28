@@ -27,37 +27,6 @@ func pendingWeeklyIssuance(ctx context.Context, tx pgx.Tx, member Participant) (
 	return id, weekly, err
 }
 
-func (s *Service) weeklyIssuanceRecommendation(ctx context.Context, tx pgx.Tx, token string, out WeeklyWalletRecommendation) (WeeklyWalletRecommendation, weeklyWalletGroupEnvironment, error) {
-	manual := &weeklyWalletManual{token: token, preview: true}
-	env, ok, err := s.weeklyWalletGroupEnvironment(ctx, tx, out.ParticipantID, manual)
-	if err != nil || !ok {
-		return out, env, err
-	}
-	out.Pool = &env.pools[0]
-	id, _, err := pendingWeeklyIssuance(ctx, tx, env.member)
-	if err != nil {
-		return out, env, err
-	}
-	if id != "" {
-		out.State = "pending"
-		return out, env, nil
-	}
-	entry, issues, _, _, err := s.weeklyIssuanceCandidate(ctx, tx, env, out.Pool.ID, manual)
-	if err != nil {
-		return out, env, err
-	}
-	out.State, out.Issues = entry.State, issues
-	if entry.Issuance != nil {
-		out.Proposal = &weeklyWalletProposal{PeriodEnd: entry.PeriodEnd, Delta: entry.Issuance.Amount, Issuance: entry.Issuance}
-		if entry.basis != "" {
-			out.Proposal.Basis = &entry.basis
-		}
-	} else if entry.State == "waiting_estimate" || entry.State == "waiting_actual_cost" {
-		out.Reference, err = s.readWeeklyWalletReference(ctx, tx, env.config, env.policy, env.member, env.pools)
-	}
-	return out, env, err
-}
-
 func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant string, manual *weeklyWalletManual) (_ weeklyWalletEntry, runErr error) {
 	var entry weeklyWalletEntry
 	var statusConfig storedConfig

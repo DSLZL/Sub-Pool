@@ -15,12 +15,12 @@ import (
 )
 
 func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, anchor string, manual *weeklyWalletManual) (weeklyWalletEntry, []weeklyIssuanceIssue, string, string, error) {
-	now := time.Now().UTC().Truncate(time.Microsecond)
+	now := s.monitoringNow().Truncate(time.Microsecond)
 	entry := weeklyWalletEntry{ParticipantID: env.member.ID, Name: env.member.Name, RecordedAt: now, State: "unavailable"}
 	var issues []weeklyIssuanceIssue
 	var actorID string
 	var identity auth.Identity
-	if manual != nil {
+	if manual != nil && !manual.preview {
 		var err error
 		identity, err = s.auth.AuthorizeAdminSession(ctx, tx, manual.token)
 		if err != nil {
@@ -137,6 +137,7 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 	}
 	entry.State, entry.Issuance = "ready", plan
 	summarizeWeeklyIssuance(&entry)
+	entry.issuanceRecord = weeklyIssuanceRecord{Authority: authority, PolicyRevision: env.policy.Revision}
 	var grantID string
 	if plan.Amount != "0" {
 		id, reason, err := s.writeGrant(ctx, tx, env.config, writeWallet, false)
@@ -148,17 +149,26 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 		}
 		grantID = id
 	}
+	entry.issuanceRecord.WalletGrant = grantID
+	if manual == nil || !manual.preview {
+		entry.basis, err = weeklyIssuanceBasis(env, anchor, entry.issuanceRecord, plan)
+		if err != nil {
+			return entry, issues, "", "", err
+		}
+	}
+	return entry, issues, actorID, grantID, nil
+}
+
+func weeklyIssuanceBasis(env weeklyWalletGroupEnvironment, anchor string, record weeklyIssuanceRecord, plan *weeklyIssuancePlan) (string, error) {
 	basis, err := json.Marshal([]any{
 		env.member.ID, env.member.Revision, env.member.Binding.ID, env.member.Binding.UpstreamUserID,
-		env.config.SourceID, env.config.Revision, env.policy.Revision, anchor, authority, grantID, plan.Contributions,
+		env.config.SourceID, env.config.Revision, env.policy.Revision, anchor, record.Authority, record.WalletGrant, plan.Contributions,
 		plan.OutstandingDebt,
 	})
 	if err != nil {
-		return entry, issues, "", "", err
+		return "", err
 	}
-	entry.basis = fmt.Sprintf("%x", sha256.Sum256(basis))
-	entry.issuanceRecord = weeklyIssuanceRecord{Authority: authority, WalletGrant: grantID, PolicyRevision: env.policy.Revision}
-	return entry, issues, actorID, grantID, nil
+	return fmt.Sprintf("%x", sha256.Sum256(basis)), nil
 }
 
 func weeklyIssuanceDue(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, pool weeklyWalletPool, account storedAccount, units int64,

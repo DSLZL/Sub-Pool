@@ -31,11 +31,16 @@ func revokeBackgroundAuthority(ctx context.Context, tx pgx.Tx, userID string, no
 		UPDATE notifications SET state='skipped',reason='ACTOR_UNAVAILABLE',finished_at=$2
 		WHERE actor_id=$1 AND kind='test' AND state='queued'
 		RETURNING id,config_revision,source_id
+	), recommendations AS (
+		DELETE FROM weekly_wallet_recommendation_queue q USING participant_bindings b
+		WHERE q.actor_id=$1 AND q.binding_id=b.id
+		RETURNING b.participant_id,q.participant_revision,b.source_id
 	)
 	SELECT 'collection:job:'||id,'collection.result','denied','account',account_id,account_revision::text,source_id FROM collections
 	UNION ALL SELECT '','usage.days.cancel','denied','account',account_id,connection_revision::text,source_id FROM usage_jobs
 	UNION ALL SELECT 'maintenance:'||id,'maintenance.apply','failed','maintenance',id::text,NULL,source_id FROM maintenance
-	UNION ALL SELECT 'notification:'||id,'notification.result','denied','notification',id::text,config_revision::text,source_id FROM mail`, userID, now)
+	UNION ALL SELECT 'notification:'||id,'notification.result','denied','notification',id::text,config_revision::text,source_id FROM mail
+	UNION ALL SELECT '','wallet.weekly.recalculate','denied','participant',participant_id,participant_revision::text,source_id FROM recommendations`, userID, now)
 	if err != nil {
 		return err
 	}

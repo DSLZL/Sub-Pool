@@ -22,6 +22,7 @@ const recommendationStates = {
   amount_precision_unverified: "精度未核实。",
   legacy_credit_unverified: "核对旧发放。",
   waiting_evidence: `钱包暂停，核对 ${glossary.balanceAdjustment}。`,
+  stale: "建议已失效，请重新计算。",
 } as const;
 const issueLabels = {
   account_unavailable: "绑定不可用", waiting_estimate: "等待估算",
@@ -150,6 +151,28 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
     setSaved(null); setRecommendation(null); setConfirmed(false); setHistoryID(null); refresh(value => value + 1);
   }
 
+  async function recalculate() {
+    if (!memberID || busy.current || !request.current) return;
+    busy.current = true; setSaving(true); setFeedback(null); setConfirmed(false);
+    const signal = request.current.signal;
+    try {
+      const receipt = await createPoolsClient(window.location.origin).recalculateWeeklyWallet({ id: memberID }, { signal });
+      if (signal.aborted) return;
+      if (receipt.participant_id !== memberID) throw new Error("unexpected weekly wallet request");
+      setFeedback("重算已排队。");
+      readAgain();
+    } catch (error) {
+      if (signal.aborted) return;
+      const failure = connectionFailure(error);
+      setRecommendation(null);
+      setFeedback(failure.status === 409 ? "条件已变。" : failure.text);
+      if ([401, 403, 404].includes(failure.status)) void refreshSession();
+    } finally {
+      busy.current = false;
+      if (!signal.aborted) setSaving(false);
+    }
+  }
+
   async function save() {
     if (!saved || !target || busy.current || !request.current) return;
     busy.current = true; setSaving(true); setFeedback(null);
@@ -223,15 +246,18 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
 
   const title = member ? `${settings ? "周额度设置" : uiCopy.weeklyRecommendation} · ${member.name}` : `周额度发放 · ${pool?.name}`;
   return <Modal open onClose={() => { if (!busy.current) close(); }} title={title} footer={<>
-    <Button disabled={saving} onClick={() => { setFeedback(null); readAgain(); }}>{settings ? uiCopy.reload : "重算"}</Button>
+    {(settings || recommendation?.recalculation_queued || feedback) && <Button disabled={saving} onClick={() => { setFeedback(null); readAgain(); }}>{settings ? uiCopy.reload : "读取结果"}</Button>}
+    {!settings && <Button disabled={saving || !recommendation?.pool || recommendation.recalculation_queued} onClick={() => void recalculate()}>重新计算</Button>}
     {settings && target && <Button disabled={!saved || saving || saved.state === "unavailable"} onClick={() => void save()}>保存设置</Button>}
-    {basis && <Button variant="primary" disabled={saving || !confirmed} onClick={() => void apply()}>{issuance ? "确认发放" : "应用建议余额"}</Button>}
+    {basis && <Button variant="primary" disabled={saving || !confirmed || recommendation?.recalculation_queued} onClick={() => void apply()}>{issuance ? "确认发放" : "应用建议余额"}</Button>}
   </>}>
     <div className="space-y-3">
       {feedback && <Callout tone="info">{feedback}</Callout>}
-      {!settings && !recommendation && !feedback && <p role="status" className="text-sm text-muted">计算中…</p>}
+      {!settings && !recommendation && !feedback && <p role="status" className="text-sm text-muted">读取建议…</p>}
+      {!settings && recommendation?.generated_at && <p className="text-sm text-muted">生成于 {time(recommendation.generated_at)}</p>}
+      {!settings && recommendation?.recalculation_queued && !feedback && <Callout tone="info">重算已排队。</Callout>}
       {!settings && recommendation && !proposal && (!reference || recommendation.issues) && <Callout tone="info">
-        {recommendationStates[recommendation.state]}
+        {recommendation.state === "unavailable" && recommendation.pool ? "等待后台生成建议。" : recommendationStates[recommendation.state]}
         {recommendation.issues?.map((issue, index) => <div key={index}>{issue.account_id || issue.pool_id} · {issueLabels[issue.reason]}<UsageAnomalies usage={issue.usage} /></div>)}
       </Callout>}
       {reference && <>

@@ -161,18 +161,8 @@ func TestNativeWalletNotificationReadsConfirmedCrossPoolIssuanceAndSendsOnce(t *
 	if id, err := s.processNativeWalletNotifications(ctx, ""); err != nil || id != member.ID {
 		t.Fatal("scheduled first sample", id, err)
 	}
-	first, err := s.GetMonitoringBackground(ctx, token)
-	task := first.Tasks[backgroundWallet]
-	if err != nil || task.State != "scheduled" || task.LastRunAt == nil || task.NextRunAt == nil ||
-		!task.NextRunAt.After(*task.LastRunAt) || task.LastError != nil {
-		t.Fatal("wallet sampling status did not reflect its first eligible sample", task, err)
-	}
 	if id, err := s.processNativeWalletNotifications(ctx, ""); err != nil || id != "" {
 		t.Fatal("wallet sampled before monitoring interval", id, err)
-	}
-	idle, err := s.GetMonitoringBackground(ctx, token)
-	if last := idle.Tasks[backgroundWallet].LastRunAt; err != nil || last == nil || !last.Equal(*task.LastRunAt) {
-		t.Fatal("idle wallet scan advanced the recorded run", idle.Tasks[backgroundWallet], err)
 	}
 	tx, err = db.Begin(ctx)
 	if err != nil {

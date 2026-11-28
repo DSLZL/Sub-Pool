@@ -165,10 +165,7 @@ func (s *Service) RefreshWallet(ctx context.Context, token string, in WalletExpe
 	if _, _, err = s.walletRefreshBasis(ctx, tx, in); err != nil {
 		return WalletRead{}, err
 	}
-	body, err := json.Marshal(out.WalletReadSnapshot)
-	if err == nil {
-		err = tx.QueryRow(ctx, `INSERT INTO wallet_reads(participant_id,binding_id,source_id,connection_revision,attempted_at,snapshot) VALUES($1,$2,$3,$4,$5,$6) RETURNING id::text`, p.ID, p.Binding.ID, p.Binding.SourceID, c.Revision, out.AttemptedAt, body).Scan(&out.ID)
-	}
+	err = saveWalletRead(ctx, tx, &out, "manual")
 	if err == nil {
 		outcome := "failed"
 		if qualified && out.Balance.Value != nil && out.FrozenBalance.Value != nil {
@@ -183,6 +180,16 @@ func (s *Service) RefreshWallet(ctx context.Context, token string, in WalletExpe
 		return WalletRead{}, err
 	}
 	return out, nil
+}
+
+func saveWalletRead(ctx context.Context, tx pgx.Tx, read *WalletRead, trigger string) error {
+	body, err := json.Marshal(read.WalletReadSnapshot)
+	if err != nil {
+		return err
+	}
+	return tx.QueryRow(ctx, `INSERT INTO wallet_reads(participant_id,binding_id,source_id,connection_revision,attempted_at,snapshot,"trigger")
+		VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id::text`, read.ParticipantID, read.BindingID, read.SourceID,
+		read.ConnectionRevision, read.AttemptedAt, body, trigger).Scan(&read.ID)
 }
 
 func newWalletRead(c storedConfig, p Participant) WalletRead {
@@ -222,7 +229,7 @@ func (s *Service) readNativeWalletProfile(ctx context.Context, c storedConfig, p
 	qualified := out.Read.State == "available" && out.FieldAuthority.State == "available"
 	out.Balance, out.FrozenBalance = walletField(fields["balance"], false, qualified), walletField(fields["frozen_balance"], true, qualified)
 	if out.Read.State == "available" {
-		now := time.Now().UTC()
+		now := s.monitoringNow()
 		out.ReadAt = &now
 	}
 	return qualified
@@ -233,4 +240,9 @@ func walletReadID(read *WalletRead) string {
 		return "0"
 	}
 	return read.ID
+}
+
+func currentWalletSample(read WalletRead, c storedConfig, member Participant) bool {
+	return read.BindingID == member.Binding.ID && read.SourceID == member.Binding.SourceID &&
+		read.ConnectionRevision == c.Revision && read.ParticipantRevision == member.Revision
 }

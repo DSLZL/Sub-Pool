@@ -5,12 +5,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-
-	"sub-pool/backend/internal/notifications"
 )
 
 func (s *Service) readBackgroundTasks(ctx context.Context, tx pgx.Tx, policy MonitoringConfig, c storedConfig, quotaNext *time.Time) (map[string]BackgroundTask, error) {
-	usable := c.SourceID != nil && c.CredentialSet && c.SecretStorageAvailable && !c.reverificationRequired
+	usable := walletSamplingAvailable(c)
 	now := time.Now().UTC()
 	quota, err := backgroundCollectionStatus(ctx, tx, policy, c, usable, quotaNext)
 	if err != nil {
@@ -95,20 +93,12 @@ func backgroundUsageStatus(ctx context.Context, tx pgx.Tx, policy MonitoringConf
 }
 
 func backgroundWalletStatus(ctx context.Context, tx pgx.Tx, policy MonitoringConfig, c storedConfig, now time.Time) (BackgroundTask, error) {
-	source := nativeFinancialSource(c)
-	if !policy.Enabled || source == "" {
+	if !policy.Enabled || !walletSamplingAvailable(c) {
 		return backgroundTaskState(policy.Enabled, false, nil), nil
 	}
-	revision, preferences, err := notifications.ReadNativePolicy(ctx, tx, source)
-	if err != nil {
-		return BackgroundTask{}, err
-	}
-	if !preferences.BalanceLow && !preferences.RecommendationChanged {
-		return backgroundTaskState(false, false, nil), nil
-	}
 	var next *time.Time
-	err = tx.QueryRow(ctx, `SELECT min(due.due_at) `+nativeWalletNotificationSchedule,
-		source, revision, c.Revision, policy.IntervalSeconds, now).Scan(&next)
+	err := tx.QueryRow(ctx, `SELECT min(COALESCE(w.due_at,$4)) `+scheduledWalletDue,
+		c.SourceID, c.Revision, policy.IntervalSeconds, now).Scan(&next)
 	return backgroundTaskState(true, false, next), err
 }
 

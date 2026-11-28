@@ -39,7 +39,7 @@ func (s *Service) processUsageDay(ctx context.Context, db workerDatabase) (_ boo
 		return false, err
 	}
 	rebind := job.connection != config.Revision || !bytes.Equal(job.fingerprint, account.fingerprint)
-	now := time.Now().UTC()
+	now := s.monitoringNow()
 	read, stop := context.WithTimeout(allowUpstreamWait(ctx), 7*time.Second)
 	batch, err := s.scanUsageDayBatch(read, job, config, account, kind, secret, time.Duration(policy.UsageIntervalSeconds)*time.Second, now, rebind)
 	stop()
@@ -80,7 +80,7 @@ func (s *Service) saveUsageDayBatch(ctx context.Context, db workerDatabase, job 
 	if account.Revision != prior.Revision || !bytes.Equal(account.fingerprint, prior.fingerprint) {
 		return nil
 	}
-	ranges, err := usageDayScanRanges(ctx, tx, policy, config, account, job, time.Now().UTC())
+	ranges, err := usageDayScanRanges(ctx, tx, policy, config, account, job, s.monitoringNow())
 	if err != nil {
 		return err
 	}
@@ -116,7 +116,7 @@ func (s *Service) saveUsageDayBatch(ctx context.Context, db workerDatabase, job 
 		}
 		current.workCapture = nil
 	}
-	now := time.Now().UTC()
+	now := s.monitoringNow()
 	complete := batch.state == "complete"
 	if current.workCapture != nil || len(batch.facts) != 0 || len(batch.checkpoint.Coverage) != 0 || complete {
 		if err := saveUsageDayCapture(ctx, tx, &current, account, config, batch, started, now); err != nil {

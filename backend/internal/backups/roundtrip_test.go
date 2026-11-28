@@ -52,6 +52,9 @@ func seedEveryBusinessTable(t *testing.T, f fixture) {
 		`INSERT INTO weekly_wallet_issuance_phases(source_id,upstream_user_id,pool_id,account_id,period_end,phase,issuance_id)
 		 SELECT b.source_id,b.upstream_user_id,f.account,f.account,clock_timestamp()+interval '7 days','settlement',w.id
 		 FROM f CROSS JOIN weekly_wallet_issuances w JOIN participant_bindings b ON b.id=w.binding_id`,
+		`INSERT INTO weekly_wallet_recommendations(binding_id,period_key,participant_revision,connection_revision,policy_revision,generated_at,snapshot)
+		 SELECT b.id,'',1,2,1,clock_timestamp(),jsonb_build_object('result',jsonb_build_object('participant_id',b.participant_id,'state','not_due'),'last_issuance','1')
+		 FROM participant_bindings b`,
 		`INSERT INTO pool_events(occurred_at,actor_id,pool_id,contract_id,action) SELECT clock_timestamp(),actor,account,(SELECT min(id) FROM pool_contracts),'pool.create' FROM f`,
 		`INSERT INTO usage_attributions(capture_id,upstream_id,participant_id,binding_id,participant_name,basis,pool_contract_id,pool_basis) SELECT (SELECT min(id) FROM usage_captures),9007199254740993,participant,(SELECT min(id) FROM participant_bindings),'owned participant','local_binding_at_log_time',(SELECT min(id) FROM pool_contracts),'recorded_contract' FROM f`,
 		`INSERT INTO usage_captures(id,account_id,actor_id,captured_at,snapshot,collection_day,staging) OVERRIDING SYSTEM VALUE SELECT 1,account,NULL,clock_timestamp(),fact,DATE '2026-10-01',false FROM f UNION ALL SELECT 2,account,actor,clock_timestamp(),fact,DATE '2026-10-02',true FROM f`,
@@ -233,7 +236,7 @@ func TestHistoricalProtectedMetadataStaysDownloadableAcrossBusinessSchemaGrowth(
 	for _, table := range current.Tables {
 		switch table.Name {
 		case "announcement_reads", "dispatch_events", "dispatch_pauses", "native_weekly_estimates", "pricing_changes", "pricing_events",
-			"wallet_application_results", "wallet_automation", "temporary_rounds", "temporary_exits", "temporary_events", "weekly_wallet_allocations", "usage_day_jobs", "upstream_write_grants", "weekly_wallet_groups", nativeFinancialSamples, "weekly_wallet_issuances", "weekly_wallet_issuance_phases":
+			"wallet_application_results", "wallet_automation", "temporary_rounds", "temporary_exits", "temporary_events", "weekly_wallet_allocations", "usage_day_jobs", "upstream_write_grants", "weekly_wallet_groups", nativeFinancialSamples, "weekly_wallet_issuances", "weekly_wallet_issuance_phases", "weekly_wallet_recommendations":
 		default:
 			old.Tables = append(old.Tables, table)
 		}
@@ -255,6 +258,7 @@ func TestHistoricalProtectedMetadataStaysDownloadableAcrossBusinessSchemaGrowth(
 	delete(old.Migrations, "migrations/035_weekly_wallet_groups.sql")
 	delete(old.Migrations, nativeFinancialMigration)
 	delete(old.Migrations, weeklyIssuanceMigration)
+	delete(old.Migrations, scheduledWalletMigration)
 	old.SchemaFingerprint = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
 	tx, err := f.pool.Begin(context.Background())
 	if err != nil {

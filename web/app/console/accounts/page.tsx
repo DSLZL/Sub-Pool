@@ -18,7 +18,6 @@ import { checkText, connectionFailure, displayTime } from "@/lib/connection-data
 import { useAccountData } from "@/lib/use-account-data";
 import { usePoolData } from "@/lib/use-pool-data";
 import { useDispatchData } from "@/lib/use-dispatch-data";
-import { dispatchObservationText } from "@/lib/dispatch-data";
 import { useApp } from "@/lib/store";
 import { AccountAllocation } from "@/components/account-allocation";
 
@@ -50,7 +49,7 @@ function AccountsInner() {
   const [selectedID, setSelectedID] = useState<string | null>(null);
   const sel = rows.find(row => row.account.id === selectedID) ?? null;
   const [tab, setTab] = useState("status");
-  const scheduling = useDispatchData(sel && tab === "status" ? sel.account.id : null);
+  const scheduling = useDispatchData();
   const [runOpen, setRunOpen] = useState(false);
   const [runScope, setRunScope] = useState("all");
   const [submitting, setSubmitting] = useState(false);
@@ -113,13 +112,10 @@ function AccountsInner() {
   const openAccount = (account: ManagedAccount) => {
     if (runtimeRequest.current.busy && runtimeTarget.current.id === account.id) return;
     cancelRuntime(); setSelectedID(account.id); setTab("status");
-    runtimeTarget.current = { id: account.id, tab: "status", key: connectionRevision ? JSON.stringify(accountReadInput(account, connectionRevision)) : "" };
-    void refreshRuntime(account);
   };
   const changeAccountTab = (value: string) => {
     if (value !== "status") cancelRuntime();
     setTab(value); runtimeTarget.current.tab = value;
-    if (value === "status" && sel) void refreshRuntime(sel.account);
   };
 
   useEffect(() => {
@@ -267,13 +263,16 @@ function AccountsInner() {
                   [uiCopy.pool, poolName(sel.account.id)],
                   ["最近使用", sel.account.snapshot.runtime.last_used_at ? time(sel.account.snapshot.runtime.last_used_at) : <Val key="last" v={null} />],
                   ["本地监控", sel.account.monitoring ? "已启用" : "已暂停"],
-                  ["调度", !scheduling.allowed ? uiCopy.noAccess : scheduling.selected && !scheduling.selected.source_current ? "连接已变" : scheduling.error ?? (scheduling.loading ? uiCopy.loading : dispatchObservationText(scheduling.observation))],
+                  ["调度", !scheduling.allowed ? uiCopy.noAccess : !sel.account.source_current ? "连接已变" :
+                    sel.account.connection_available && sel.account.observed_connection_revision === connectionRevision && sel.account.identity_state === "verified"
+                      ? `调度：${sel.account.snapshot.account.schedulable ? "已开启" : "已关闭"} · 原生状态：${sel.account.snapshot.account.status}` : "暂无调度读数"],
                   ["暂停 / 恢复", scheduling.allowed ? scheduling.control.statusText(sel.account.id) : "无调度权限"],
-                  [uiCopy.status, runtimeRead?.pending && runtimeRead.id === sel.account.id ? uiCopy.loading : runtimeRead?.error ?? checkText(sel.account.read)],
+                  [uiCopy.status, runtimeRead?.id === sel.account.id ? runtimeRead.pending ? uiCopy.loading : runtimeRead.error ?? checkText(sel.account.read) : checkText(sel.account.read)],
                   ["观测时间", time(sel.account.observed_at)],
                   ["限流重置", time(sel.account.snapshot.runtime.rate_limit_reset_at)],
                   ["过载结束", time(sel.account.snapshot.runtime.overload_until)],
                 ]} />
+                <Button size="sm" icon={<RefreshCw size={14} />} disabled={runtimeRead?.pending || runtimeRequest.current.locked || !sel.account.source_current || !sel.account.connection_available} onClick={() => void refreshRuntime(sel.account)}>立即刷新</Button>
                 <Card title="采集状态">
                   <KV items={[
                     ["接收时间", <span className="num" key="a">{time(sel.observation?.snapshot?.received_at)}</span>],

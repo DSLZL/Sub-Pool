@@ -28,10 +28,7 @@ func (s *Service) processNativeWalletNotifications(ctx context.Context, after st
 	return p.ID, s.sampleNativeWalletNotification(ctx, c, p, revision, preferences)
 }
 
-func (s *Service) sampleNativeWalletNotification(ctx context.Context, c storedConfig, p Participant, revision string, preferences notifications.Preferences) (runErr error) {
-	started := time.Now().UTC()
-	var reason string
-	defer func() { s.recordBackgroundAttempt(ctx, backgroundWallet, c, started, reason, runErr) }()
+func (s *Service) sampleNativeWalletNotification(ctx context.Context, c storedConfig, p Participant, revision string, preferences notifications.Preferences) error {
 	kind, secret, err := s.decrypt(c)
 	if err != nil {
 		return err
@@ -41,13 +38,6 @@ func (s *Service) sampleNativeWalletNotification(ctx context.Context, c storedCo
 	read.FieldAuthority = s.nativeWalletAuthority(network, c, p, kind, secret)
 	if read.FieldAuthority.State == "available" {
 		s.readNativeWalletProfile(network, c, p, kind, secret, &read)
-		if read.Read.State != "available" {
-			reason = read.Read.Reason
-		} else if !qualifiedNativeWalletRead(read) {
-			reason = "WALLET_FIELDS_UNVERIFIED"
-		}
-	} else {
-		reason = read.FieldAuthority.Reason
 	}
 	stopRead()
 	var advice nativeWalletFinancialSnapshot

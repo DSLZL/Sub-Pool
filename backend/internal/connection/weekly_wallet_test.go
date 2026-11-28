@@ -17,6 +17,17 @@ import (
 	"sub-pool/backend/internal/database"
 )
 
+func recomputeWeeklyWalletForTest(t *testing.T, s *Service, ctx context.Context, token, participant string) (WeeklyWalletRecommendation, error) {
+	t.Helper()
+	if _, err := s.QueueWeeklyWalletRecommendation(ctx, token, participant); err != nil {
+		t.Fatal(err)
+	}
+	if worked, err := s.processWeeklyWalletRecommendation(ctx); err != nil || !worked {
+		t.Fatalf("queued recommendation did not run: %t %v", worked, err)
+	}
+	return s.GetWeeklyWalletRecommendation(ctx, token, participant)
+}
+
 func TestWeeklyWalletDebtCarriesWithoutChargingUsageTwice(t *testing.T) {
 	old := &weeklyWalletEntry{Plan: weeklyWalletPlan{Gross: "100", Debt: "0"}}
 	advance, ok := calculateWeeklyWallet(weeklyWalletAmount("50"), "8", old, false)
@@ -67,6 +78,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 	hideProof, blockAccount, hideBalance, blockAffiliate := false, false, false, false
 	frozen := 0
 	var ledger []map[string]any
+	var walletReads int
 	var walletReadStarted, allowWalletRead chan struct{}
 	var writeStarted, allowWrite, ledgerStarted, allowLedger chan struct{}
 	var interruptDispatch context.CancelFunc
@@ -129,6 +141,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 			}
 			respond(w, map[string]any{"items": items, "total": total, "page": 1, "page_size": size})
 		case "/api/v1/admin/users/21":
+			walletReads++
 			if !waitRead(r, &walletReadStarted, allowWalletRead) {
 				return
 			}
@@ -250,7 +263,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 	}
 	assertReference := func(samples int, used, reason string, at time.Time) {
 		t.Helper()
-		quote, err := s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
+		quote, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 		if err != nil || quote.State != "waiting_estimate" || quote.Proposal != nil || quote.Reference == nil ||
 			quote.Reference.Amount == nil || *quote.Reference.Amount != "30" || len(quote.Reference.Accounts) != 1 {
 			t.Fatalf("expected a read-only reference before formal qualification: %+v %v", quote, err)
@@ -544,7 +557,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 		assertReference(2, "16", "collecting_samples", start.Add(2*time.Hour))
 		assertUnavailable := func(reason string) {
 			t.Helper()
-			quote, err := s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
+			quote, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 			if err != nil || quote.Proposal != nil || quote.Reference == nil || quote.Reference.Amount != nil ||
 				len(quote.Reference.Accounts) != 1 || quote.Reference.Accounts[0].Reason != reason || quote.Reference.Accounts[0].Amount != nil {
 				t.Fatalf("expected reference to be unavailable for %s: %+v %v", reason, quote, err)
@@ -594,29 +607,16 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 		 work=work-'wallet_capacity' WHERE id=$1`, estimateID)
 		assertReference(3, "24", "unstable_estimate", start.Add(3*time.Hour))
 		exec(t, db, `UPDATE native_weekly_estimates SET work=$2 WHERE id=$1`, estimateID, qualified)
-		started, release := make(chan struct{}), make(chan struct{})
-		unblock := sync.OnceFunc(func() { close(release) })
-		defer unblock()
 		mu.Lock()
-		walletReadStarted, allowWalletRead = started, release
+		beforeReads := walletReads
 		mu.Unlock()
-		var ref WeeklyWalletRecommendation
-		result := make(chan error, 1)
-		go func() {
-			var err error
-			ref, err = s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
-			result <- err
-		}()
-		select {
-		case <-started:
-			if active := db.Stat().AcquiredConns(); active != 0 {
-				t.Fatal("recommendation held database connections during its balance read", active)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("recommendation did not request wallet fields")
+		ref, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
+		mu.Lock()
+		afterReads := walletReads
+		mu.Unlock()
+		if afterReads != beforeReads {
+			t.Fatal("recommendation computation or reading contacted the wallet endpoint")
 		}
-		unblock()
-		err := <-result
 		if err != nil || ref.Proposal == nil || ref.Proposal.Issuance == nil || !equalStringPtr(ref.Proposal.Issuance.Contributions[0].EstimateID, &estimateID) {
 			t.Fatalf("independently trusted actual costs did not qualify: %+v %v", ref, err)
 		}
@@ -663,7 +663,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 	}
 	if manual {
 		setTestWriteGrant(t, s, token, writeWallet, false)
-		preview, err := s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
+		preview, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 		if err != nil || preview.State != "ready" || preview.Proposal == nil || preview.Proposal.Basis != nil ||
 			preview.Proposal.Issuance == nil || preview.Proposal.Issuance.Contributions[0].Gross != "30" || preview.Proposal.Delta != settlementAmount {
 			t.Fatalf("ungranted preview lost allocation amounts: %+v %v", preview, err)
@@ -680,7 +680,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 		}
 		setTestWriteGrant(t, s, token, writeWallet, true)
 	}
-	quote, err := s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
+	quote, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 	if err != nil || quote.State != "ready" || quote.Reference != nil || quote.Pool == nil || quote.Pool.ID != pool.PoolID || quote.Proposal == nil || quote.Proposal.Basis == nil || quote.Proposal.Delta != settlementAmount ||
 		quote.Proposal.Issuance == nil || quote.Proposal.Issuance.Contributions[0].Gross != "30" || quote.Proposal.Issuance.Contributions[0].Share != share ||
 		quote.Proposal.Issuance.Contributions[0].Prior != advanceAmount || !equalStringPtr(quote.Proposal.Issuance.Contributions[0].EstimateID, &estimateID) {

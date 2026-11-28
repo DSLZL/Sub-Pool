@@ -79,7 +79,7 @@ func (h *PoolsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/pools/weekly-wallet/configure":
 		names = []string{"id", "pool_revision", "revision", "enabled", "auto_allocate"}
 		optional = []string{"first_week_capacity"}
-	case "/api/v1/pools/weekly-wallet/recommendation":
+	case "/api/v1/pools/weekly-wallet/recommendation", "/api/v1/pools/weekly-wallet/recommendation/recalculate":
 		names = []string{"id"}
 	case "/api/v1/pools/weekly-wallet/apply":
 		names = []string{"pool_id", "participant_id", "basis"}
@@ -110,6 +110,8 @@ func (h *PoolsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return h.Service.GetWeeklyWallet(ctx, token, input.ID)
 		case "/api/v1/pools/weekly-wallet/recommendation":
 			return h.Service.GetWeeklyWalletRecommendation(ctx, token, input.ID)
+		case "/api/v1/pools/weekly-wallet/recommendation/recalculate":
+			return h.Service.QueueWeeklyWalletRecommendation(ctx, token, input.ID)
 		case "/api/v1/pools/weekly-wallet/apply":
 			var application WeeklyWalletApplyInput
 			if json.Unmarshal(body, &application) != nil {
