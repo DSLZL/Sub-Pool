@@ -63,6 +63,46 @@ func save(t *testing.T, s *Service, token, base string) Configuration {
 	return result.Configuration
 }
 
+func TestSettingsRejectsSessionExpiredWhileWaitingForRead(t *testing.T) {
+	s, pool, token := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `LOCK TABLE system_settings IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	var deadline time.Time
+	if err := pool.QueryRow(ctx, `UPDATE auth_sessions SET idle_expires_at=clock_timestamp()+interval '2 seconds' RETURNING idle_expires_at`).Scan(&deadline); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() { _, err := s.GetSettings(ctx, token); result <- err }()
+	for {
+		var waiting bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE relation='system_settings'::regclass AND NOT granted)`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("settings read never reached the held lock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(time.Until(deadline) + 10*time.Millisecond)
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("expired settings read: %v", err)
+	}
+}
+
 func TestConfigurationEncryptionRestartClearAndTargetIsolation(t *testing.T) {
 	s, pool, token := setup(t)
 	ctx := context.Background()

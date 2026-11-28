@@ -5,12 +5,14 @@ import { Timestamp } from "@/components/timestamp";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Plus, Pencil, Trash2 } from "lucide-react";
 import { ORPCError } from "@orpc/client";
-import { createUsersClient } from "@sub-pool/contracts/client";
+import { createParticipantsClient, createUsersClient } from "@sub-pool/contracts/client";
 import { authErrorData, currentPassword, newPassword } from "@sub-pool/contracts/auth";
 import { readFeature, type ManagedUser, type ReadFeature, type UserSummary } from "@sub-pool/contracts/users";
 import { Badge, Button, Callout, Checkbox, ConfirmModal, Field, Input, Modal, Mono, PageHeader, Select, Table, Card, Switch, Section, Tabs } from "@/components/ui";
 import { useApp } from "@/lib/store";
 import { useScope } from "@/lib/scope";
+import { CursorNavigation } from "@/components/cursor-navigation";
+import { useParticipantPage } from "@/lib/use-participant-page";
 import { requestFailureText } from "@/lib/request-id";
 import { checkUserSave } from "@/lib/users-data";
 
@@ -48,9 +50,13 @@ function failure(error: unknown) {
 
 export default function UsersPage() {
   const { auth, toast, refreshSession } = useApp();
-  const { accounts, participantCatalog: participants, accountCatalogAvailable, participantCatalogAvailable } = useScope();
+  const { accounts, accountCatalogAvailable } = useScope(true, false);
   const [users, setUsers] = useState<UserSummary[]>([]);
   const [listRole, setListRole] = useState<Role>("user");
+  const [search, setSearch] = useState("");
+  const [cursor, setCursor] = useState({ epoch: -1, after: "" });
+  const after = cursor.epoch === auth.epoch ? cursor.after : "";
+  const [next, setNext] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
   const [loading, setLoading] = useState(true);
   const [opening, setOpening] = useState(false);
@@ -64,6 +70,22 @@ export default function UsersPage() {
   const [confirmation, setConfirmation] = useState("");
   const [del, setDel] = useState<UserSummary | null>(null);
   const [tab, setTab] = useState("basic");
+  const participantPage = useParticipantPage(!!edit && edit.role === "user" && tab === "scope");
+  const [selectedNames, setSelectedNames] = useState<{ original: ManagedUser; names: Map<string, string> } | null>(null);
+  useEffect(() => {
+    if (!original?.participant_ids.length || tab !== "scope") return;
+    const abort = new AbortController();
+    const api = createParticipantsClient(window.location.origin);
+    void (async () => {
+      const names = new Map<string, string>();
+      for (let offset = 0; offset < original.participant_ids.length && !abort.signal.aborted; offset += 4) {
+        const results = await Promise.allSettled(original.participant_ids.slice(offset, offset + 4).map(id => api.get({ id }, { signal: abort.signal })));
+        for (const result of results) if (result.status === "fulfilled") names.set(result.value.id, result.value.name);
+      }
+      if (!abort.signal.aborted) setSelectedNames({ original, names });
+    })();
+    return () => abort.abort();
+  }, [auth.epoch, original, tab]);
   const isNew = original === null;
   const needsConfirmation = edit !== null && (original ? original.role !== edit.role : edit.role === "admin");
   const grantsEditable = edit?.role === "user" && (!original || original.role === "user");
@@ -82,26 +104,19 @@ export default function UsersPage() {
     const ticket = begin();
     setLoading(true); setReady(false); setOpening(false); setEdit(null); setOriginal(null); setDel(null); setPwd(""); setConfirmation(""); setError(null);
     try {
-      const users: UserSummary[] = [], cursors = new Set<string>();
-      let after = "";
-      do {
-        const page = await createUsersClient(window.location.origin).list({ after, search: "", limit: 100, role: listRole }, { signal: ticket.signal });
-        if (!current(ticket.generation)) return;
-        users.push(...page.users);
-        if (page.next && cursors.has(page.next)) throw new Error("Repeated user cursor");
-        if (page.next) cursors.add(page.next);
-        after = page.next ?? "";
-      } while (after);
-      setUsers(users); setReady(true); setBlocked(false);
+      const page = await createUsersClient(window.location.origin).list({ after, search: search.trim(), limit: 25, role: listRole }, { signal: ticket.signal });
+      if (!current(ticket.generation)) return;
+      if (page.next === after || new Set(page.users.map(user => user.id)).size !== page.users.length) throw new Error("Invalid user cursor");
+      setUsers(page.users); setNext(page.next); setReady(true); setBlocked(false);
       setNotice(previous => previous?.unknown ? previous : null);
     } catch (error) {
       if (!current(ticket.generation)) return;
       const result = failure(error);
-      setUsers([]);
+      setUsers([]); setNext(null);
       setNotice(previous => previous?.unknown ? previous : { text: result.status === 0 ? requestFailureText(result.text, uiCopy.readFailed) : result.text, unknown: false });
       if (result.status === 401 || result.status === 403) void refreshSession();
     } finally { if (current(ticket.generation)) setLoading(false); }
-  }, [begin, current, listRole, refreshSession]);
+  }, [after, begin, current, listRole, refreshSession, search]);
 
   useEffect(() => {
     request.current.alive = true;
@@ -210,11 +225,14 @@ export default function UsersPage() {
         helpTopic="authority"
         actions={
           <>
+            <Input aria-label="搜索用户名" placeholder="搜索用户名" className="w-40" value={search} maxLength={64}
+              disabled={pending || opening || blocked || !!edit || !!del} onChange={event => { setLoading(true); setSearch(event.target.value); setCursor({ epoch: auth.epoch, after: "" }); }} />
             <Select aria-label="按角色查看" className="w-auto" value={listRole} options={roles} disabled={locked || !!edit || !!del}
               onChange={(event) => {
                 const role = event.target.value;
                 if ((role === "user" || role === "admin") && role !== listRole) {
                   setLoading(true);
+                  setCursor({ epoch: auth.epoch, after: "" });
                   setListRole(role);
                 }
               }} />
@@ -260,6 +278,9 @@ export default function UsersPage() {
         />
       </Card>
 
+      <CursorNavigation after={after} next={ready && !locked && !edit && !del ? next : null} onChange={value => {
+        if (!locked && !edit && !del) { setLoading(true); setCursor({ epoch: auth.epoch, after: value }); }
+      }} />
       <Modal
         open={!!edit}
         onClose={closeEdit}
@@ -340,10 +361,16 @@ export default function UsersPage() {
                 </Section>
                 <Section title="可见参与者">
                   <div className="space-y-2">
-                    {!participantCatalogAvailable && <Callout tone="unk">{uiCopy.readFailed}</Callout>}
-                    {participants.map((p) => (
+                    <Input aria-label="搜索可见参与者" placeholder="搜索参与者" maxLength={128} value={participantPage.search} onChange={event => participantPage.changeSearch(event.target.value)} />
+                    {participantPage.error && <Callout tone="unk">{participantPage.error}</Callout>}
+                    {participantPage.participants.map((p) => (
                       <Checkbox key={p.id} checked={edit.participant_ids.includes(p.id)} disabled={pending || blocked} onChange={() => setEdit({ ...edit, participant_ids: toggle(edit.participant_ids, p.id) })} label={p.name} />
                     ))}
+                    {edit.participant_ids.filter(id => !participantPage.participants.some(p => p.id === id)).map(id => (
+                      <Checkbox key={id} checked disabled={pending || blocked} onChange={() => setEdit({ ...edit, participant_ids: toggle(edit.participant_ids, id) })}
+                        label={selectedNames?.original === original ? selectedNames.names.get(id) ?? id : id} />
+                    ))}
+                    <CursorNavigation after={participantPage.after} next={participantPage.next_after} onChange={participantPage.changePage} />
                   </div>
                 </Section>
                 <Callout tone="info" className="md:col-span-2">

@@ -385,14 +385,21 @@ func settings(ctx context.Context, tx pgx.Tx, write bool) (Settings, error) {
 }
 
 func (s *Service) GetSettings(ctx context.Context, token string) (Settings, error) {
-	tx, _, err := s.begin(ctx, token, false)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Settings{}, err
 	}
 	defer tx.Rollback(ctx)
+	access, err := s.auth.LockReadAccess(ctx, tx, token)
+	if err != nil {
+		return Settings{}, err
+	}
 	result, err := settings(ctx, tx, false)
 	if err == nil {
-		err = s.finish(ctx, tx, token, false)
+		err = s.auth.RecheckReadAccess(ctx, tx, token, access)
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
 	}
 	if err != nil {
 		return Settings{}, err

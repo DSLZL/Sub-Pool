@@ -48,6 +48,14 @@ func (s *Service) GetDispatchControl(ctx context.Context, token string) (Dispatc
 	if err != nil {
 		return DispatchControl{}, err
 	}
+	out, err := s.readDispatchControl(ctx, tx, access, c)
+	if err == nil {
+		err = s.finishDispatchRead(ctx, tx, token)
+	}
+	return out, err
+}
+
+func (s *Service) readDispatchControl(ctx context.Context, tx pgx.Tx, access auth.Access, c storedConfig) (DispatchControl, error) {
 	_, reason, err := s.dispatchGrant(ctx, tx, c)
 	if err != nil {
 		return DispatchControl{}, err
@@ -61,7 +69,7 @@ func (s *Service) GetDispatchControl(ctx context.Context, token string) (Dispatc
 			out.Reason = "ADMIN_REQUIRED"
 		}
 	}
-	return out, s.finishDispatchRead(ctx, tx, token)
+	return out, nil
 }
 
 type DispatchPause struct {

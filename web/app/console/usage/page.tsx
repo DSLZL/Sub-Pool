@@ -19,7 +19,7 @@ import { usageKeyCosts } from "@/lib/usage-account-data";
 import { estimateAmountText } from "@/lib/estimates-data";
 
 export default function UsagePage() {
-  const scope = useScope(), { isAdmin } = scope;
+  const scope = useScope(true, false), { isAdmin } = scope;
   const { displayTimezone } = useApp();
   const time = (value: string | null | undefined) => value ? displayTime(value, displayTimezone, false) : "未知";
   const [tab, setTab] = useState("overview");
@@ -103,8 +103,8 @@ export default function UsagePage() {
             }
           >
             {usage.error || !usage.ready ? <Empty title={usage.error ?? uiCopy.loading} />
-              : trend ? <LineChart labels={trend.labels} unit=" USD" series={trendParticipants.map(([id, item], i) => ({
-                name: `${item.records.find(row => row.attribution.participant_id === id)?.attribution.participant_name ?? id} · ${id}`,
+              : trend ? <LineChart labels={trend.labels} unit=" USD" series={trendParticipants.map(([id], i) => ({
+                name: `${view?.records.find(row => row.attribution.participant_id === id)?.attribution.participant_name ?? id} · ${id}`,
                 color: CHART_COLORS[i % CHART_COLORS.length],
                 values: trend.values[i],
               }))} />

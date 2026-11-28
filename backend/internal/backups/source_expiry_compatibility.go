@@ -13,12 +13,30 @@ const backgroundMonitoringMigration = "migrations/041_background_monitoring.sql"
 const backgroundWorkersMigration = "migrations/042_background_workers.sql"
 const usageProjectionMigration = "migrations/043_usage_fact_projection.sql"
 const weeklyProjectionMigration = "migrations/044_weekly_observation_projection.sql"
+const usageSegmentMigration = "migrations/045_usage_segment_summary.sql"
+
+func schemaBeforeUsageSegments(shape schema) (schema, error) {
+	if _, present := shape.Migrations[usageSegmentMigration]; !present {
+		return shape, nil
+	}
+	previous := shape
+	previous.Migrations = maps.Clone(shape.Migrations)
+	delete(previous.Migrations, usageSegmentMigration)
+	previous.Tables = maps.Clone(shape.Tables)
+	progress := previous.Tables["usage_projection_progress"]
+	progress.Columns = slices.DeleteFunc(slices.Clone(progress.Columns), func(c column) bool {
+		return c.Name == "segment_summary"
+	})
+	previous.Tables[progress.Name] = progress
+	return withCatalogFingerprint(previous)
+}
 
 func schemaBeforeReadProjections(shape schema) (schema, error) {
 	previous := shape
 	previous.Migrations = maps.Clone(shape.Migrations)
 	delete(previous.Migrations, usageProjectionMigration)
 	delete(previous.Migrations, weeklyProjectionMigration)
+	delete(previous.Migrations, usageSegmentMigration)
 	previous.Tables = maps.Clone(shape.Tables)
 	for _, name := range readProjectionTables {
 		delete(previous.Tables, name)
@@ -112,7 +130,9 @@ func compatibleSnapshot(shape schema, data snapshot) (snapshot, error) {
 		return data, nil
 	}
 	var priorCatalog func(schema) (schema, error)
-	if _, present := shape.Migrations[weeklyProjectionMigration]; present {
+	if _, present := shape.Migrations[usageSegmentMigration]; present {
+		priorCatalog = schemaBeforeUsageSegments
+	} else if _, present := shape.Migrations[weeklyProjectionMigration]; present {
 		priorCatalog = schemaBeforeReadProjections
 	} else if _, present := shape.Migrations[backgroundWorkersMigration]; present {
 		priorCatalog = schemaBeforeBackgroundWorkers

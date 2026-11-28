@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createAccountsClient, createMaintenanceClient } from "@sub-pool/contracts/client";
 import type { ManagedAccount } from "@sub-pool/contracts/accounts";
 import type { MaintenanceInput, MaintenancePlan } from "@sub-pool/contracts/maintenance";
-import { useApp } from "./store";
+import { useApp, useFocusRefresh } from "./store";
 import { checkMaintenancePreflight, checkMaintenanceReceipt, maintenanceCanApply, maintenanceFailure, maintenanceResultText, MaintenanceReadError, readMaintenanceAccounts, readMaintenancePlans } from "./maintenance-data";
 
 type Data = { owner: number; accounts: ManagedAccount[] | null; plans: MaintenancePlan[] | null; error: string | null };
@@ -83,11 +83,7 @@ export function useMaintenanceData() {
     setSelection(null); setNotice(null); setBlocked(false); void load();
     return () => { request.current.alive = false; request.current.generation++; request.current.busy = false; request.current.abort.abort(); };
   }, [load]);
-  useEffect(() => {
-    const focus = () => { if (document.visibilityState === "visible") void load(); };
-    window.addEventListener("focus", focus); document.addEventListener("visibilitychange", focus);
-    return () => { window.removeEventListener("focus", focus); document.removeEventListener("visibilitychange", focus); };
-  }, [load]);
+  useFocusRefresh(load);
   const visible = allowed && state.owner === owner, accounts = visible ? state.accounts : null, plans = visible ? state.plans : null;
   const selected = visible ? selection?.plan ?? null : null;
   useEffect(() => {

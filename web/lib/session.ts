@@ -84,7 +84,8 @@ export class SessionController {
     const changed = status !== this.snapshot.status || identityKey(value) !== identityKey(this.snapshot.session)
       || JSON.stringify(access) !== JSON.stringify(this.snapshot.access);
     const message = this.snapshot.reason === "unknown" || !changed ? this.snapshot.message : null;
-    this.set({ status, session: value, access, busy: false, reason: message && this.snapshot.reason === "unknown" ? "unknown" : null, message, retryAt: null,
+    this.set({ status, session: value, access: changed ? access : this.snapshot.access, busy: false,
+      reason: message && this.snapshot.reason === "unknown" ? "unknown" : null, message, retryAt: null,
       epoch: this.snapshot.epoch + Number(changed) });
     this.expiry = setTimeout(() => this.invalidate("expired", true), this.lifetime);
     return true;

@@ -8,12 +8,13 @@ import { poolCreateInput, poolMemberLimit, poolUpdateInput, type PoolContract } 
 import type { ManagedAccount } from "@sub-pool/contracts/accounts";
 import type { ConnectionConfiguration } from "@sub-pool/contracts/connection";
 import { connectionFailure, displayTime, readManagedPages } from "@/lib/connection-data";
-import { checkParticipantExit, checkParticipantDeletion, checkParticipantSave, checkPoolSave, readCandidatePages, readParticipantPages } from "@/lib/pools-data";
+import { checkParticipantExit, checkParticipantDeletion, checkParticipantSave, checkPoolSave } from "@/lib/pools-data";
 import { requestFailureText } from "@/lib/request-id";
 import { useApp } from "@/lib/store";
 import { useScope } from "@/lib/scope";
 import { useGuardedMutation } from "@/lib/use-guarded-mutation";
 import { usePoolData } from "@/lib/use-pool-data";
+import { useParticipantPage } from "@/lib/use-participant-page";
 import { useRecordedUsage, type RecordedUsageQuery } from "@/lib/use-recorded-usage";
 
 type MemberForm = { original: Participant | null; name: string; contact: string; notes: string; upstreamID: string; enabled: boolean; sourceID: string; connectionRevision: string };
@@ -23,17 +24,21 @@ const emptyUsageDraft = { accountID: "", participantID: "", startAt: "", endAt: 
 const missingConnection = "请先配置连接。";
 
 export function usePoolsConsole() {
-  const { auth, toast, refreshSession, displayTimezone } = useApp();
-  const scope = useScope();
-  const { isAdmin, participantCatalog: members } = scope;
+  const { auth, toast, refreshSession, displayTimezone, invalidateLocal } = useApp();
+  const scope = useScope(true, false);
+  const { isAdmin } = scope;
   const [tab, setTab] = useState("pools");
+  const participantPage = useParticipantPage(tab === "members" || tab === "spend", tab === "members");
+  const members = participantPage.participants;
   const [usageDraft, setUsageDraft] = useState(emptyUsageDraft);
-  const [usageQuery, setUsageQuery] = useState<{ accountID: string; window: RecordedUsageQuery } | null>(null);
+  const [usageQuery, setUsageQuery] = useState<{ accountID: string; window: RecordedUsageQuery; member: Participant | null } | null>(null);
+  const [usageMember, setUsageMember] = useState<Participant | null>(null);
   const [usageError, setUsageError] = useState<string | null>(null);
-  const poolData = usePoolData(tab === "history");
-  const recorded = useRecordedUsage(scope, usageQuery?.accountID || undefined, usageQuery?.window);
+  const poolData = usePoolData(tab === "history", { paged: true, withCurrent: tab === "pools", active: tab === "pools" || tab === "history" });
+  const recorded = useRecordedUsage(scope, usageQuery?.accountID || undefined, usageQuery?.window, { active: tab === "spend" });
   const [weeklyPool, setWeeklyPool] = useState<{ id: string; name: string; epoch: number } | null>(null);
   const [poolForm, setPoolForm] = useState<PoolForm | null>(null);
+  const sharePage = useParticipantPage(!!poolForm);
   const editPool = poolForm?.original ?? null;
   const [editMembers, setEditMembers] = useState<Participant[]>([]);
   const [editAccounts, setEditAccounts] = useState<ManagedAccount[]>([]);
@@ -41,7 +46,11 @@ export function usePoolsConsole() {
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [editMember, setEditMember] = useState<MemberForm | null>(null);
   const [userQ, setUserQ] = useState("");
+  const [candidatePage, setCandidatePage] = useState(1);
+  const [candidateNext, setCandidateNext] = useState<number | null>(null);
   const [upstreamUsers, setUpstreamUsers] = useState<NativeUser[]>([]);
+  const [bindingOwners, setBindingOwners] = useState<Record<string, { id: string; name: string }>>({});
+  const [selectedNative, setSelectedNative] = useState<NativeUser | null>(null);
   const [candidateError, setCandidateError] = useState<string | null>(null);
   const [candidatesReady, setCandidatesReady] = useState(false);
   const [exitTarget, setExitTarget] = useState<Participant | null>(null);
@@ -63,7 +72,8 @@ export function usePoolsConsole() {
     if (deleteAttempt) { setDeleteTarget(deleteAttempt); return; }
     if (exitAttempt) { setExitTarget(exitAttempt.target); return; }
     recorded.reload();
-    await Promise.all([poolData.reload(), scope.reloadAccounts(), scope.reloadParticipants()]);
+    participantPage.reload();
+    await Promise.all([poolData.reload(), scope.reloadAccounts()]);
   };
 
   const fail = (cause: unknown, confirmed: string | null = null, dispatched = false) => {
@@ -106,10 +116,17 @@ export function usePoolsConsole() {
       ]);
       signal.throwIfAborted();
       if (!config.source_id || !config.credential_set) return null;
-      const [accounts, participants] = await Promise.all([
-        readManagedPages(after => createAccountsClient(window.location.origin).list({ after, search: "", limit: 100 }, { signal }), config.revision),
-        readParticipantPages(after => createParticipantsClient(window.location.origin).list({ after, search: "", limit: 100 }, { signal })),
-      ]);
+      const accounts = await readManagedPages(after => createAccountsClient(window.location.origin).list({ after, search: "", limit: 100 }, { signal }), config.revision);
+      const client = createParticipantsClient(window.location.origin), participants: Participant[] = [];
+      const selected = value?.participants ?? [];
+      for (let offset = 0; offset < selected.length; offset += 4) {
+        const batch = await Promise.allSettled(selected.slice(offset, offset + 4).map(item => client.get({ id: item.id }, { signal })));
+        for (const result of batch) {
+          signal.throwIfAborted();
+          if (result.status === "fulfilled") participants.push(result.value);
+          else if (connectionFailure(result.reason).status !== 404) throw result.reason;
+        }
+      }
       return { value, config, accounts, participants };
     }, current => {
       if (!current) { setNotice(missingConnection); return; }
@@ -118,15 +135,17 @@ export function usePoolsConsole() {
       setEditConfig(config);
       setEditAccounts(accounts);
       setEditMembers(participants);
-      const ids = new Set([...participants.filter(member => member.enabled).map(member => member.id), ...value?.participants.map(member => member.id) ?? []]);
-      setDraft(Object.fromEntries([...ids].map(id => [id, value?.participants.find(member => member.id === id)?.share_percent ?? ""])));
+      sharePage.changeSearch("");
+      setDraft(Object.fromEntries((value?.participants ?? []).map(member => [member.id, member.share_percent])));
     });
   };
 
   const openMember = (member: Participant | null = null) => {
-    if (!isAdmin || !scope.participantCatalogAvailable) return;
+    if (!isAdmin || !participantPage.ready) return;
     return openEditor(async signal => {
       setUserQ("");
+      setCandidatePage(1);
+      setSelectedNative(null);
       const [config, value] = await Promise.all([
         createConnectionClient(window.location.origin).get({}, { signal }),
         member ? createParticipantsClient(window.location.origin).get({ id: member.id }, { signal }) : Promise.resolve(null),
@@ -144,19 +163,22 @@ export function usePoolsConsole() {
     const abort = new AbortController();
     const { signal } = abort;
     setUpstreamUsers([]);
+    setBindingOwners({});
     setCandidateError(null);
     setCandidatesReady(false);
+    setCandidateNext(null);
     if (!isAdmin || !candidateSource || !candidateRevision || pending) return;
     if ([...userQ].length > 100 || new TextEncoder().encode(userQ).length > 256) {
       setCandidateError("缩短搜索内容。");
       return;
     }
-    void readCandidatePages(
-      page => createParticipantsClient(window.location.origin).candidates({ source_id: candidateSource, revision: candidateRevision, page, search: userQ }, { signal }),
-      candidateSource, candidateRevision,
-    ).then(value => {
+    void createParticipantsClient(window.location.origin).candidates({ source_id: candidateSource, revision: candidateRevision, page: candidatePage, search: userQ, include_binding_owners: true }, { signal }).then(value => {
       if (signal.aborted) return;
+      if (value.source_id !== candidateSource || value.connection_revision !== candidateRevision || value.page !== candidatePage ||
+        !value.binding_owners || value.next_page !== null && value.next_page !== candidatePage + 1) throw new Error("Candidate page changed");
       setUpstreamUsers(value.users);
+      setBindingOwners(value.binding_owners);
+      setCandidateNext(value.next_page);
       setCandidatesReady(value.read.state === "available");
       if (value.read.state !== "available") setCandidateError(`用户读取失败（${value.read.state} / ${value.read.reason}）。`);
     }).catch(cause => {
@@ -166,7 +188,13 @@ export function usePoolsConsole() {
       if ([401, 403].includes(failure.status)) { setEditMember(null); void refreshSession(); }
     });
     return () => abort.abort();
-  }, [isAdmin, candidateSource, candidateRevision, userQ, pending, refreshSession]);
+  }, [isAdmin, candidateSource, candidateRevision, candidatePage, userQ, pending, refreshSession]);
+
+  const changeShare = (id: string, value: string) => {
+    const member = sharePage.participants.find(item => item.id === id);
+    if (member) setEditMembers(items => [...items.filter(item => item.id !== id), member]);
+    setDraft(items => ({ ...items, [id]: value }));
+  };
 
   const saveShares = async () => {
     if (!isAdmin || !poolForm || !editConfig?.source_id || blocked || stale || isBusy()) return;
@@ -230,7 +258,8 @@ export function usePoolsConsole() {
         setEditMember(null);
         setNotice(null);
         toast({ tone: "ok", title: "参与者已保存", body: "已保存参与者。" });
-        void scope.reloadParticipants();
+        invalidateLocal("participants");
+        participantPage.reload();
         void poolData.reload();
       },
       onFailure: cause => fail(cause, confirmed, true),
@@ -272,7 +301,8 @@ export function usePoolsConsole() {
         setBlocked(false);
         setNotice(null);
         toast({ tone: "ok", title: "退出已确认", body: `生效 ${receipt.effective_at}；${receipt.pool_contract_ids.length} 个池已保存。` });
-        void scope.reloadParticipants();
+        invalidateLocal("participants");
+        participantPage.reload();
         void poolData.reload();
       },
       onFailure(cause) {
@@ -324,7 +354,8 @@ export function usePoolsConsole() {
         setBlocked(false);
         setNotice(null);
         toast({ tone: "ok", title: "删除已确认", body: `生效 ${receipt.effective_at} · 已保留审计` });
-        void scope.reloadParticipants();
+        invalidateLocal("participants");
+        participantPage.reload();
         void poolData.reload();
         recorded.reload();
       },
@@ -348,33 +379,44 @@ export function usePoolsConsole() {
     const range = usageHistoryRange.safeParse({ start_at: usageDraft.startAt, end_at: usageDraft.endAt });
     if (!range.success) { setUsageError("UTC 最长 366 天。"); return; }
     setUsageError(null);
-    setUsageQuery({ accountID: usageDraft.accountID, window: { ...range.data, participant_id: usageDraft.participantID } });
+    setUsageQuery({ accountID: usageDraft.accountID, window: { ...range.data, participant_id: usageDraft.participantID }, member: usageMember });
   };
 
   const clearUsage = () => {
     setUsageQuery(null);
     setUsageDraft(emptyUsageDraft);
+    setUsageMember(null);
     setUsageError(null);
   };
 
   return {
     tab, setTab, opening, pending, blocked, reload, openPool, openMember, time,
-    problem: notice ?? poolData.error ?? scope.participantCatalogError,
+    problem: notice ?? poolData.error ?? participantPage.error,
     canCreatePool: poolData.ready && scope.accountCatalogAvailable,
-    canCreateMember: scope.participantCatalogAvailable,
+    canCreateMember: participantPage.ready,
     weeklyPool: isAdmin && weeklyPool?.epoch === auth.epoch ? weeklyPool : null,
     closeWeeklyPool: () => setWeeklyPool(null),
     poolList: {
       poolData, isAdmin, members, pending, opening, blocked, time, openPool,
       openWeeklyPool: (pool: PoolContract) => setWeeklyPool({ id: pool.pool_id, name: pool.name, epoch: auth.epoch }),
     },
-    participantList: { scope, pools: poolData.pools, isAdmin, members, pending, opening, blocked, exitAttempt, deleteAttempt, openMember, openExit, openDelete },
-    spend: { scope, isAdmin, members, recorded, usageQuery, usageDraft, usageError, setUsageDraft, queryUsage, clearUsage, time },
+    participantList: { participantPage, isAdmin, members, pending, opening, blocked, exitAttempt, deleteAttempt, openMember, openExit, openDelete },
+    spend: { scope, isAdmin, members, participantPage, recorded, usageQuery, usageDraft, usageMember, usageError,
+      setUsageDraft: (draft: typeof usageDraft) => {
+        if (draft.participantID !== usageDraft.participantID) setUsageMember(members.find(item => item.id === draft.participantID) ?? null);
+        setUsageDraft(draft);
+      }, queryUsage, clearUsage, time },
     history: poolData,
     dialogs: {
       isAdmin, pending, blocked, stale, error, poolForm, editPool, editMembers, members, editAccounts, draft, editMember,
-      userQ, upstreamUsers, candidateError, candidatesReady, exitTarget, exitAttempt, deleteTarget, deleteAttempt,
-      setPoolForm, setDraft, setEditMember, setUserQ, saveShares, saveMember, exitMember, deleteMember,
+      userQ, upstreamUsers: selectedNative && !upstreamUsers.some(user => user.upstream_id === selectedNative.upstream_id)
+        ? [selectedNative, ...upstreamUsers] : upstreamUsers,
+      candidatePage, candidateNext, setCandidatePage, candidateError, candidatesReady, bindingOwners, exitTarget, exitAttempt, deleteTarget, deleteAttempt,
+      chooseUpstream: (user: NativeUser) => {
+        setSelectedNative(user);
+        setEditMember(current => current ? { ...current, upstreamID: user.upstream_id } : current);
+      },
+      sharePage, setPoolForm, changeShare, setEditMember, setUserQ: (value: string) => { setUserQ(value); setCandidatePage(1); }, saveShares, saveMember, exitMember, deleteMember,
       closePool: () => { if (!isBusy()) setPoolForm(null); },
       closeMember: () => { if (!isBusy()) setEditMember(null); },
       closeExit: () => { if (!isBusy()) setExitTarget(null); },

@@ -8,7 +8,7 @@ import { observationReason, type Observation } from "@sub-pool/contracts/observa
 import { connectionFailure } from "@/lib/connection-data";
 import { observationDecisionMatches, observationRangeEnds, ObservationReadError, readObservationEvents, readObservationPages, readObservationSelection, type ObservationDecision, type ObservationQuery, type ObservationRow, type ObservationSelection } from "@/lib/observations-data";
 import type { useScope } from "@/lib/scope";
-import { useApp } from "@/lib/store";
+import { useApp, useFocusRefresh } from "@/lib/store";
 
 type Pending = ObservationDecision & { epoch: number; acknowledged: boolean };
 type ActionPhase = "ready" | "busy" | "unknown" | "conflict";
@@ -47,10 +47,9 @@ export function useObservationData(scope: ReturnType<typeof useScope>, account: 
   }
   useEffect(() => {
     mounted.current = true;
-    const focus = () => { if (document.visibilityState === "visible") setRefresh(value => value + 1); };
-    window.addEventListener("focus", focus);
-    return () => { mounted.current = false; mutation.current.abort(); window.removeEventListener("focus", focus); };
+    return () => { mounted.current = false; mutation.current.abort(); };
   }, []);
+  useFocusRefresh(() => setRefresh(value => value + 1));
   useEffect(() => {
     let alive = true;
     const abort = new AbortController();

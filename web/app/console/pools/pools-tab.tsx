@@ -1,16 +1,18 @@
 import { uiCopy } from "@/lib/glossary";
 import { Pencil } from "lucide-react";
 import { CHART_COLORS, ShareBar } from "@/components/charts";
-import { AdminButton, Badge, Button, Card, Empty, Grid } from "@/components/ui";
+import { AdminButton, Badge, Button, Card, Empty, Grid, Input } from "@/components/ui";
+import { CursorNavigation } from "@/components/cursor-navigation";
 import type { PoolsConsole } from "./use-pools-console";
 
 export function PoolsTab({ view }: { view: PoolsConsole["poolList"] }) {
-  const { poolData, isAdmin, members, pending, opening, blocked, time, openPool, openWeeklyPool } = view;
+  const { poolData, isAdmin, pending, opening, blocked, time, openPool, openWeeklyPool } = view;
   const { pools } = poolData;
-  const colorOf = (id: string) => CHART_COLORS[Math.max(0, members.findIndex(member => member.id === id)) % CHART_COLORS.length];
 
   return (
     <>
+      <Input className="mb-4 w-56" aria-label="搜索额度池" placeholder="搜索额度池" maxLength={128} value={poolData.search}
+        disabled={pending || opening || blocked} onChange={event => poolData.changeSearch(event.target.value)} />
       <Grid cols={2}>
         {pools.map((p) => {
           return (
@@ -39,7 +41,7 @@ export function PoolsTab({ view }: { view: PoolsConsole["poolList"] }) {
                   </Badge>
                 ))}
               </div>
-              <ShareBar parts={p.participants.map((s) => ({ id: s.id, label: s.name, pct: s.share_percent, color: colorOf(s.id) }))} unallocated={p.unallocated_percent} />
+              <ShareBar parts={p.participants.map((s, i) => ({ id: s.id, label: s.name, pct: s.share_percent, color: CHART_COLORS[i % CHART_COLORS.length] }))} unallocated={p.unallocated_percent} />
               {p.unallocated_percent !== null && p.unallocated_percent !== "0" && <p className="mt-3 text-[12px] text-muted">未分配的 {p.unallocated_percent} % 未分配。</p>}
             </Card>
           );
@@ -47,6 +49,7 @@ export function PoolsTab({ view }: { view: PoolsConsole["poolList"] }) {
       </Grid>
       {!poolData.ready && <Empty title={poolData.error ? uiCopy.readFailed : uiCopy.loading} />}
       {poolData.ready && !pools.length && <Empty title="暂无额度池"></Empty>}
+      <CursorNavigation after={poolData.poolAfter} next={poolData.poolNext} onChange={poolData.changePoolPage} disabled={pending || opening || blocked} />
     </>
   );
 }

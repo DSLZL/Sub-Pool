@@ -33,6 +33,7 @@ type Access struct {
 	User    Identity `json:"user"`
 	AllData bool     `json:"all_data"`
 	Grants
+	sessionDeadline time.Time
 }
 
 func validID(id string) bool {
@@ -86,6 +87,10 @@ func currentAccess(ctx context.Context, tx pgx.Tx, token string) (Access, error)
 	}
 	access.User = session.User
 	access.AllData = session.User.Role == "admin"
+	access.sessionDeadline = session.IdleExpiresAt
+	if session.AbsoluteExpiresAt.Before(access.sessionDeadline) {
+		access.sessionDeadline = session.AbsoluteExpiresAt
+	}
 	err = tx.QueryRow(ctx, `SELECT read_features,account_ids,participant_ids FROM auth_users WHERE id=$1`, access.User.ID).
 		Scan(&access.Features, &access.AccountIDs, &access.ParticipantIDs)
 	return access, err
@@ -95,6 +100,26 @@ func currentAccess(ctx context.Context, tx pgx.Tx, token string) (Access, error)
 func (s *Service) AuthorizeSession(ctx context.Context, tx pgx.Tx, token string) (Identity, error) {
 	access, err := currentAccess(ctx, tx, token)
 	return access.User, err
+}
+
+// LockReadAccess keeps the user and session rows locked in tx until the caller finishes its local read.
+func (s *Service) LockReadAccess(ctx context.Context, tx pgx.Tx, token string) (Access, error) {
+	return currentAccess(ctx, tx, token)
+}
+
+func (s *Service) RecheckReadAccess(ctx context.Context, tx pgx.Tx, token string, access Access) error {
+	if access.sessionDeadline.IsZero() {
+		_, err := currentAccess(ctx, tx, token)
+		return err
+	}
+	if !time.Now().UTC().Truncate(time.Microsecond).Before(access.sessionDeadline) {
+		return ErrUnauthorized
+	}
+	return nil
+}
+
+func (a Access) CanRead(feature string) bool {
+	return a.AllData || slices.Contains(a.Features, feature)
 }
 
 func (s *Service) AuthorizeAdmin(ctx context.Context, tx pgx.Tx, token string) (Identity, error) {

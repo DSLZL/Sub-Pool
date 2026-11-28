@@ -1,75 +1,59 @@
 "use client";
 
 import { glossary, uiCopy } from "@/lib/glossary";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Activity, Check, HeartPulse } from "lucide-react";
-import { createPoolsClient } from "@sub-pool/contracts/client";
 import { Badge, Card, Grid, Outcome, PageHeader, Stat, Val, Callout, KV, Button, Empty } from "@/components/ui";
 import { AccountCard } from "@/components/quota";
-import { compactTime, jobNote } from "@/lib/accounts-data";
-import { connectionFailure, displayTime } from "@/lib/connection-data";
-import { useAccountData } from "@/lib/use-account-data";
+import { bindObservation, compactTime, jobNote, type AccountRow } from "@/lib/accounts-data";
+import { displayTime } from "@/lib/connection-data";
 import { useApp } from "@/lib/store";
 import { useRecordedUsage } from "@/lib/use-recorded-usage";
-import { useWalletData } from "@/lib/use-wallet-data";
 import { CursorNavigation } from "@/components/cursor-navigation";
-import { useDispatchData } from "@/lib/use-dispatch-data";
-import { usePricingHistory } from "@/lib/use-pricing-history";
-import { firstUseSteps, overviewReview } from "@/lib/overview-data";
-import { readPoolPages } from "@/lib/pools-data";
+import { firstUseSteps } from "@/lib/overview-data";
+import { dispatchSummaryText } from "@/lib/dispatch-control-data";
+import { useOverview } from "@/lib/use-overview";
 
 export default function Overview() {
-  const data = useAccountData();
-  const { isAdmin, accounts, rows, accountCatalogAvailable, accountCatalogError, observationError, observationsReady, readAt, admin, reload } = data;
-  const recorded = useRecordedUsage(data);
-  const wallets = useWalletData();
-  const dispatch = useDispatchData();
-  const pricing = usePricingHistory();
-  const review = overviewReview(isAdmin, pricing.operations, dispatch.control.ready ? dispatch.control.events : null);
-  const { auth, displayTimezone, settingsRevision, settingsSavedAt, refreshSession, refreshSettings } = useApp();
+  const { auth, isAdmin, displayTimezone, settingsRevision, settingsSavedAt, refreshSettings } = useApp();
   const router = useRouter();
-  const setupConnection = isAdmin ? admin.connection : null;
-  const source = setupConnection?.credential_set ? setupConnection.source_id : null;
-  const participantReady = source && data.participantCatalogAvailable
-    ? data.participantCatalog.some(member => member.enabled && member.source_current && member.binding.source_id === source)
-    : null;
-  const poolBasis = useMemo(() => setupConnection && source && participantReady
-    ? { epoch: auth.epoch, source, revision: setupConnection.revision } : null,
-  [auth.epoch, setupConnection, source, participantReady]);
-  const [poolRead, setPoolRead] = useState<{ basis: NonNullable<typeof poolBasis>; ready: boolean | null } | null>(null);
-  useEffect(() => {
-    if (!poolBasis) return;
-    const abort = new AbortController();
-    const client = createPoolsClient(window.location.origin);
-    void readPoolPages(after => client.list({ after, search: "", limit: 100 }, { signal: abort.signal })).then(pools => {
-      if (!abort.signal.aborted) setPoolRead({
-        basis: poolBasis, ready: pools.some(pool => pool.enabled && pool.source_current && pool.source_id === poolBasis.source),
-      });
-    }, error => {
-      if (abort.signal.aborted) return;
-      setPoolRead({ basis: poolBasis, ready: null });
-      if ([401, 403, 404].includes(connectionFailure(error).status)) void refreshSession();
-    });
-    return () => abort.abort();
-  }, [poolBasis, refreshSession]);
-  const currentPoolRead = poolRead?.basis === poolBasis ? poolRead : null;
+  const [walletPage, setWalletPage] = useState({ epoch: -1, after: "" });
+  const walletAfter = walletPage.epoch === auth.epoch ? walletPage.after : "";
+  const { data, error, reload } = useOverview(walletAfter);
+  const rows = useMemo(() => data?.accounts?.map(({ account, observation }): AccountRow => {
+    try { return { account, observation: bindObservation(account, observation), error: null }; }
+    catch { return { account, observation: null, error: "观测待核对。" }; }
+  }) ?? [], [data?.accounts]);
+  const accounts = useMemo(() => rows.map(({ account }) => ({ ...account, localName: account.name })), [rows]);
+  const accountCatalogAvailable = data?.accounts != null;
+  const accountsAllowed = isAdmin || !!auth.access?.features.includes("accounts");
+  const accountCatalogError = data && accountsAllowed && !accountCatalogAvailable ? "账号待核对。" : null;
+  const recorded = useRecordedUsage({ accounts, accountCatalogAvailable, accountCatalogError }, undefined, undefined, { totalsOnly: true });
+  const wallets = data?.wallets;
+  const walletsAllowed = isAdmin || !!auth.access?.features.includes("balances");
+  const walletError = data && walletsAllowed && !wallets ? "余额待核对。" : null;
+  const dispatch = data?.dispatch;
+  const dispatchAllowed = isAdmin || !!auth.access?.features.includes("dispatch");
+  const dispatchText = dispatch ? dispatchSummaryText(dispatch.control, dispatch.pending, dispatch.review) : "调度待核对。";
+  const admin = data?.admin;
+  const reviewCount = dispatch && (!isAdmin || data?.pricing_review != null) ? dispatch.review + (data?.pricing_review ?? 0) : null;
   const setup = isAdmin ? firstUseSteps({
     timezoneSaved: settingsRevision === null ? null : settingsSavedAt !== null,
-    connection: setupConnection,
-    catalog: accountCatalogAvailable ? { revision: data.connectionRevision, accounts } : null,
-    policy: admin.config,
-    participantReady,
-    poolReady: currentPoolRead?.ready ?? null,
+    connection: admin?.connection ?? null,
+    catalog: accountCatalogAvailable ? { revision: data?.connection_revision ?? null, accounts } : null,
+    policy: admin?.policy ?? null,
+    participantReady: admin?.participant_ready ?? null,
+    poolReady: admin?.pool_ready ?? null,
   }) : [];
-  const setupError = isAdmin ? data.participantCatalogError ?? (currentPoolRead?.ready === null ? "池待核对。"
-    : displayTimezone === null ? "时区待核对。" : null) : null;
-  const setupFailed = !!(setupError ?? admin.error ?? accountCatalogError);
+  const setupError = isAdmin && displayTimezone === null ? "时区待核对。" : null;
+  const setupFailed = !!(setupError ?? error ?? accountCatalogError);
   const showSetup = setup.some(step => step.done === false || (setupFailed && step.done === null));
   const readerWithoutAccounts = !isAdmin && (accountCatalogAvailable && accounts.length === 0
     || auth.status === "authenticated" && !!auth.access && !auth.access.features.includes("accounts"));
-  const latestRun = admin.runs[0];
+  const latestRun = admin?.latest_run;
+  const observationsReady = accountCatalogAvailable;
   const recentAttempt = rows.flatMap(row => row.observation?.latest_attempt ? [row.observation.latest_attempt] : [])
     .sort((a, b) => BigInt(a.id) > BigInt(b.id) ? -1 : BigInt(a.id) < BigInt(b.id) ? 1 : 0)[0];
   const attention = rows.filter(row => row.error || row.observation?.stale_warning || ["failed", "interrupted", "conflict"].includes(row.observation?.latest_attempt?.state ?? "")
@@ -78,18 +62,18 @@ export default function Overview() {
       text: `${row.account.name}：${row.error ?? (row.observation?.latest_attempt && row.observation.latest_attempt.state !== "succeeded" ? jobNote(row.observation.latest_attempt) : "数据待核对")}`,
       href: `/console/accounts?id=${row.account.id}` }));
   const time = (value: string | null | undefined) => displayTime(value, displayTimezone, false);
-  const problem = accountCatalogError ?? observationError ?? admin.error ?? wallets.error ?? dispatch.error ?? dispatch.control.error ?? pricing.error ?? setupError;
+  const problem = error ?? accountCatalogError ?? walletError ?? setupError;
 
   return (
     <>
       <PageHeader
         title="概览"
-        desc={readAt ? `读取于 ${time(readAt)}` : uiCopy.loading} helpTopic="authority"
+        desc={data ? `读取于 ${time(data.checked_at)}` : uiCopy.loading} helpTopic="authority"
         actions={
           <>
             {problem && <Button onClick={() => {
-              void reload(); wallets.reload(); dispatch.reload(); pricing.reload();
-              if (isAdmin) { void refreshSettings(); void data.reloadParticipants(); }
+              reload();
+              if (isAdmin) void refreshSettings();
             }}>{uiCopy.reload}</Button>}
             {isAdmin && <Button onClick={() => router.push("/console/accounts")} icon={<Activity size={14} />}>采集状态</Button>}
           </>
@@ -104,7 +88,7 @@ export default function Overview() {
           sub={<span>{isAdmin ? latestRun ? <>成功 {latestRun.counts.succeeded} · <span className="text-bad">失败 {latestRun.counts.failed}</span> · 跳过 {latestRun.counts.skipped} · 冲突 {latestRun.counts.conflict} · 中断 {latestRun.counts.interrupted} · 排队 {latestRun.counts.queued} · 执行 {latestRun.counts.running}</> : "暂无结果" : recentAttempt ? time(recentAttempt.finished_at ?? recentAttempt.started_at ?? recentAttempt.queued_at) : "授权账号"}</span>}
         />
         <Stat label={isAdmin ? "未归属费用" : "成员费用"} value={<Val v={isAdmin ? recorded.data?.view?.unassigned?.metrics.total_cost : recorded.data?.view?.summary.metrics.total_cost} prefix="$" />} sub={recorded.data?.view ? `${time(recorded.data.view.start_at)} 至 ${time(recorded.data.view.end_at)}${recorded.data.missingAccounts.length ? `；另有 ${recorded.data.missingAccounts.length} 个账号待采集` : ""}` : recorded.error ?? (recorded.ready ? "暂无费用" : `读取中${glossary.recordedConsumption}`)} />
-        <Stat label={uiCopy.pendingReview} value={<Val v={review.count} digits={0} />} tone={review.count === 0 ? undefined : "unk"} sub={review.count === null ? uiCopy.loading : review.count ? <>{isAdmin && <><Link href="/console/pricing" className="text-brand hover:underline">核对计价</Link> · </>}<Link href="/console/dispatch" className="text-brand hover:underline">核对暂停</Link></> : uiCopy.noRecords} />
+        <Stat label={uiCopy.pendingReview} value={<Val v={reviewCount} digits={0} />} tone={reviewCount === 0 ? undefined : "unk"} sub={reviewCount === null ? uiCopy.loading : reviewCount ? <>{isAdmin && <><Link href="/console/pricing" className="text-brand hover:underline">核对计价</Link> · </>}<Link href="/console/dispatch" className="text-brand hover:underline">核对暂停</Link></> : uiCopy.noRecords} />
       </Grid>
 
       {attention.length > 0 && (
@@ -155,7 +139,7 @@ export default function Overview() {
       <Grid cols={isAdmin ? 3 : 2} className="mt-6">
         <Card
           title={isAdmin ? "参与者余额" : "我的余额"}
-          desc={!wallets.allowed ? "无钱包权限。" : wallets.error ?? (wallets.ready ? "确认读数" : "读取余额…")}
+          desc={!walletsAllowed ? "无钱包权限。" : walletError ?? (wallets ? "确认读数" : "读取余额…")}
           className={isAdmin ? "self-start lg:col-span-2" : ""}
           pad={false}
           actions={<Link href="/console/balances" className="text-[12.5px] text-brand hover:underline">余额建议</Link>}
@@ -171,36 +155,36 @@ export default function Overview() {
                 </tr>
               </thead>
               <tbody>
-                {wallets.rows.filter(p => p.enabled).map(p => (
+                {wallets?.rows.filter(p => p.enabled).map(p => (
                   <tr key={p.id} className="border-b border-line last:border-0">
                     <td className="px-4 py-2.5">{p.name}</td>
-                    <td className="px-4 py-2.5 text-right" title={`${time(p.balanceReadAt)} · ${p.readNote}`}><Val v={p.balance} /></td>
-                    <td className="px-4 py-2.5 text-right text-muted" title={time(p.balanceReadAt)}><Val v={p.frozen} /></td>
-                    <td className="px-4 py-2.5"><span className="text-faint">{p.lastApplied ? <Outcome k={p.lastApplied.outcome} /> : "暂无请求"}</span></td>
+                    <td className="px-4 py-2.5 text-right" title={`${time(p.read_at)} · ${p.confirmed_id ? `最近确认 #${p.confirmed_id}。` : "无确认读数。"}${p.latest_id ? `尝试 #${p.latest_id} · ${time(p.attempted_at)}${p.latest_available ? "" : " · 未取得读数"}。` : "暂无读数。"}${p.references_current ? "" : "读数待核对。"}`}><Val v={p.balance} /></td>
+                    <td className="px-4 py-2.5 text-right text-muted" title={time(p.read_at)}><Val v={p.frozen} /></td>
+                    <td className="px-4 py-2.5"><span className="text-faint">{p.application_state ? <Outcome k={p.application_state === "applied" ? "confirmed" : p.application_state} /> : "暂无请求"}</span></td>
                   </tr>
                 ))}
-                {!wallets.rows.some(p => p.enabled) && <tr className="border-b border-line last:border-0"><td className="px-4 py-2.5" colSpan={4}>{wallets.error ?? (!wallets.allowed ? "无钱包权限。" : wallets.ready ? "暂无参与者。" : "暂无读数。")}</td></tr>}
+                {!wallets?.rows.some(p => p.enabled) && <tr className="border-b border-line last:border-0"><td className="px-4 py-2.5" colSpan={4}>{walletError ?? (!walletsAllowed ? "无钱包权限。" : wallets ? "暂无参与者。" : "暂无读数。")}</td></tr>}
               </tbody>
             </table>
           </div>
-          <CursorNavigation after={wallets.walletAfter} next={wallets.walletNext} onChange={wallets.changeWalletPage} />
+          <CursorNavigation after={walletAfter} next={wallets?.next_after ?? null} onChange={after => setWalletPage({ epoch: auth.epoch, after })} />
         </Card>
 
         {isAdmin ? (
           <div className="space-y-4">
-            <Card title="系统健康" desc={` 查询于 ${time(admin.checkedAt)}`}>
+            <Card title="系统健康" desc={` 查询于 ${time(data?.checked_at)}`}>
               <KV cols={1} items={[
-                ["应用进程", <Badge key="a" tone={admin.health ? "ok" : "unk"} dot>{admin.health ? "查询正常" : "未确认"}</Badge>],
-                ["采集任务", <Badge key="c" tone={admin.status?.worker_recent ? "info" : "unk"} dot>{admin.status ? `${admin.status.worker_recent ? "任务活跃" : "任务待核对"} · 定时${admin.status.enabled ? "启用" : "关闭"}` : "未读取"}</Badge>],
-                ["调度控制", <Badge key="d" tone="unk" dot className="max-w-full whitespace-normal!">{dispatch.control.statusText()}</Badge>],
-                ["心跳记录", time(admin.status?.worker_seen_at)],
+                ["应用进程", <Badge key="a" tone={data ? "ok" : "unk"} dot>{data ? "查询正常" : "未确认"}</Badge>],
+                ["采集任务", <Badge key="c" tone={admin?.worker_recent ? "info" : "unk"} dot>{admin ? `${admin.worker_recent ? "任务活跃" : "任务待核对"} · 定时${admin.policy.enabled ? "启用" : "关闭"}` : "未读取"}</Badge>],
+                ["调度控制", <Badge key="d" tone="unk" dot className="max-w-full whitespace-normal!">{dispatchText}</Badge>],
+                ["心跳记录", time(admin?.worker_seen_at)],
               ]} />
               <div className="mt-3 flex items-center gap-1.5 text-[11.5px] text-faint"><HeartPulse size={12} /> </div>
             </Card>
           </div>
         ) : (
           <Card title="说明">
-            <Callout tone="info">{dispatch.allowed ? dispatch.error ?? dispatch.control.statusText() : "无调度权限。"}</Callout>
+            <Callout tone="info">{dispatchAllowed ? dispatchText : "无调度权限。"}</Callout>
           </Card>
         )}
       </Grid>

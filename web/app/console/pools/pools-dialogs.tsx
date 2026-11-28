@@ -2,16 +2,18 @@ import { glossary, uiCopy } from "@/lib/glossary";
 import { Search } from "lucide-react";
 import { Badge, Button, Callout, Card, Checkbox, ConfirmModal, Empty, Field, Input, KV, Modal, Mono, Switch, Textarea } from "@/components/ui";
 import { shareDraft } from "@/lib/pools-data";
+import { CursorNavigation } from "@/components/cursor-navigation";
 import type { PoolsConsole } from "./use-pools-console";
 
 export function PoolsDialogs({ view }: { view: PoolsConsole["dialogs"] }) {
   const {
     isAdmin, pending, blocked, stale, error, poolForm, editPool, editMembers, members, editAccounts, draft, editMember,
-    userQ, upstreamUsers, candidateError, candidatesReady, exitTarget, exitAttempt, deleteTarget, deleteAttempt,
-    setPoolForm, setDraft, setEditMember, setUserQ, saveShares, saveMember, exitMember, deleteMember,
+    userQ, upstreamUsers, candidatePage, candidateNext, setCandidatePage, candidateError, candidatesReady, bindingOwners, exitTarget, exitAttempt, deleteTarget, deleteAttempt,
+    sharePage, setPoolForm, changeShare, setEditMember, chooseUpstream, setUserQ, saveShares, saveMember, exitMember, deleteMember,
     closePool, closeMember, closeExit, closeDelete,
   } = view;
   const participantName = (id: string) => editMembers.find(member => member.id === id)?.name
+    ?? sharePage.participants.find(member => member.id === id)?.name
     ?? members.find(member => member.id === id)?.name
     ?? editPool?.participants.find(member => member.id === id)?.name ?? id;
   const draftState = shareDraft(draft);
@@ -49,13 +51,17 @@ export function PoolsDialogs({ view }: { view: PoolsConsole["dialogs"] }) {
             </Card>
             <Switch label="启用额度池" desc="停用保留账目。" checked={poolForm.enabled} disabled={pending || blocked || stale} onChange={enabled => setPoolForm({ ...poolForm, enabled })} />
           </>}
-          {Object.keys(draft).map((pid) => (
+          {poolForm && <Input aria-label="搜索份额参与者" placeholder="搜索参与者" maxLength={128} value={sharePage.search}
+            disabled={pending || blocked || stale} onChange={event => sharePage.changeSearch(event.target.value)} />}
+          {sharePage.error && <Callout tone="warn">{sharePage.error}</Callout>}
+          {[...new Set([...Object.keys(draft), ...sharePage.participants.filter(member => member.enabled).map(member => member.id)])].map((pid) => (
             <div key={pid} className="flex items-center gap-3">
               <span className="w-28 text-[13px]">{participantName(pid)}</span>
-              <Input type="number" min={0} max={100} step={0.000001} disabled={pending || blocked || stale} value={draft[pid]} onChange={(e) => setDraft({ ...draft, [pid]: e.target.value })} className="w-28" aria-label={`${participantName(pid)} 份额`} />
+              <Input type="number" min={0} max={100} step={0.000001} disabled={pending || blocked || stale} value={draft[pid] ?? ""} onChange={(e) => changeShare(pid, e.target.value)} className="w-28" aria-label={`${participantName(pid)} 份额`} />
               <span className="text-muted">%</span>
             </div>
           ))}
+          <CursorNavigation after={sharePage.after} next={sharePage.next_after} onChange={sharePage.changePage} disabled={pending || blocked || stale} />
           <div className={`flex justify-between border-t border-line pt-3 text-[13px] ${draftTotal > 100 ? "text-bad" : ""}`}>
             <span>合计</span>
             <span className="num font-semibold">
@@ -115,14 +121,14 @@ export function PoolsDialogs({ view }: { view: PoolsConsole["dialogs"] }) {
               <ul className="mt-2 max-h-56 divide-y divide-line overflow-y-auto rounded-md border border-line">
                 {upstreamUsers
                   .map((u) => {
-                    const owner = members.find(m => m.binding.source_id === editMember.sourceID && m.binding.upstream_user_id === u.upstream_id);
+                    const owner = bindingOwners[u.upstream_id];
                     const taken = owner && owner.id !== editMember.original?.id;
                     const selected = editMember.upstreamID === u.upstream_id;
                     return (
                       <li key={u.upstream_id}>
                         <button
                           disabled={!!taken || pending || blocked || stale}
-                          onClick={() => setEditMember({ ...editMember, upstreamID: u.upstream_id })}
+                          onClick={() => chooseUpstream(u)}
                           className={`flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] disabled:cursor-not-allowed disabled:opacity-50 ${selected ? "bg-brand-soft" : "hover:bg-surface-2"}`}
                         >
                           <Mono>{u.upstream_id}</Mono>
@@ -134,6 +140,8 @@ export function PoolsDialogs({ view }: { view: PoolsConsole["dialogs"] }) {
                     );
                   })}
               </ul>
+              <CursorNavigation first="1" after={String(candidatePage)} next={candidateNext === null ? null : String(candidateNext)}
+                onChange={after => setCandidatePage(Number(after))} disabled={pending || blocked || stale} />
               {!candidatesReady && !candidateError && <Empty title={pending ? "提交中" : "查询用户…"} />}
               {candidatesReady && !upstreamUsers.length && <Empty title="暂无匹配用户" />}
               {candidateError && <Callout tone="warn">{candidateError}</Callout>}

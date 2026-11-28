@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { requestFailureText } from "./request-id";
 import { createNotificationsClient } from "@sub-pool/contracts/client";
 import type { Notification, NotificationConfiguration } from "@sub-pool/contracts/notifications";
-import { useApp } from "./store";
+import { useApp, useFocusRefresh } from "./store";
 import { connectionFailure } from "./connection-data";
 import { checkNotificationSave, checkTestReceipt, notificationFilter, notificationMatches, NotificationReadError, readNotificationDetail, readNotificationPages, recoverNotificationTest, type NotificationFilter, type NotificationSave, type TestIntent } from "./notifications-data";
 
@@ -77,10 +77,9 @@ export function useNotificationData(filter: NotificationFilter) {
   useEffect(() => {
     request.current.alive = true;
     void load();
-    const focus = () => { if (document.visibilityState === "visible") void load(); };
-    window.addEventListener("focus", focus);
-    return () => { request.current.alive = false; request.current.generation++; request.current.busy = false; request.current.abort.abort(); detailRequest.current.ticket++; detailRequest.current.abort.abort(); window.removeEventListener("focus", focus); };
+    return () => { request.current.alive = false; request.current.generation++; request.current.busy = false; request.current.abort.abort(); detailRequest.current.ticket++; detailRequest.current.abort.abort(); };
   }, [load]);
+  useFocusRefresh(load);
 
   const visible = allowed && state.owner === owner && state.key === readKey, data = visible ? state.data : empty;
   async function openDetail(row: Notification) {

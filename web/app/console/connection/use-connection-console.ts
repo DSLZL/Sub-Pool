@@ -21,7 +21,7 @@ function capState(state?: string): Cap {
 }
 
 export function useConnectionConsole() {
-  const { toast, refreshSession, refreshSettings, isAdmin, displayTimezone } = useApp();
+  const { toast, refreshSession, refreshSettings, readSettings, readLocal, invalidateLocal, isAdmin, displayTimezone } = useApp();
   const reloadWriteAvailability = useUpstreamWriteReload();
   const [tab, setTab] = useState("conn");
   const [saved, setSaved] = useState<ConnectionConfiguration | null>(null);
@@ -65,7 +65,7 @@ export function useConnectionConsole() {
     if (failure.status === 401 || failure.status === 403 && !passwordRejected) void refreshSession();
   }, [refreshSession, setBlocked]);
 
-  const load = useCallback((discover = false, keepNotice = false) => run({
+  const load = useCallback((discover = false, keepNotice = false, initial = false) => run({
     name: "read",
     recoveryRead: true,
     action: async signal => {
@@ -82,9 +82,9 @@ export function useConnectionConsole() {
       setGrantPassword("");
       const connection = createConnectionClient(window.location.origin), monitoring = createMonitoringClient(window.location.origin);
       const [config, system, worker, grants] = await Promise.all([
-        connection.get({}, { signal }), connection.settings({}, { signal }),
+        readLocal("connection", signal => connection.get({}, { signal }), !initial), readSettings(!initial),
         monitoring.background({}, { signal }),
-        connection.writeGrants({}, { signal }).catch(() => null),
+        readLocal("write-grants", signal => connection.writeGrants({}, { signal }), !initial).catch(() => null),
       ]);
       if (worker.connection_revision !== config.revision) throw new Error("Connection changed while reading background tasks");
       const accounts = await readManagedPages(after => createAccountsClient(window.location.origin).list({ after, search: "", limit: 100 }, { signal }), config.revision);
@@ -101,7 +101,6 @@ export function useConnectionConsole() {
       setSettings(system);
       setTz(system.timezone);
       setPolicy(worker.config);
-      void refreshSettings();
       setJob(monitoringDraft(worker.config));
       setBackground(worker);
       setAccs(accounts);
@@ -116,11 +115,11 @@ export function useConnectionConsole() {
       setBackground(null);
       showFailure(error, false);
     },
-  }), [run, refreshSettings, setBlocked, showFailure]);
+  }), [run, readLocal, readSettings, setBlocked, showFailure]);
 
   useEffect(() => {
     const deactivate = activate();
-    if (isAdmin) void load();
+    if (isAdmin) void load(false, false, true);
     else {
       setWriteGrants(null);
       setGrantConfirm(null);
@@ -199,6 +198,8 @@ export function useConnectionConsole() {
       setNotice({ text: "连接已保存。", unknown: false });
       toast({ tone: "ok", title: clear ? "凭据已清除" : "已保存", body: result.source_changed ? "旧记录保留。" : "请测试连接。" });
     });
+    invalidateLocal("accounts");
+    invalidateLocal("participants");
     reloadWriteAvailability();
     return savedConnection;
   };
@@ -209,6 +210,7 @@ export function useConnectionConsole() {
   };
   const updateAccount = (account: ManagedAccount, monitoring: boolean, sourceMode: "active" | "passive", name = account.name) => {
     return operate("account", signal => createAccountsClient(window.location.origin).update({ id: account.id, revision: account.revision, name, monitoring, source_mode: sourceMode }, { signal }), result => {
+      invalidateLocal("accounts");
       if (result.connection_revision !== saved?.revision) { setBlocked(true); setNotice({ text: "已保存，请重读。", unknown: false }); return; }
       setAccs(values => values.map(value => value.id === result.account.id ? result.account : value));
       setAddOpen(null);
@@ -229,6 +231,7 @@ export function useConnectionConsole() {
       if (!result.account) { setNotice({ text: checkText(result.read), unknown: false }); return; }
       const account = result.account;
       accepted = true;
+      invalidateLocal("accounts");
       setAccs(values => [...values, account]); setAddOpen(null);
       toast({ tone: "ok", title: "账号已纳管", body: "账号已保存。" });
     });

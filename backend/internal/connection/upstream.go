@@ -784,6 +784,8 @@ type DiscoverInput struct {
 	SourceID string `json:"source_id"`
 	Page     int    `json:"page"`
 	Search   string `json:"search"`
+
+	includeBindingOwners bool
 }
 
 type Discovery struct {

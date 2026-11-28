@@ -4,7 +4,7 @@ import { createConnectionClient } from "@sub-pool/contracts/client";
 import type { ConnectionConfiguration, ConnectionWriteGrants } from "@sub-pool/contracts/connection";
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { connectionFailure, sourceWriteAvailability } from "./connection-data";
-import { useApp } from "./store";
+import { useApp, useFocusRefresh } from "./store";
 
 export const UpstreamWriteReloadContext = createContext<(() => void) | null>(null);
 
@@ -15,26 +15,26 @@ export function useUpstreamWriteReload() {
 }
 
 export function useUpstreamWriteAvailability() {
-  const { auth, isAdmin, refreshSession } = useApp();
+  const { auth, isAdmin, refreshSession, readLocal, invalidateLocal } = useApp();
   const allowed = auth.status === "authenticated" && isAdmin;
   const [refresh, setRefresh] = useState(0);
   const key = `${auth.epoch}:${auth.access?.user.revision ?? ""}:${refresh}`;
   const [snapshot, setSnapshot] = useState<{ key: string; configuration: ConnectionConfiguration; grants: ConnectionWriteGrants } | null>(null);
-  const reload = useCallback(() => setRefresh(value => value + 1), []);
-
-  useEffect(() => {
-    if (!allowed) return;
-    const focus = () => { if (document.visibilityState === "visible") reload(); };
-    window.addEventListener("focus", focus);
-    return () => window.removeEventListener("focus", focus);
-  }, [allowed, reload]);
+  const reload = useCallback(() => {
+    invalidateLocal("connection");
+    invalidateLocal("write-grants");
+    setRefresh(value => value + 1);
+  }, [invalidateLocal]);
+  useFocusRefresh(() => { if (allowed) setRefresh(value => value + 1); });
 
   useEffect(() => {
     if (!allowed) return;
     const abort = new AbortController();
     const client = createConnectionClient(window.location.origin);
-    const options = { signal: abort.signal };
-    void Promise.all([client.get({}, options), client.writeGrants({}, options)]).then(([configuration, grants]) => {
+    void Promise.all([
+      readLocal("connection", signal => client.get({}, { signal })),
+      readLocal("write-grants", signal => client.writeGrants({}, { signal })),
+    ]).then(([configuration, grants]) => {
       if (!abort.signal.aborted) setSnapshot({ key, configuration, grants });
     }).catch(error => {
       if (abort.signal.aborted) return;
@@ -42,7 +42,7 @@ export function useUpstreamWriteAvailability() {
       if (status === 401 || status === 403) void refreshSession();
     });
     return () => abort.abort();
-  }, [allowed, key, refreshSession]);
+  }, [allowed, key, readLocal, refreshSession]);
 
   const current = allowed && snapshot?.key === key ? snapshot : null;
   const status = (capability: "pricing" | "scheduling") => {

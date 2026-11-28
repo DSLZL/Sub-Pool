@@ -23,7 +23,7 @@ async function archivedRecord(key: { account: string; id: string }, signal: Abor
 }
 
 export function useEstimateData(scope: ReturnType<typeof useScope>, history: boolean) {
-  const { auth, isAdmin, refreshSession } = useApp();
+  const { focusRevision, auth, isAdmin, refreshSession } = useApp();
   const allowed = auth.status === "authenticated" && (isAdmin || !!auth.access?.features.includes("estimates"));
   const catalogAllowed = isAdmin || !!auth.access?.features.includes("accounts");
   const accounts = useMemo(() => catalogAllowed ? scope.accounts : (auth.access?.account_ids ?? []).map(id => ({ id, name: id })), [catalogAllowed, scope.accounts, auth.access]);
@@ -66,11 +66,9 @@ export function useEstimateData(scope: ReturnType<typeof useScope>, history: boo
         running = false;
       }
     }
-    const focus = () => { window.clearTimeout(timer); void read(nativeKey.selected); };
     void read(nativeKey.selected);
-    window.addEventListener("focus", focus);
-    return () => { abort.abort(); window.clearTimeout(timer); window.removeEventListener("focus", focus); };
-  }, [nativeKey, refreshSession]);
+    return () => { abort.abort(); window.clearTimeout(timer); };
+  }, [focusRevision, nativeKey, refreshSession]);
 
   function change(next: Filters) {
     setDetail(null);

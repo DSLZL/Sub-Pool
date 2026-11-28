@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { ORPCError } from "@orpc/client";
 import { poolContract, poolCreateInput, poolsOutputs, sharePercent } from "./pools";
 import { usageNanos } from "./usage";
-import { createAccountsClient, createAuthClient, createConnectionClient, createParticipantsClient, createPoolsClient, createUsageClient, createUsersClient } from "./client";
+import { createAccountsClient, createAuthClient, createConnectionClient, createParticipantsClient, createPoolsClient, createUsersClient } from "./client";
 
 const id = (n: number) => Buffer.alloc(16, n).toString("base64url");
 const stamp = "2026-11-01T00:00:00Z";
@@ -103,7 +103,7 @@ test("pool writes validate locally and never replay a lost acknowledgement", asy
   assert.equal(calls, 1);
 });
 
-test("real Go PostgreSQL pools, immutable shares and scoped contract evidence through oRPC", {
+test("real Go PostgreSQL pools, immutable shares and scoped member pages through oRPC", {
   skip: !process.env.SUB_POOL_TEST_POOLS_ORIGIN,
 }, async () => {
   const origin = process.env.SUB_POOL_TEST_POOLS_ORIGIN, username = process.env.SUB_POOL_TEST_POOLS_USERNAME, password = process.env.SUB_POOL_TEST_POOLS_PASSWORD;
@@ -120,19 +120,14 @@ test("real Go PostgreSQL pools, immutable shares and scoped contract evidence th
     };
     return { auth: createAuthClient(origin!, fetcher), users: createUsersClient(origin!, fetcher), connection: createConnectionClient(origin!, fetcher),
       accounts: createAccountsClient(origin!, fetcher), participants: createParticipantsClient(origin!, fetcher),
-      usage: createUsageClient(origin!, fetcher), pools: createPoolsClient(origin!, fetcher) };
+      pools: createPoolsClient(origin!, fetcher) };
   }
   const admin = browser(), reader = browser();
   const denied = (status: number) => (e: unknown) => e instanceof ORPCError && e.defined && e.status === status;
   await assert.rejects(admin.pools.list({ after: "", search: "", limit: 100 }), denied(401));
   await admin.auth.login({ username, password });
-  let unexpected = 0, calls = 0, rows: string[] = [], otherRows: string[] = [];
+  let unexpected = 0, calls = 0;
   const secret = "adm_sc_native_pool_fixture";
-  const row = (n: number, user: number | null, time: string, account = 1) => JSON.stringify({
-    id: n, user_id: user, account_id: account, api_key_id: 31, model: "requested", created_at: time,
-    input_tokens: 10, output_tokens: 0, total_cost: 0.1, actual_cost: 0.2, billing_type: 0,
-  });
-  const nanosISO = (n: bigint) => new Date(Number(n / 1000000n)).toISOString().slice(0, 19) + "." + (n % 1000000000n).toString().padStart(9, "0") + "Z";
   const upstream = createServer((request, response) => {
     calls++;
     if (request.method !== "GET" || request.headers["x-api-key"] !== secret || request.headers.cookie) { unexpected++; response.writeHead(403).end("private"); return; }
@@ -149,10 +144,6 @@ test("real Go PostgreSQL pools, immutable shares and scoped contract evidence th
       const n = Number(account[1]);
       send({ id: n, name: "Native " + n, platform: "openai", type: "oauth", status: "active", schedulable: true,
         credentials: { chatgpt_account_id: "private-resource-" + n, access_token: "private-token" }, extra: {}, created_at: stamp, updated_at: stamp }); return;
-    }
-    if (url.pathname === "/api/v1/admin/usage") {
-      const data = url.searchParams.get("account_id") === "2" ? otherRows : rows;
-      response.writeHead(200, { "Content-Type": "application/json" }).end(`{"code":0,"data":{"items":[${data.join(",")}],"total":${data.length},"page":1,"page_size":100}}`); return;
     }
     unexpected++; response.writeHead(403).end("private unexpected");
   });
@@ -173,10 +164,6 @@ test("real Go PostgreSQL pools, immutable shares and scoped contract evidence th
     const madeQ = await admin.participants.create({ ...local, upstream_id: "22", name: "Q" });
     assert.ok(madeP.participant && madeQ.participant);
     const p = madeP.participant, q = madeQ.participant;
-    const range = { start_at: new Date(Date.now() - 60000).toISOString(), end_at: new Date(Date.now() + 3600000).toISOString() };
-    const capture = (account: typeof a) => admin.usage.capture({ id: account.id, revision: account.revision, source_id: account.source_id, connection_revision: c.revision, ...range });
-    rows = [row(1, 21, p.binding.started_at)];
-    const before = await capture(a);
     const accounts = [a, b].map(account => ({ id: account.id, revision: account.revision }));
     const members = [{ id: p.id, revision: p.revision, share_percent: "25" }, { id: q.id, revision: q.revision, share_percent: "25" }];
     const base = { source_id: c.source_id, connection_revision: c.revision, name: "Native local pool", enabled: true };
@@ -192,24 +179,15 @@ test("real Go PostgreSQL pools, immutable shares and scoped contract evidence th
     assert.equal(old.is_current, false); assert.equal(old.unallocated_percent, "50");
     assert.equal(old.participants.find(m => m.id === p.id)?.share_percent, "25");
     const t1 = usageNanos(first.effective_at)!, t2 = usageNanos(second.effective_at)!;
-    rows = [row(9, 21, nanosISO(t1 - 1n)), row(10, 21, first.effective_at), row(11, 22, first.effective_at), row(12, 21, second.effective_at)];
-    otherRows = [row(1, 21, second.effective_at, 2)];
     assert.ok(t2 >= t1);
-    const observed = await capture(a), hidden = await capture(b);
-    const all = await admin.pools.evidence({ capture_id: observed.id, after: "0", limit: 100 });
-    assert.deepEqual(all.records.map(r => r.contract_id), [null, first.id, first.id, second.id]);
-    const prior = await admin.pools.evidence({ capture_id: before.id, after: "0", limit: 100 });
-    assert.equal(prior.records[0]?.basis, "no_recorded_contract");
     let user = await admin.users.create({ username: "pool.reader", password: "ReaderPassword123", enabled: true, features: ["pools", "usage"], account_ids: [a.id], participant_ids: [p.id] });
     await reader.auth.login({ username: user.username, password: "ReaderPassword123" });
     const visible = await reader.pools.get({ id: first.pool_id });
     assert.equal(visible.visibility, "scoped_members"); assert.equal(visible.unallocated_percent, null); assert.equal(visible.current_revision, null);
     assert.deepEqual(visible.accounts.map(a => a.id), [a.id]); assert.deepEqual(visible.participants.map(p => p.share_percent), ["75"]);
-    const page1 = await reader.pools.evidence({ capture_id: observed.id, after: "0", limit: 2 });
-    assert.deepEqual(page1.records.map(r => r.upstream_id), ["9", "10"]); assert.equal(page1.next_after, "10");
-    const page2 = await reader.pools.evidence({ capture_id: observed.id, after: page1.next_after!, limit: 2 });
-    assert.deepEqual(page2.records.map(r => r.upstream_id), ["12"]); assert.equal(page2.next_after, null);
-    await assert.rejects(reader.pools.evidence({ capture_id: hidden.id, after: "0", limit: 100 }), denied(404));
+    const page = await reader.participants.list({ after: "", limit: 1, search: "", include_pool_shares: true });
+    assert.deepEqual(page.participants.map(item => item.id), [p.id]);
+    assert.deepEqual(page.pool_shares, [{ participant_id: p.id, pool_id: first.pool_id, pool_name: second.name, share_percent: "75" }]);
     await assert.rejects(reader.pools.disable({ id: first.pool_id, revision: second.revision }), denied(403));
     const third = await admin.pools.update({ id: first.pool_id, revision: second.revision, ...base, accounts, participants: [{ id: q.id, revision: q.revision, share_percent: "100" }] });
     await assert.rejects(reader.pools.get({ id: first.pool_id }), denied(404));
@@ -223,7 +201,7 @@ test("real Go PostgreSQL pools, immutable shares and scoped contract evidence th
     user = await admin.users.update(userChange);
     assert.deepEqual((await reader.pools.history({ id: "", after: "0", limit: 100 })).contracts, []);
     await assert.rejects(reader.pools.contract({ id: first.id }), denied(404));
-    await assert.rejects(reader.pools.evidence({ capture_id: observed.id, after: "0", limit: 100 }), denied(404));
+    assert.deepEqual((await reader.participants.list({ after: "", limit: 1, search: "", include_pool_shares: true })).pool_shares, []);
     await admin.connection.save({ revision: c.revision, base_url: "https://changed.example", credential_action: "clear", credential: "", confirmation: "更换地址" });
     const disabled = await admin.pools.disable({ id: first.pool_id, revision: third.revision });
     assert.equal(disabled.enabled, false); assert.equal(disabled.source_current, false); assert.equal(disabled.source_id, c.source_id);

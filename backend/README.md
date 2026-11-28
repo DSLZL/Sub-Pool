@@ -47,13 +47,15 @@ go -C backend run ./cmd/sub-pool serve
 | 领域 | 契约 |
 | --- | --- |
 | 登录、会话、用户权限 | [认证](../contracts/auth.ts)、[用户与访问范围](../contracts/users.ts)、[来源规则与审计](../contracts/security.ts) |
-| 上游连接与账号 | [连接和时区](../contracts/connection.ts)、[账号](../contracts/accounts.ts)、[采集配置与记录](../contracts/monitoring.ts) |
+| 上游连接与账号 | [连接和时区](../contracts/connection.ts)、[账号](../contracts/accounts.ts)、[采集配置与记录](../contracts/monitoring.ts)、[控制台概览](../contracts/overview.ts) |
 | 参与关系与用量 | [参与者](../contracts/participants.ts)、[额度池](../contracts/pools.ts)、[已记录消费](../contracts/usage.ts) |
 | 观测、估算与钱包 | [观测](../contracts/observations.ts)、[估算](../contracts/estimates.ts)、[钱包](../contracts/wallets.ts)、[调整记录](../contracts/wallet-applications.ts) |
 | 上游控制与通知 | [临时放宽](../contracts/temporary.ts)、[计价](../contracts/pricing.ts)、[调度](../contracts/dispatch.ts)、[通知](../contracts/notifications.ts) |
 | 运维与帮助 | [API Key](../contracts/api-keys.ts)、[历史维护](../contracts/maintenance.ts)、[业务备份](../contracts/backups.ts)、[帮助与公告](../contracts/help.ts) |
 
 浏览器通过 HttpOnly 会话 Cookie 鉴权。POST 请求使用 `application/json` 和精确匹配的 `Origin`。普通用户同时受功能权限和相应的账号或参与者范围约束。服务端在读取事实和执行写入时检查当前授权。
+
+手动补采用 [用量契约](../contracts/usage.ts) 的 `queueDays` 排队，通过 `dayStatus` 查询发布状态。已发布采集仍可通过历史接口读取。
 
 `must_change_password: true` 的会话只能查询本次会话、改密或退出。续期和受保护接口返回 `403 PASSWORD_CHANGE_REQUIRED`。成功改密后，客户端需要重新登录取得授权。
 

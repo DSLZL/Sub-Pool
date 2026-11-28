@@ -1,17 +1,20 @@
 import { glossary, uiCopy } from "@/lib/glossary";
 import { Pencil, Trash2, UserMinus } from "lucide-react";
-import { Badge, Button, Card, Empty, Mono, Table } from "@/components/ui";
+import { Badge, Button, Card, Empty, Input, Mono, Table } from "@/components/ui";
+import { CursorNavigation } from "@/components/cursor-navigation";
 import type { PoolsConsole } from "./use-pools-console";
 
 export function ParticipantsTab({ view }: { view: PoolsConsole["participantList"] }) {
-  const { scope, pools, isAdmin, members, pending, opening, blocked, exitAttempt, deleteAttempt, openMember, openExit, openDelete } = view;
-  if (!scope.participantCatalogAvailable) {
-    return <Empty title={scope.participantCatalogError ? uiCopy.readFailed : uiCopy.loading} />;
-  }
+  const { participantPage, isAdmin, members, pending, opening, blocked, exitAttempt, deleteAttempt, openMember, openExit, openDelete } = view;
+  const shares = participantPage.pool_shares ?? [];
 
   return (
     <Card pad={false}>
-      <Table
+      <div className="px-4 py-3">
+        <Input className="w-56" aria-label="搜索参与者" placeholder="搜索参与者" maxLength={128} value={participantPage.search}
+          disabled={opening || pending || blocked} onChange={event => participantPage.changeSearch(event.target.value)} />
+      </div>
+      {!participantPage.ready ? <Empty title={participantPage.error ? uiCopy.readFailed : uiCopy.loading} /> : <Table
         rows={members}
         rowKey={(m) => m.id}
         cols={[
@@ -23,14 +26,9 @@ export function ParticipantsTab({ view }: { view: PoolsConsole["participantList"
             label: "所在池",
             render: (m) => (
               <div className="flex flex-wrap gap-1">
-                {pools.map(pool => {
-                  const share = pool.participants.find(member => member.id === m.id);
-                  return share && (
-                    <Badge key={pool.pool_id}>
-                      {pool.name} {share.share_percent}%
-                    </Badge>
-                  );
-                })}
+                {shares.filter(share => share.participant_id === m.id).map(share => (
+                  <Badge key={share.pool_id}>{share.pool_name} {share.share_percent}%</Badge>
+                ))}
               </div>
             ),
           },
@@ -44,7 +42,7 @@ export function ParticipantsTab({ view }: { view: PoolsConsole["participantList"
                   <Button size="sm" variant="ghost" disabled={pending || opening || blocked} onClick={() => void openMember(m)} aria-label="编辑">
                     <Pencil size={13} />
                   </Button>
-                  {(m.enabled || pools.some(p => p.participants.some(member => member.id === m.id))) && (
+                  {(m.enabled || shares.some(share => share.participant_id === m.id)) && (
                     <Button size="sm" variant="ghost" disabled={pending || opening || blocked && !exitAttempt} onClick={() => void openExit(m)} aria-label="退出">
                       <UserMinus size={13} />
                     </Button>
@@ -56,7 +54,8 @@ export function ParticipantsTab({ view }: { view: PoolsConsole["participantList"
               ),
           },
         ]}
-      />
+      />}
+      <CursorNavigation after={participantPage.after} next={participantPage.next_after} onChange={participantPage.changePage} disabled={opening || pending || blocked} />
     </Card>
   );
 }

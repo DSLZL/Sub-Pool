@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { ORPCError } from "@orpc/client";
 import { usageCapture, usageFact, usageOutputs } from "./usage";
-import { createAccountsClient, createAuthClient, createConnectionClient, createUsageClient, createUsersClient } from "./client";
+import { createAccountsClient, createAuthClient, createConnectionClient, createMonitoringClient, createUsageClient, createUsersClient } from "./client";
 
 const id = "a".repeat(21) + "A";
 const timestamp = "2026-11-01T00:00:00Z";
@@ -34,17 +34,17 @@ test("usage facts keep exact independent costs and fail closed on completeness a
   assert.equal(usageOutputs.captures.safeParse({ captures: [{ ...capture, id: "10" }, { ...capture, id: "9" }], next_after: null }).success, false);
 });
 
-test("usage client validates nanosecond windows and never retries an interrupted capture", async () => {
+test("usage client validates nanosecond windows and never retries an interrupted queue request", async () => {
   let calls = 0;
   const client = createUsageClient("https://example.test", async () => { calls++; throw new TypeError("response lost"); });
   const input = { id, revision: "1", source_id: id, connection_revision: "1", start_at: "2026-11-01T00:00:00.000000001Z", end_at: "2026-11-01T00:00:00.000000002Z" };
-  await assert.rejects(client.capture(input));
+  await assert.rejects(client.queueDays(input));
   assert.equal(calls, 1);
-  await assert.rejects(client.capture({ ...input, end_at: input.start_at }));
-  await assert.rejects(client.capture({ ...input, end_at: "2026-11-01T00:00:00.000000000Z" }));
+  await assert.rejects(client.queueDays({ ...input, end_at: input.start_at }));
+  await assert.rejects(client.queueDays({ ...input, end_at: "2026-11-01T00:00:00.000000000Z" }));
   assert.equal(calls, 1);
   const forged = createUsageClient("https://example.test", async () => Response.json({ ...capture, complete: true }));
-  await assert.rejects(forged.capture({ ...input, start_at: timestamp, end_at: "2026-11-02T00:00:00Z" }));
+  await assert.rejects(forged.queueDays({ ...input, start_at: timestamp, end_at: "2026-11-02T00:00:00Z" }));
 });
 
 test("published usage days allow large and zero verified scans with separate financial gates", () => {
@@ -82,12 +82,14 @@ test("real Go PostgreSQL usage capture, exact facts, scoped denial and immutable
       return response;
     };
     return { auth: createAuthClient(origin!, fetcher), users: createUsersClient(origin!, fetcher), connection: createConnectionClient(origin!, fetcher),
-      accounts: createAccountsClient(origin!, fetcher), usage: createUsageClient(origin!, fetcher) };
+      accounts: createAccountsClient(origin!, fetcher), usage: createUsageClient(origin!, fetcher), monitoring: createMonitoringClient(origin!, fetcher) };
   }
   const admin = browser(), reader = browser();
   const binding = { id, revision: "1", source_id: id, connection_revision: "1", start_at: timestamp, end_at: "2026-11-02T00:00:00Z" };
-  await assert.rejects(admin.usage.capture(binding), e => e instanceof ORPCError && e.defined && e.status === 401);
+  await assert.rejects(admin.usage.queueDays(binding), e => e instanceof ORPCError && e.defined && e.status === 401);
   await admin.auth.login({ username, password });
+  const { saved_at: _, ...policy } = await admin.monitoring.config({});
+  await admin.monitoring.updateConfig({ ...policy, enabled: false, usage_enabled: false });
   let calls = 0, unexpected = 0, deny = false;
   const secret = "adm_sc_native_usage_fixture";
   const upstream = createServer((request, response) => {
@@ -105,7 +107,9 @@ test("real Go PostgreSQL usage capture, exact facts, scoped denial and immutable
     if (deny) { response.writeHead(403).end("private upstream " + secret); return; }
     if (url.searchParams.get("timezone") !== "UTC" || url.searchParams.get("exact_total") !== "true" || url.searchParams.get("account_id") !== "1") unexpected++;
     const rows = ["9", "10", "9007199254740993"].map((rowID, i) => `{"id":${rowID},"account_id":1,"user_id":21,"api_key_id":31,"model":"requested","upstream_model":"forwarded","created_at":"${timestamp}","input_tokens":9007199254740993,"output_tokens":0,"total_cost":0.1,"actual_cost":0.2,"billing_type":${i === 2 ? 1 : 0},"api_key":{"key":"private-key"},"ip_address":"private-ip"}`);
-    response.writeHead(200, { "Content-Type": "application/json" }).end(`{"code":0,"data":{"items":[${rows.join(",")}],"total":3,"page":1,"page_size":100}}`);
+    const page = Number(url.searchParams.get("page")), size = Number(url.searchParams.get("page_size"));
+    if (url.searchParams.get("sort_order") === "desc") rows.reverse();
+    response.writeHead(200, { "Content-Type": "application/json" }).end(`{"code":0,"data":{"items":[${rows.slice((page - 1) * size, page * size).join(",")}],"total":${rows.length},"page":${page},"page_size":${size}}}`);
   });
   upstream.listen(0, "127.0.0.1");
   await once(upstream, "listening");
@@ -116,11 +120,21 @@ test("real Go PostgreSQL usage capture, exact facts, scoped denial and immutable
     const saved = await admin.connection.save({ revision: before.revision, base_url: "http://127.0.0.1:" + address.port, credential_action: "replace", credential: secret, confirmation: "" });
     assert.ok(saved.configuration.source_id);
     const adopted = await admin.accounts.adopt({ source_id: saved.configuration.source_id, connection_revision: saved.configuration.revision,
-      upstream_id: "1", name: "Usage fixture", monitoring: false, source_mode: "passive" });
+      upstream_id: "1", name: "Usage fixture", monitoring: true, source_mode: "passive" });
     assert.ok(adopted.account);
     const account = adopted.account;
     const input = { ...binding, id: account.id, revision: account.revision, source_id: account.source_id, connection_revision: saved.configuration.revision };
-    const captured = await admin.usage.capture(input);
+    await admin.usage.queueDays(input);
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      const status = (await admin.usage.dayStatus(input)).days[0];
+      if (status?.state === "complete") break;
+      assert.ok(status && status.state !== "blocked" && Date.now() < deadline, `Usage day did not publish: ${status?.reason}`);
+      await new Promise(resolve => setTimeout(resolve, 80));
+    }
+    const captures = await admin.usage.captures({ account_id: account.id, after: "0", limit: 100 });
+    const captured = captures.captures.find(item => item.collection_day === "2026-11-01");
+    assert.ok(captured);
     assert.equal(captured.state, "exhausted"); assert.equal(captured.complete, false); assert.equal(captured.observed_count, "3");
     const query = { id: captured.id, after: "0", limit: 1, model: "", user_id: "", api_key_id: "", grain: "day" as const };
     const first = await admin.usage.view(query);
@@ -133,21 +147,21 @@ test("real Go PostgreSQL usage capture, exact facts, scoped denial and immutable
     assert.equal(rest.records[1]?.billing_candidate, "subscription"); assert.equal(rest.records[1]?.deduction_state, "unknown");
     assert.equal(JSON.stringify(rest).includes("private-"), false);
     const user = await admin.users.create({ username: "usage-reader", password: "ReaderPassword123", enabled: true,
-      features: ["usage"], account_ids: [account.id], participant_ids: [id] });
+      features: ["usage"], account_ids: [account.id], participant_ids: [] });
     await reader.auth.login({ username: user.username, password: "ReaderPassword123" });
-    await assert.rejects(reader.usage.capture(input), e => e instanceof ORPCError && e.defined && e.status === 403);
+    const priorCalls = calls;
+    await assert.rejects(reader.usage.queueDays(input), e => e instanceof ORPCError && e.defined && e.status === 403);
     await assert.rejects(reader.usage.view(query), e => e instanceof ORPCError && e.defined && e.status === 404);
     await assert.rejects(reader.usage.captures({ account_id: account.id, after: "0", limit: 100 }), e => e instanceof ORPCError && e.defined && e.status === 404);
-    assert.equal(calls, 1);
+    assert.equal(calls, priorCalls);
     deny = true;
-    const failed = await admin.usage.capture(input);
-    assert.equal(failed.state, "failed"); assert.equal(failed.read.reason, "FORBIDDEN"); assert.equal(failed.observed_count, "0");
+    assert.equal((await admin.usage.queueDays(input)).days[0]?.state, "complete");
     const historical = await admin.usage.view(query);
-    assert.equal(historical.summary.request_count, "3"); assert.equal(calls, 2); assert.equal(unexpected, 0);
+    assert.equal(historical.summary.request_count, "3"); assert.equal(calls, priorCalls); assert.equal(unexpected, 0);
     const empty = await admin.usage.view({ ...query, user_id: "22" });
     assert.equal(empty.summary.request_count, "0"); assert.equal(empty.summary.metrics.actual_cost, null); assert.deepEqual(empty.buckets, []);
     const page = await admin.usage.captures({ account_id: account.id, after: "0", limit: 1 });
-    assert.equal(page.captures[0]?.id, captured.id); assert.equal(page.next_after, captured.id);
+    assert.equal(page.captures[0]?.id, captured.id); assert.equal(page.next_after, null);
     await reader.auth.logout({}); await admin.auth.logout({});
   } finally {
     upstream.closeAllConnections();

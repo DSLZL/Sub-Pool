@@ -94,12 +94,12 @@ export async function startServices() {
   const children: ReturnType<typeof start>[] = [];
   let dbCreated = false;
 
-  async function run(command: string, args: string[], description: string, timeout: number) {
+  async function run(command: string, args: string[], description: string, timeout: number, extraEnv: NodeJS.ProcessEnv = {}) {
     try {
-      await exec(command, args, { cwd: root, env, timeout, windowsHide: true });
+      await exec(command, args, { cwd: root, env: { ...env, ...extraEnv }, timeout, windowsHide: true });
     } catch (error) {
-      const result = error as { message?: string; stderr?: string };
-      throw new Error(description + ": " + redact(result.stderr?.trim() || result.message || "command failed"));
+      const result = error as { message?: string; stderr?: string; stdout?: string };
+      throw new Error(description + ": " + redact(result.stderr?.trim() || result.stdout?.trim() || result.message || "command failed"));
     }
   }
   const sql = (statement: string, database = base.href) => run(process.env.SUB_POOL_E2E_PSQL || "psql",
@@ -162,6 +162,14 @@ export async function startServices() {
     let eventId = 0;
     return {
       origin, fixtureOrigin, work, initialPassword, adminPassword, userPassword, stop, logs, redact,
+      async seedRecordedUsage(session: string, day: string) {
+        secrets.push(session);
+        await run("go", ["-C", "backend", "test", "-count=1", "-timeout=12m", "-run", "^TestSeedBrowserRecordedUsage$", "./internal/connection"],
+          "Seed recorded usage", 13 * 60_000, {
+            SUB_POOL_E2E_SEED_DATABASE: testDB.href, SUB_POOL_E2E_SEED_DAY: day,
+            SUB_POOL_E2E_SEED_KEY: secretKey, SUB_POOL_E2E_SEED_SESSION: session,
+          });
+      },
       async recordUsage() {
         fixture.child.stdin.end("\n");
         return fixture.wait("Sub2API fixture did not acknowledge new usage", () => fixture.output().match(/^usage (\S+)$/m)?.[1]);

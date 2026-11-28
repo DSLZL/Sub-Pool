@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { requestFailureText } from "./request-id";
 import { createPricingClient } from "@sub-pool/contracts/client";
 import type { PricingOperation } from "@sub-pool/contracts/pricing";
-import { useApp } from "./store";
+import { useApp, useFocusRefresh } from "./store";
 import { connectionFailure } from "./connection-data";
 import { PricingReadError, readPricingHistory } from "./pricing-data";
 
@@ -14,11 +14,7 @@ export function usePricingHistory() {
   const [refresh, setRefresh] = useState(0), key = `${auth.epoch}:${auth.access?.user.revision ?? ""}:${allowed}:${refresh}`;
   const [state, setState] = useState<{ key: string; operations: PricingOperation[] | null; error: string | null }>({ key: "", operations: null, error: null });
   const reload = useCallback(() => setRefresh(value => value + 1), []);
-  useEffect(() => {
-    const focus = () => { if (document.visibilityState === "visible") reload(); };
-    window.addEventListener("focus", focus);
-    return () => window.removeEventListener("focus", focus);
-  }, [reload]);
+  useFocusRefresh(reload);
   useEffect(() => {
     let alive = true; const abort = new AbortController();
     setState({ key, operations: null, error: null });

@@ -6,7 +6,7 @@ import { createDispatchClient } from "@sub-pool/contracts/client";
 import type { DispatchObservation } from "@sub-pool/contracts/dispatch";
 import { connectionFailure } from "./connection-data";
 import { DispatchReadError, readDispatchAccounts, readDispatchObservation } from "./dispatch-data";
-import { useApp } from "./store";
+import { useApp, useFocusRefresh } from "./store";
 import { useDispatchControl } from "./use-dispatch-control";
 
 type Targets = Awaited<ReturnType<typeof readDispatchAccounts>>;
@@ -24,11 +24,7 @@ export function useDispatchData(selectedID: string | null = null) {
     if (error instanceof DispatchReadError && error.refreshIdentity || [401, 403, 404].includes(safe.status)) void refreshSession();
     return error instanceof DispatchReadError ? error.message : safe.status === 0 ? requestFailureText(safe.text, "读取失败，重试。") : safe.text;
   }, [refreshSession]);
-  useEffect(() => {
-    const focus = () => { if (document.visibilityState === "visible") reload(); };
-    window.addEventListener("focus", focus);
-    return () => window.removeEventListener("focus", focus);
-  }, [reload]);
+  useFocusRefresh(reload);
   useEffect(() => {
     let alive = true; const abort = new AbortController();
     setTargets({ key, data: null, error: null });

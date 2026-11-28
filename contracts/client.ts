@@ -25,6 +25,7 @@ import { maintenanceContract } from "./maintenance";
 import { backupsContract } from "./backups";
 import { helpContract } from "./help";
 import { demoContract } from "./demo";
+import { overviewContract } from "./overview";
 
 const passwordChangeListeners = new Set<(origin: string) => void>();
 
@@ -85,6 +86,10 @@ export function createUsersClient(origin: string, fetcher: typeof fetch = fetch)
 
 export function createConnectionClient(origin: string, fetcher: typeof fetch = fetch) {
   return createClient(connectionContract, origin, fetcher);
+}
+
+export function createOverviewClient(origin: string, fetcher: typeof fetch = fetch) {
+  return createClient(overviewContract, origin, fetcher);
 }
 
 export function createAccountsClient(origin: string, fetcher: typeof fetch = fetch) {

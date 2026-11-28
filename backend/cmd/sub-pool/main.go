@@ -250,6 +250,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 		register(path, connectionHandler)
 	}
 	register("/api/v1/accounts/", &connection.AccountsHandler{Service: connections, Boundary: handler})
+	register("/api/v1/console/overview", &connection.OverviewHandler{Service: connections, Boundary: handler})
 	register("/api/v1/monitoring/", &connection.MonitoringHandler{Service: connections, Boundary: handler})
 	register("/api/v1/observations/", &connection.ObservationsHandler{Service: connections, Boundary: handler})
 	register("/api/v1/estimates/", &connection.EstimatesHandler{Service: connections, Boundary: handler})

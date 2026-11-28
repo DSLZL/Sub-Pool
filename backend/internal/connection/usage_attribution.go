@@ -166,15 +166,16 @@ func (s *Service) ListAttributedCaptures(ctx context.Context, token, account, af
 }
 
 type AttributedUsageQuery struct {
-	CaptureIDs    []string `json:"capture_ids"`
-	ParticipantID string   `json:"participant_id"`
-	Model         string   `json:"model"`
-	APIKeyID      string   `json:"api_key_id"`
-	Grain         string   `json:"grain"`
-	After         string   `json:"after"`
-	Limit         int      `json:"limit"`
-	StartAt       string   `json:"start_at"`
-	EndAt         string   `json:"end_at"`
+	CaptureIDs           []string `json:"capture_ids"`
+	ParticipantID        string   `json:"participant_id"`
+	Model                string   `json:"model"`
+	APIKeyID             string   `json:"api_key_id"`
+	Grain                string   `json:"grain"`
+	After                string   `json:"after"`
+	Limit                int      `json:"limit"`
+	StartAt              string   `json:"start_at"`
+	EndAt                string   `json:"end_at"`
+	participantBreakdown string
 }
 
 type AttributedUsageRecord struct {
@@ -219,6 +220,7 @@ type AttributedUsageView struct {
 	Currency           string                    `json:"currency"`
 	TimestampBasis     string                    `json:"timestamp_basis"`
 	Limitations        []string                  `json:"limitations"`
+	participantUsage   []RecordedParticipantUsage
 }
 
 type UsageHistory struct {
@@ -355,22 +357,7 @@ func (s *Service) getAttributedUsage(ctx context.Context, token string, input At
 		if capture.CapturedAt.After(result.NewestCaptureAt) {
 			result.NewestCaptureAt = capture.CapturedAt
 		}
-		limitations := append([]string{}, capture.Limitations...)
-		if capture.State != "exhausted" {
-			limitations = append(limitations, "CAPTURE_"+strings.ToUpper(capture.State))
-		}
-		for _, reason := range limitations {
-			if reason == "PARTICIPANT_MAPPING_UNAVAILABLE" {
-				continue
-			}
-			found := false
-			for _, existing := range result.Limitations {
-				found = found || existing == reason
-			}
-			if !found {
-				result.Limitations = append(result.Limitations, reason)
-			}
-		}
+		result.Limitations = appendCaptureLimitations(result.Limitations, capture)
 	}
 	if err == nil {
 		err = rows.Err()
@@ -398,6 +385,26 @@ func (s *Service) getAttributedUsage(ctx context.Context, token string, input At
 	return result, nil
 }
 
+func appendCaptureLimitations(result []string, capture UsageCapture) []string {
+	limitations := append([]string{}, capture.Limitations...)
+	if capture.State != "exhausted" {
+		limitations = append(limitations, "CAPTURE_"+strings.ToUpper(capture.State))
+	}
+	for _, reason := range limitations {
+		if reason == "PARTICIPANT_MAPPING_UNAVAILABLE" {
+			continue
+		}
+		found := false
+		for _, existing := range result {
+			found = found || existing == reason
+		}
+		if !found {
+			result = append(result, reason)
+		}
+	}
+	return result
+}
+
 func readAttributedUsageFactsLegacy(ctx context.Context, tx pgx.Tx, access auth.Access, input AttributedUsageQuery, ids []int64,
 	location *time.Location, result AttributedUsageView, windows map[string][]UsageSelection) (AttributedUsageView, error) {
 	afterCapture, afterFact, _ := attributionCursor(input.After)
@@ -417,6 +424,7 @@ func readAttributedUsageFactsLegacy(ctx context.Context, tx pgx.Tx, access auth.
 	seen := map[[2]string]bool{}
 	facts, assigned, unassigned := []UsageFact{}, []UsageFact{}, []UsageFact{}
 	groups, groupFacts := map[string]AttributedUsageGroup{}, map[string][]UsageFact{}
+	participantFacts := map[string][]UsageFact{}
 	keyGroups, keyFacts := map[string]AttributedUsageKeyGroup{}, map[string][]UsageFact{}
 	for rows.Next() {
 		var r AttributedUsageRecord
@@ -456,6 +464,9 @@ func readAttributedUsageFactsLegacy(ctx context.Context, tx pgx.Tx, access auth.
 		} else {
 			participant = *r.Attribution.ParticipantID
 			assigned = append(assigned, r.Fact)
+			if input.participantBreakdown != "" {
+				participantFacts[participant] = append(participantFacts[participant], r.Fact)
+			}
 		}
 		key := r.AccountID + ":" + participant + ":" + r.Attribution.Basis
 		groups[key] = AttributedUsageGroup{AccountID: r.AccountID, ParticipantID: r.Attribution.ParticipantID, Basis: r.Attribution.Basis}
@@ -515,6 +526,16 @@ func readAttributedUsageFactsLegacy(ctx context.Context, tx pgx.Tx, access auth.
 		}
 	}
 	result.Buckets = usageBuckets(facts, bucketStart, bucketEnd, input.Grain, location)
+	for id, facts := range participantFacts {
+		participant := RecordedParticipantUsage{ParticipantID: id, Summary: summarizeUsage(facts)}
+		if input.participantBreakdown == "day" {
+			participant.Buckets = usageBuckets(facts, bucketStart, bucketEnd, input.Grain, location)
+		}
+		result.participantUsage = append(result.participantUsage, participant)
+	}
+	sort.Slice(result.participantUsage, func(i, j int) bool {
+		return result.participantUsage[i].ParticipantID < result.participantUsage[j].ParticipantID
+	})
 	if len(result.Records) > input.Limit {
 		result.Records = result.Records[:input.Limit]
 		last := result.Records[input.Limit-1]

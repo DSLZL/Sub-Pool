@@ -7,13 +7,21 @@ import { usageBucket, usageCountValue as numberOf, usageFact, usageNanos, usageS
 export const participantsVersion = "participants-v2";
 
 export function usageCalendar(timezone: string) {
-  const formatter = new Intl.DateTimeFormat("en-CA", { calendar: "iso8601", numberingSystem: "latn", timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" });
+  const utc = timezone === "UTC";
+  const dateOptions: Intl.DateTimeFormatOptions = {
+    calendar: "iso8601", numberingSystem: "latn", timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+  };
+  let formatter = utc ? null : new Intl.DateTimeFormat("en-CA", dateOptions);
   const day = (instant: string | number | Date) => {
-    const parts = Object.fromEntries(formatter.formatToParts(new Date(instant)).map(part => [part.type, part.value]));
+    const date = new Date(instant);
+    if (utc && date.getUTCFullYear() >= 1 && date.getUTCFullYear() <= 9999) return date.toISOString().slice(0, 10);
+    formatter ??= new Intl.DateTimeFormat("en-CA", dateOptions);
+    const parts = Object.fromEntries(formatter.formatToParts(date).map(part => [part.type, part.value]));
     return `${parts.year!.padStart(4, "0")}-${parts.month}-${parts.day}`;
   };
-  const offsetFormatter = new Intl.DateTimeFormat("en-GB", { timeZone: timezone, numberingSystem: "latn", timeZoneName: "longOffset" });
-  const offsetAt = (at: number) => {
+  const offsetFormatter = utc ? null
+    : new Intl.DateTimeFormat("en-GB", { timeZone: timezone, numberingSystem: "latn", timeZoneName: "longOffset" });
+  const offsetAt = offsetFormatter === null ? null : (at: number) => {
     const label = offsetFormatter.formatToParts(new Date(at)).find(part => part.type === "timeZoneName")!.value;
     if (label === "GMT") return 0;
     const match = /^GMT([+-])(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(label);
@@ -29,6 +37,7 @@ export function usageCalendar(timezone: string) {
     if (grain === "month") next.setUTCMonth(next.getUTCMonth() + 1);
     else next.setUTCDate(next.getUTCDate() + 1);
     const finish = next.getTime(), result: { start: number; end: number }[] = [];
+    if (offsetAt === null) return [{ start: begin, end: finish }];
     // shortcut: hourly IANA inspection needs Temporal transitions if two offset changes can occur within an hour.
     for (let at = begin - 172800000; at < finish + 172800000;) {
       const offset = offsetAt(at);
@@ -255,10 +264,18 @@ export const participantsOutputs = {
   delete: z.object({ deleted: z.literal(true) }).strict(),
   deleteResult: participantDeletion,
   exit: participantExit,
-  candidates: z.object({ source_id: objectID, connection_revision: revision, page: z.number().int().min(1).max(2147483647), next_page: z.number().int().min(2).max(2147483647).nullable(), total: count.nullable(), users: z.array(nativeUser).max(100), read }).strict()
-    .refine(v => v.read.state === "available" ? v.total !== null : v.users.length === 0 && v.total === null && v.next_page === null),
-  list: z.object({ participants: z.array(participant).max(100), next_after: objectID.nullable() }).strict()
-    .refine(v => v.next_after === null || v.participants.at(-1)?.id === v.next_after),
+  candidates: z.object({ source_id: objectID, connection_revision: revision, page: z.number().int().min(1).max(2147483647), next_page: z.number().int().min(2).max(2147483647).nullable(), total: count.nullable(), users: z.array(nativeUser).max(100), read,
+    binding_owners: z.record(revision, z.object({ id: objectID, name }).strict()).optional(),
+  }).strict()
+    .refine(v => v.read.state === "available" ? v.total !== null : v.users.length === 0 && v.total === null && v.next_page === null)
+    .refine(v => !v.binding_owners || Object.keys(v.binding_owners).every(id => v.users.some(user => user.upstream_id === id))),
+  list: z.object({ participants: z.array(participant).max(100), next_after: objectID.nullable(),
+    pool_shares: z.array(z.object({ participant_id: objectID, pool_id: objectID, pool_name: name,
+      share_percent: z.string().regex(/^(?:0|[1-9]\d?|100)(?:\.\d{1,6})?$/).refine(value => !value.startsWith("100.") || /^100\.0+$/.test(value)),
+    }).strict()).max(10000).optional(),
+  }).strict()
+    .refine(v => (v.next_after === null || v.participants.at(-1)?.id === v.next_after) &&
+      v.pool_shares?.every(share => v.participants.some(p => p.id === share.participant_id)) !== false),
   participant, mutation,
   bindings: z.object({ bindings: z.array(participantBinding).max(100), next_after: revision.nullable() }).strict()
     .refine(v => v.bindings.every((b, i) => i === 0 || numberOf(b.id) > numberOf(v.bindings[i - 1]!.id)))
@@ -273,12 +290,35 @@ export const participantsOutputs = {
     view: attributedUsageSchema(historicalGrain, true, true).nullable(),
     basis: z.string().regex(/^[a-f0-9]{64}$/),
     missing_accounts: z.array(objectID).max(20),
+    selection: z.enum(["latest", "choose_window"]).optional(),
+    participant_breakdown: z.array(z.object({
+      participant_id: objectID, summary: usageSummary, buckets: z.array(usageBucket).min(1).max(745).optional(),
+    }).strict()).max(20000).optional(),
   }).strict().refine(v => new Set(v.missing_accounts).size === v.missing_accounts.length &&
-    v.missing_accounts.every(id => !v.view?.history?.selections.some(item => item.account_id === id))),
+    v.missing_accounts.every(id => !v.view?.history?.selections.some(item => item.account_id === id)))
+    .refine(v => v.selection === undefined || (v.selection === "choose_window" ? v.view === null
+      : v.view !== null && v.view.start_at === v.view.query_start_at && v.view.end_at === v.view.query_end_at))
+    .refine(v => {
+      if (!v.participant_breakdown) return true;
+      const counts = new Map<string, bigint>();
+      for (const group of v.view?.groups ?? []) {
+        if (group.participant_id !== null) counts.set(group.participant_id,
+          (counts.get(group.participant_id) ?? 0n) + numberOf(group.request_count));
+      }
+      const bounds = new Set(v.view?.buckets.map(bucket => `${bucket.start_at}/${bucket.end_at}`));
+      return v.participant_breakdown.length === counts.size && v.participant_breakdown.every(part => {
+        const expected = counts.get(part.participant_id);
+        counts.delete(part.participant_id);
+        return expected === numberOf(part.summary.request_count) && (part.buckets === undefined ||
+          part.buckets.reduce((total, bucket) => total + numberOf(bucket.request_count), 0n) === expected &&
+          part.buckets.every((bucket, index, buckets) => numberOf(bucket.request_count) > 0n &&
+            bounds.has(`${bucket.start_at}/${bucket.end_at}`) && (index === 0 || atMost(buckets[index - 1]!.end_at, bucket.start_at))));
+      });
+    }),
 };
 export const participantsContract = {
-  candidates: base.route({ method: "POST", path: "/api/v1/participants/candidates" }).input(z.object({ source_id: objectID, revision, page: z.number().int().min(1).max(2147483647), search: text(256).refine(v => [...v].length <= 100) }).strict()).output(participantsOutputs.candidates),
-  list: base.route({ method: "POST", path: "/api/v1/participants/list" }).input(z.object({ after: z.union([z.literal(""), objectID]), search: text(256), limit: paging.limit }).strict()).output(participantsOutputs.list),
+  candidates: base.route({ method: "POST", path: "/api/v1/participants/candidates" }).input(z.object({ source_id: objectID, revision, page: z.number().int().min(1).max(2147483647), search: text(256).refine(v => [...v].length <= 100), include_binding_owners: z.boolean().optional() }).strict()).output(participantsOutputs.candidates),
+  list: base.route({ method: "POST", path: "/api/v1/participants/list" }).input(z.object({ after: z.union([z.literal(""), objectID]), search: text(256), limit: paging.limit, include_pool_shares: z.boolean().optional() }).strict()).output(participantsOutputs.list),
   get: base.route({ method: "POST", path: "/api/v1/participants/get" }).input(z.object({ id: objectID }).strict()).output(participant),
   create: base.route({ method: "POST", path: "/api/v1/participants/create" }).input(participantCreateInput).output(mutation),
   update: base.route({ method: "POST", path: "/api/v1/participants/update" }).input(participantUpdateInput).output(mutation),
@@ -296,8 +336,11 @@ export const participantsContract = {
     ...usageHistoryRange.shape, after: cursor, limit: z.number().int().min(0).max(100), account_ids: z.array(objectID).min(1).max(20),
     model: text(512), api_key_id: z.union([z.literal(""), revision]), participant_id: z.union([z.literal(""), objectID]),
     grain: historicalGrain, basis: z.union([z.literal(""), z.string().regex(/^[a-f0-9]{64}$/)]),
+    participant_breakdown: z.enum(["summary", "day"]).optional(), fallback_latest: z.boolean().optional(),
   }).strict().refine(v => usageHistoryRange.safeParse({ start_at: v.start_at, end_at: v.end_at }).success &&
-    new Set(v.account_ids).size === v.account_ids.length && (v.after === "0" || v.limit > 0 && v.basis !== ""))).output(participantsOutputs.recorded),
+    new Set(v.account_ids).size === v.account_ids.length && (v.after === "0" || v.limit > 0 && v.basis !== "") &&
+    (v.participant_breakdown !== "day" || v.grain === "day" && period(16n).safeParse({ start_at: v.start_at, end_at: v.end_at }).success) &&
+    (!v.fallback_latest || v.limit === 0 && v.grain === "day" && v.participant_id === "" && v.model === "" && v.api_key_id === "" && v.participant_breakdown !== "day" && v.basis === ""))).output(participantsOutputs.recorded),
   history: base.route({ method: "POST", path: "/api/v1/participants/usage/history" })
     .input(usageInput.extend({ ...usageHistoryRange.shape, grain: z.enum(["day", "month"]) }).refine(v => usageHistoryRange.safeParse({ start_at: v.start_at, end_at: v.end_at }).success)).output(participantsOutputs.history),
 };

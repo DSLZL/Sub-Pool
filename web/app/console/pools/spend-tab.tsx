@@ -2,28 +2,34 @@ import { glossary, uiCopy } from "@/lib/glossary";
 import type { Participant } from "@sub-pool/contracts/participants";
 import { DateTimeField } from "@/components/date-time-field";
 import { UsageDayCollection } from "@/components/usage-day-collection";
-import { Badge, Button, Callout, Card, Field, Grid, KV, Select, Table, Val } from "@/components/ui";
+import { CursorNavigation } from "@/components/cursor-navigation";
+import { Badge, Button, Callout, Card, Field, Grid, Input, KV, Select, Table, Val } from "@/components/ui";
 import type { PoolsConsole } from "./use-pools-console";
 
 export function SpendTab({ view: spend }: { view: PoolsConsole["spend"] }) {
-  const { scope, isAdmin, members, recorded, usageQuery, usageDraft, usageError, setUsageDraft, queryUsage, clearUsage, time } = spend;
+  const { scope, isAdmin, members, participantPage, recorded, usageQuery, usageDraft, usageMember, usageError, setUsageDraft, queryUsage, clearUsage, time } = spend;
   const view = recorded.data?.view ?? null;
   const matrixAccounts = usageQuery?.accountID ? scope.accounts.filter(account => account.id === usageQuery.accountID) : scope.accounts;
-  const matrixMembers = usageQuery?.window.participant_id ? members.filter(member => member.id === usageQuery.window.participant_id) : members;
+  const matrixMembers = usageQuery?.window.participant_id ? (usageQuery.member ? [usageQuery.member] : []) : members;
+  const options = usageMember && !members.some(member => member.id === usageMember.id) ? [usageMember, ...members] : members;
   const accountName = (id: string) => scope.accounts.find(account => account.id === id)?.name ?? id;
 
   return (
     <div className="space-y-4">
       <Card title="消费查询" desc={`按筛选读取${glossary.recordedConsumption}。`}>
         <Grid cols={2}>
-          <Field label={uiCopy.participant}><Select aria-label="消费参与者" value={usageDraft.participantID} onChange={e => setUsageDraft({ ...usageDraft, participantID: e.target.value })} options={[{ value: "", label: "全部成员" }, ...members.map(member => ({ value: member.id, label: member.name }))]} /></Field>
+          <Field label={uiCopy.participant}>
+            <Input aria-label="搜索消费参与者" placeholder="搜索参与者" maxLength={128} value={participantPage.search} onChange={e => participantPage.changeSearch(e.target.value)} />
+            <Select aria-label="消费参与者" value={usageDraft.participantID} onChange={e => setUsageDraft({ ...usageDraft, participantID: e.target.value })} options={[{ value: "", label: "全部成员" }, ...options.map(member => ({ value: member.id, label: member.name }))]} />
+            <CursorNavigation after={participantPage.after} next={participantPage.next_after} onChange={participantPage.changePage} />
+          </Field>
           <Field label={uiCopy.account}><Select aria-label="消费账号" value={usageDraft.accountID} onChange={e => setUsageDraft({ ...usageDraft, accountID: e.target.value })} options={[{ value: "", label: "全部账号" }, ...scope.accounts.map(account => ({ value: account.id, label: account.name }))]} /></Field>
           <DateTimeField label="消费开始（含）" value={usageDraft.startAt} onChange={startAt => setUsageDraft({ ...usageDraft, startAt })} />
           <DateTimeField label="消费结束（不含）" value={usageDraft.endAt} onChange={endAt => setUsageDraft({ ...usageDraft, endAt })} />
         </Grid>
         <div className="mt-4 flex justify-end gap-2">
           <Button onClick={clearUsage}>清除筛选</Button>
-          <Button variant="primary" disabled={!scope.accountCatalogAvailable || !scope.participantCatalogAvailable} onClick={queryUsage}>查询消费</Button>
+          <Button variant="primary" disabled={!scope.accountCatalogAvailable || !participantPage.ready} onClick={queryUsage}>查询消费</Button>
         </div>
         {usageError && <Callout tone="warn" className="mt-3">{usageError}</Callout>}
         <UsageDayCollection account={scope.accounts.find(item => item.id === (usageQuery?.accountID || usageDraft.accountID))}

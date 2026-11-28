@@ -7,7 +7,7 @@ import { createConnectionClient, createPricingClient } from "@sub-pool/contracts
 import type { PricingChange, PricingControl, PricingOperation, PricingDefault } from "@sub-pool/contracts/pricing";
 import { connectionFailure } from "./connection-data";
 import { checkPricingReceipt, pricingActionAllowed, pricingOperationText, pricingRequestID, PricingReadError, readPricingDefault, readPricingGroup, readPricingGroups } from "./pricing-data";
-import { useApp } from "./store";
+import { useApp, useFocusRefresh } from "./store";
 import { usePricingHistory } from "./use-pricing-history";
 
 type Targets = { sourceID: string; revision: string; result: Awaited<ReturnType<typeof readPricingGroups>> };
@@ -32,11 +32,7 @@ export function usePricingData() {
     if ([401, 403, 404].includes(safe.status)) void refreshSession();
     return error instanceof PricingReadError ? error.message : safe.status === 0 ? requestFailureText(safe.text, uiCopy.readFailed) : safe.text;
   }, [refreshSession]);
-  useEffect(() => {
-    const focus = () => { if (document.visibilityState === "visible") setRefresh(value => value + 1); };
-    window.addEventListener("focus", focus);
-    return () => window.removeEventListener("focus", focus);
-  }, []);
+  useFocusRefresh(() => setRefresh(value => value + 1));
   useEffect(() => {
     let alive = true; const abort = new AbortController();
     setTargets({ key, data: null, error: null });

@@ -66,6 +66,7 @@ jobs:
       - name: Browser end-to-end smoke tests
         env:
           SUB_POOL_E2E_DATABASE_URL: postgres://sub_pool:isolated-ci-only@127.0.0.1:5432/subpool_test_ci?sslmode=disable
+          SUB_POOL_E2E_PERFORMANCE: '1'
         run: |
           node node_modules/@playwright/test/cli.js install --with-deps --only-shell chromium
           bun run --cwd web build

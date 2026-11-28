@@ -8,7 +8,7 @@ import type { MonitoringConfig, MonitoringStatus, CollectionRun } from "@sub-poo
 import { bindObservation, readRunHistory, type AccountRow } from "@/lib/accounts-data";
 import { connectionFailure } from "@/lib/connection-data";
 import { useScope } from "@/lib/scope";
-import { useApp } from "@/lib/store";
+import { useApp, useFocusRefresh } from "@/lib/store";
 
 type AdminData = { connection: ConnectionConfiguration | null; config: MonitoringConfig | null; status: MonitoringStatus | null; runs: CollectionRun[]; health: boolean | null; error: string | null; checkedAt: string | null };
 const noAdminData: AdminData = { connection: null, config: null, status: null, runs: [], health: null, error: null, checkedAt: null };
@@ -75,11 +75,7 @@ export function useAccountData() {
     return () => { alive = false; abort.abort(); };
   }, [scope.isAdmin, auth.epoch, version, refreshSession]);
 
-  useEffect(() => {
-    const focus = () => { if (document.visibilityState === "visible") setVersion(value => value + 1); };
-    window.addEventListener("focus", focus);
-    return () => window.removeEventListener("focus", focus);
-  }, []);
+  useFocusRefresh(() => setVersion(value => value + 1));
 
   const current = scope.accountCatalogAvailable && observed.accounts === scope.accounts;
   return { ...scope, rows: current ? observed.rows : [], observationsReady: current && observed.ready, observationError: current ? observed.error : null, readAt: current ? observed.readAt : null, admin, reload };

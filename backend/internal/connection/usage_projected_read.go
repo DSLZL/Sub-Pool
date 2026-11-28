@@ -110,32 +110,73 @@ func readProjectedUsage(ctx context.Context, tx pgx.Tx, access auth.Access, inpu
 	}
 
 	bucket := "(m.created_seconds/3600)*3600"
-	bucketJoin := ""
+	bucketTable, bucketJoin := "", ""
 	summarySource := "matched m"
+	summaryCTEs := ""
 	requestCount := "count(*)"
-	useDaySummary := false
-	if windows != nil && location == time.UTC && input.Grain != "hour" && input.Model == "" && input.APIKeyID == "" {
-		useDaySummary, err = usageDaySummariesCover(ctx, tx, ids, result, windows)
-		if err != nil {
-			return AttributedUsageView{}, err
-		}
-	}
 	var bucketEnds map[int64]int64
+	var ready map[int64]int64
+	var segments map[int64]usageSegmentWindow
 	if input.Grain != "hour" {
 		days, begins, ends, labels := usageBucketBounds(result.StartAt, result.EndAt, input.Grain, location)
 		bucketEnds = labels
-		if !useDaySummary {
+		if windows != nil && input.Model == "" && input.APIKeyID == "" {
+			ready, segments, err = readyUsageDaySummaries(ctx, tx, ids, windows, labels)
+			if err != nil {
+				return AttributedUsageView{}, err
+			}
+		}
+		if len(ready) < len(ids) {
 			bucket = "b.start_s"
-			bucketJoin = " LEFT JOIN unnest(" + strings.Join([]string{param(days, "bigint[]"), param(begins, "bigint[]"), param(ends, "bigint[]")}, ",") +
-				") AS b(utc_day,start_s,end_s) ON m.created_seconds/86400=b.utc_day AND m.created_seconds>=b.start_s AND m.created_seconds<b.end_s"
+			bucketTable = "unnest(" + strings.Join([]string{param(days, "bigint[]"), param(begins, "bigint[]"), param(ends, "bigint[]")}, ",") + ") AS b(utc_day,start_s,end_s)"
+			bucketJoin = " LEFT JOIN " + bucketTable + " ON m.created_seconds/86400=b.utc_day AND m.created_seconds>=b.start_s AND m.created_seconds<b.end_s"
 		}
 	}
-	if useDaySummary {
-		bucket = "m.bucket"
-		summarySource = usageDaySummarySource(scope, participantFilter, input.Grain)
+	if len(ready) > 0 || len(segments) > 0 {
+		var summaryIDs, summaryBuckets, rawIDs []int64
+		var segmentIDs, segmentDays, segmentStarts, segmentEnds []int64
+		for _, id := range ids {
+			if bucket, ok := ready[id]; ok {
+				summaryIDs, summaryBuckets = append(summaryIDs, id), append(summaryBuckets, bucket)
+			} else if window, ok := segments[id]; ok {
+				segmentIDs = append(segmentIDs, id)
+				segmentDays, segmentStarts, segmentEnds = append(segmentDays, window.day), append(segmentStarts, window.start), append(segmentEnds, window.end)
+			} else {
+				rawIDs = append(rawIDs, id)
+			}
+		}
+		const columns = "account_id,participant_id,basis,assigned"
+		measures := strings.Join(usageMeasures, ",")
+		var sources []string
+		if len(summaryIDs) > 0 {
+			daily := usageDaySummarySource(param(summaryIDs, "bigint[]"), param(summaryBuckets, "bigint[]"), scope, participantFilter)
+			sources = append(sources, "SELECT "+columns+",m.bucket,request_count,"+measures+" FROM "+daily)
+		}
+		if len(segmentIDs) > 0 {
+			segmentWindows := "unnest(" + strings.Join([]string{param(segmentIDs, "bigint[]"), param(segmentDays, "bigint[]"),
+				param(segmentStarts, "bigint[]"), param(segmentEnds, "bigint[]")}, ",") + ") AS w(id,day,start_ns,end_ns)"
+			summaryCTEs = usageSegmentCTEs(segmentWindows, bucketTable)
+			sources = append(sources, usageSegmentSummarySource(scope, participantFilter), usageSegmentEdgeSource(scope, participantFilter))
+		}
+		if len(rawIDs) > 0 {
+			sources = append(sources, `SELECT clipped.* FROM unnest(`+param(rawIDs, "bigint[]")+`) target(id)
+				CROSS JOIN LATERAL (SELECT `+columns+`,`+bucket+`,count(*) AS request_count,`+usageSummaryMeasures()+`
+				FROM matched m`+bucketJoin+` WHERE m.capture_id=target.id GROUP BY `+columns+`,`+bucket+`) clipped`)
+		}
+		summarySource = "(" + strings.Join(sources, " UNION ALL ") + ") m"
+		bucket, bucketJoin = "m.bucket", ""
 		requestCount = "COALESCE(sum(request_count),0)"
 	}
 	grouping := "(),(assigned),(account_id,participant_id,basis),(" + bucket + ")"
+	bucketLabel, participantLabel := "", ""
+	if input.participantBreakdown != "" {
+		grouping += ",(participant_id)"
+		participantLabel = " WHEN GROUPING(participant_id)=0 THEN 'participant'"
+	}
+	if input.participantBreakdown == "day" {
+		grouping += ",(participant_id," + bucket + ")"
+		bucketLabel = "WHEN GROUPING(participant_id)=0 AND GROUPING(" + bucket + ")=0 THEN 'participant_bucket' "
+	}
 	keyColumn, keyLabel := "NULL::text", ""
 	if result.History != nil && windows == nil {
 		grouping += ",(account_id,participant_id,basis,api_key_id)"
@@ -151,17 +192,27 @@ func readProjectedUsage(ctx context.Context, tx pgx.Tx, access auth.Access, inpu
 	if input.Limit > 0 {
 		afterCaptureArg, afterFactArg := param(afterCapture, "bigint"), param(afterFact, "bigint")
 		pageLimit := param(input.Limit+1, "integer")
-		page = `COALESCE((SELECT jsonb_agg(jsonb_build_object('capture_id',p.capture_id::text,'account_id',p.account_id,
-			'attribution',jsonb_build_object('participant_id',p.participant_id,'binding_id',p.binding_id::text,
-				'participant_name',p.participant_name,'basis',p.basis),'fact',f.fact) ORDER BY p.capture_id,p.upstream_id)
-			FROM (SELECT m.* FROM (SELECT id FROM unnest($1::bigint[]) AS captures(id)
-				WHERE id>=` + afterCaptureArg + ` ORDER BY id) c
-				CROSS JOIN LATERAL (SELECT capture_id,upstream_id,account_id,participant_id,binding_id,participant_name,basis
-					FROM matched WHERE capture_id=c.id
+		// Only visit later captures when earlier ones have not already filled the page.
+		page = `COALESCE((WITH RECURSIVE ordered AS MATERIALIZED (
+				SELECT array_agg(id ORDER BY id) AS ids FROM unnest($1::bigint[]) AS captures(id) WHERE id>=` + afterCaptureArg + `
+			), pages(position,seen,capture_id,ids) AS (
+				SELECT 0,0,0::bigint,'{}'::bigint[]
+				UNION ALL
+				SELECT prev.position+1,prev.seen+cardinality(found.ids),c.id,found.ids
+				FROM pages prev CROSS JOIN ordered
+				CROSS JOIN LATERAL (SELECT ordered.ids[prev.position+1] AS id) c
+				CROSS JOIN LATERAL (SELECT ARRAY(SELECT upstream_id FROM matched WHERE capture_id=c.id
 					AND upstream_id>(CASE WHEN c.id=` + afterCaptureArg + ` THEN ` + afterFactArg + ` ELSE 0 END)
-					ORDER BY upstream_id LIMIT ` + pageLimit + `) m
-				ORDER BY c.id,m.upstream_id LIMIT ` + pageLimit + `) p
-			JOIN usage_capture_facts f USING(capture_id,upstream_id)), '[]'::jsonb)`
+					ORDER BY upstream_id LIMIT (` + pageLimit + `-prev.seen)) AS ids) found
+				WHERE c.id IS NOT NULL AND prev.seen<` + pageLimit + `
+			)
+			SELECT jsonb_agg(jsonb_build_object('capture_id',f.capture_id::text,'account_id',c.account_id,
+				'attribution',jsonb_build_object('participant_id',a.participant_id,'binding_id',a.binding_id::text,
+					'participant_name',a.participant_name,'basis',a.basis),'fact',f.fact) ORDER BY f.capture_id,f.upstream_id)
+			FROM pages p CROSS JOIN LATERAL unnest(p.ids) AS item(upstream_id)
+			JOIN usage_capture_facts f ON f.capture_id=p.capture_id AND f.upstream_id=item.upstream_id
+			JOIN usage_attributions a ON a.capture_id=f.capture_id AND a.upstream_id=f.upstream_id
+			JOIN usage_captures c ON c.id=f.capture_id), '[]'::jsonb)`
 	}
 
 	// One statement keeps totals, duplicates and page selection on the same snapshot.
@@ -169,9 +220,9 @@ func readProjectedUsage(ctx context.Context, tx pgx.Tx, access auth.Access, inpu
 		SELECT p.*,a.participant_id,a.binding_id,a.participant_name,a.basis,a.participant_id IS NOT NULL AS assigned
 		FROM usage_fact_projections p JOIN usage_captures c ON c.id=p.capture_id
 		JOIN usage_attributions a USING(capture_id,upstream_id) WHERE ` + predicate + `
-	)` + duplicateCandidates + `, summaries AS (
-		SELECT CASE WHEN GROUPING(` + bucket + `)=0 THEN 'bucket'` + keyLabel + `
-			WHEN GROUPING(account_id)=0 THEN 'group' WHEN GROUPING(assigned)=0 THEN
+	)` + duplicateCandidates + summaryCTEs + `, summaries AS (
+		SELECT CASE ` + bucketLabel + `WHEN GROUPING(` + bucket + `)=0 THEN 'bucket'` + keyLabel + `
+			WHEN GROUPING(account_id)=0 THEN 'group'` + participantLabel + ` WHEN GROUPING(assigned)=0 THEN
 				CASE WHEN assigned THEN 'assigned' ELSE 'unassigned' END ELSE 'total' END AS kind,
 			account_id,participant_id,basis,` + keyColumn + ` AS api_key_id,` + bucket + ` AS bucket,
 			(` + requestCount + `)::text AS request_count,jsonb_build_object(` + strings.Join(metrics, ",") + `) AS metrics
@@ -201,6 +252,7 @@ func readProjectedUsage(ctx context.Context, tx pgx.Tx, access auth.Access, inpu
 			bucketEnd = *result.QueryEndAt
 		}
 	}
+	participants := map[string]RecordedParticipantUsage{}
 	for _, row := range summaries {
 		for name, value := range row.Metrics {
 			if value != nil && strings.Contains(*value, ".") {
@@ -226,7 +278,14 @@ func readProjectedUsage(ctx context.Context, tx pgx.Tx, access auth.Access, inpu
 			} else {
 				result.KeyGroups = append(result.KeyGroups, AttributedUsageKeyGroup{AttributedUsageGroup: group, APIKeyID: row.APIKeyID})
 			}
-		case "bucket":
+		case "participant":
+			if row.ParticipantID != nil {
+				id := *row.ParticipantID
+				part := participants[id]
+				part.ParticipantID, part.Summary = id, row.UsageSummary
+				participants[id] = part
+			}
+		case "bucket", "participant_bucket":
 			if row.Bucket == nil {
 				continue
 			}
@@ -238,10 +297,25 @@ func readProjectedUsage(ctx context.Context, tx pgx.Tx, access auth.Access, inpu
 			if to.After(bucketEnd) {
 				to = bucketEnd
 			}
-			result.Buckets = append(result.Buckets, UsageBucket{StartAt: from, EndAt: to, UsageSummary: row.UsageSummary})
+			bucket := UsageBucket{StartAt: from, EndAt: to, UsageSummary: row.UsageSummary}
+			if row.Kind == "bucket" {
+				result.Buckets = append(result.Buckets, bucket)
+			} else if row.ParticipantID != nil {
+				id := *row.ParticipantID
+				part := participants[id]
+				part.Buckets = append(part.Buckets, bucket)
+				participants[id] = part
+			}
 		}
 	}
 	sort.Slice(result.Buckets, func(i, j int) bool { return result.Buckets[i].StartAt.Before(result.Buckets[j].StartAt) })
+	for _, part := range participants {
+		sort.Slice(part.Buckets, func(i, j int) bool { return part.Buckets[i].StartAt.Before(part.Buckets[j].StartAt) })
+		result.participantUsage = append(result.participantUsage, part)
+	}
+	sort.Slice(result.participantUsage, func(i, j int) bool {
+		return result.participantUsage[i].ParticipantID < result.participantUsage[j].ParticipantID
+	})
 	sort.Slice(result.Groups, func(i, j int) bool { return usageGroupKey(result.Groups[i]) < usageGroupKey(result.Groups[j]) })
 	sort.Slice(result.KeyGroups, func(i, j int) bool {
 		a, b := result.KeyGroups[i], result.KeyGroups[j]

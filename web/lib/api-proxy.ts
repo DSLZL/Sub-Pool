@@ -25,6 +25,7 @@ import { securityOutputs, securityVersion } from "@sub-pool/contracts/security";
 import { maintenanceOutputs, maintenanceVersion } from "@sub-pool/contracts/maintenance";
 import { backupsOutputs, backupsVersion } from "@sub-pool/contracts/backups";
 import { helpOutputs, helpVersion } from "@sub-pool/contracts/help";
+import { overviewOutput, overviewVersion } from "@sub-pool/contracts/overview";
 
 type Config = { backendOrigin: string; publicOrigin: string; allowLoopbackHTTP: boolean; sourceProxyKey?: string };
 const sourceProxyKeyPattern = /^[a-f0-9]{64}$/;
@@ -37,6 +38,7 @@ const fullPoolResponses = new Set(["create", "update", "disable", "get", "contra
 const largeReadResponses = new Set([
   "/api/v1/wallets/get", "/api/v1/wallets/history", "/api/v1/wallets/refresh",
   "/api/v1/estimates/current",
+  "/api/v1/console/overview",
   "/api/v1/temporary/round", "/api/v1/temporary/rights",
 ]);
 type ResponseSchema = { safeParse(input: unknown): { success: true; data: unknown } | { success: false } };
@@ -45,6 +47,7 @@ function versionedSchemas(version: string, schemas: Record<string, ResponseSchem
 }
 
 const outputs = {
+  ...versionedSchemas(overviewVersion, { "/api/v1/console/overview": overviewOutput }),
   ...versionedSchemas(monitoringVersion, {
     "/health": monitoringOutputs.health,
     "/health/ready": monitoringOutputs.readiness,

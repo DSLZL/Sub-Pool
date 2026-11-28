@@ -46,6 +46,10 @@ export function dispatchStatusText(control: DispatchControl, events: DispatchEve
   if (accountID && last) return dispatchReasonText(last);
   const review = pauses.filter(pause => pause.state === "needs_review").length;
   const pending = pauses.filter(pause => ["pausing", "paused", "restoring"].includes(pause.state)).length;
+  return dispatchSummaryText(control, pending, review);
+}
+
+export function dispatchSummaryText(control: DispatchControl, pending: number, review: number) {
   if (review || pending) return `暂停记录：${pending} 条待恢复，${review} 条待核对。`;
   return control.can_pause ? "去账号暂停。"
     : control.reason === "ADMIN_REQUIRED" ? "联系管理员。"

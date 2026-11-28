@@ -4,7 +4,7 @@ import { uiCopy } from "@/lib/glossary";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createBackupsClient } from "@sub-pool/contracts/client";
 import { backupStreamFormat, type BackupArchive, type BackupScope, type RestorePlan, type RestoreChecks } from "@sub-pool/contracts/backups";
-import { useApp } from "./store";
+import { useApp, useFocusRefresh } from "./store";
 import { restorePlanID } from "./backup-return";
 import { BackupReadError, backupFailure, backupRequestID, checkBackupFile, checkRestoreChecks, checkRestoreReceipt, inspectBackupUpload, readBackups, restoreCanApply, restoreReasons, uploadBackup } from "./backup-data";
 
@@ -100,11 +100,7 @@ export function useBackupData() {
       transfers.current.clear();
     };
   }, [owner, load]);
-  useEffect(() => {
-    const focus = () => { if (document.visibilityState === "visible") void load(); };
-    window.addEventListener("focus", focus); document.addEventListener("visibilitychange", focus);
-    return () => { window.removeEventListener("focus", focus); document.removeEventListener("visibilitychange", focus); };
-  }, [load]);
+  useFocusRefresh(load);
   const visible = allowed && state.owner === owner, data = visible ? state : empty(owner);
   useEffect(() => {
     if (data.plan?.state !== "ready" && data.plan?.state !== "applying") return;

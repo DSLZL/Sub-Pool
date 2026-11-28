@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -15,14 +16,24 @@ import (
 
 type RecordedUsageQuery struct {
 	AttributedUsageQuery
-	AccountIDs []string `json:"account_ids"`
-	Basis      string   `json:"basis"`
+	AccountIDs           []string `json:"account_ids"`
+	Basis                string   `json:"basis"`
+	ParticipantBreakdown string   `json:"participant_breakdown,omitempty"`
+	FallbackLatest       bool     `json:"fallback_latest,omitempty"`
 }
 
 type RecordedUsageView struct {
-	View            *AttributedUsageView `json:"view"`
-	Basis           string               `json:"basis"`
-	MissingAccounts []string             `json:"missing_accounts"`
+	View                 *AttributedUsageView        `json:"view"`
+	Basis                string                      `json:"basis"`
+	MissingAccounts      []string                    `json:"missing_accounts"`
+	Selection            string                      `json:"selection,omitempty"`
+	ParticipantBreakdown *[]RecordedParticipantUsage `json:"participant_breakdown,omitempty"`
+}
+
+type RecordedParticipantUsage struct {
+	ParticipantID string        `json:"participant_id"`
+	Summary       UsageSummary  `json:"summary"`
+	Buckets       []UsageBucket `json:"buckets,omitempty"`
 }
 
 type recordedCapture struct {
@@ -38,7 +49,10 @@ func (s *Service) GetRecordedUsage(ctx context.Context, token string, input Reco
 	if !rangeValid || !cursorValid || len(input.AccountIDs) < 1 || len(input.AccountIDs) > 20 ||
 		input.Limit < 0 || input.Limit > 100 || input.Limit == 0 && input.After != "0" || input.Grain != "day" && input.Grain != "month" ||
 		input.ParticipantID != "" && !managedID(input.ParticipantID) || input.Model != "" && !safeText(input.Model, 512, "") ||
-		input.APIKeyID != "" && !validRevision(input.APIKeyID) || input.After != "0" && input.Basis == "" {
+		input.APIKeyID != "" && !validRevision(input.APIKeyID) || input.After != "0" && input.Basis == "" ||
+		input.ParticipantBreakdown != "" && input.ParticipantBreakdown != "summary" && input.ParticipantBreakdown != "day" ||
+		input.ParticipantBreakdown == "day" && (input.Grain != "day" || end.Sub(start) > 16*24*time.Hour) ||
+		input.FallbackLatest && (input.Limit != 0 || input.Grain != "day" || input.ParticipantID != "" || input.Model != "" || input.APIKeyID != "" || input.ParticipantBreakdown == "day" || input.Basis != "") {
 		return out, auth.ErrInput
 	}
 	if input.Basis != "" {
@@ -82,9 +96,37 @@ func (s *Service) GetRecordedUsage(ctx context.Context, token string, input Reco
 	if err != nil {
 		return out, err
 	}
-	selections, missing, incomplete, err := recordedUsageSelections(ctx, tx, access, config, input.AccountIDs, start, end)
+	legacy, err := latestRecordedCaptures(ctx, tx, access, input.AccountIDs)
 	if err != nil {
 		return out, err
+	}
+	selections, missing, incomplete, err := recordedUsageSelections(ctx, tx, access, config, input.AccountIDs, start, end, legacy)
+	if err != nil {
+		return out, err
+	}
+	var legacyLimitations []string
+	if len(selections) == 0 && input.FallbackLatest && len(legacy) > 0 {
+		out.Selection = "latest"
+		for _, account := range input.AccountIDs {
+			item, ok := legacy[account]
+			if !ok {
+				continue
+			}
+			capture := item.capture
+			if len(selections) == 0 {
+				start, end = capture.StartAt, capture.EndAt
+			} else if !start.Equal(capture.StartAt) || !end.Equal(capture.EndAt) {
+				out.Selection, selections = "choose_window", nil
+				break
+			}
+			selections = append(selections, UsageSelection{ID: item.id, AccountID: account, StartAt: start, EndAt: end, CapturedAt: capture.CapturedAt})
+			legacyLimitations = appendCaptureLimitations(legacyLimitations, capture)
+		}
+		if out.Selection == "latest" {
+			incomplete = false
+			missing = slices.DeleteFunc(missing, func(id string) bool { _, ok := legacy[id]; return ok })
+			sortRecordedSelections(selections)
+		}
 	}
 	out.MissingAccounts = missing
 	basis, err := recordedUsageBasis(input, config.Revision, access.User.Revision, settings.Revision, selections, missing, incomplete)
@@ -94,6 +136,10 @@ func (s *Service) GetRecordedUsage(ctx context.Context, token string, input Reco
 	out.Basis = basis
 	if input.Basis != "" && input.Basis != basis {
 		return out, auth.ErrConflict
+	}
+	if input.ParticipantBreakdown != "" {
+		empty := []RecordedParticipantUsage{}
+		out.ParticipantBreakdown = &empty
 	}
 	if len(selections) > 0 {
 		view := AttributedUsageView{
@@ -107,6 +153,11 @@ func (s *Service) GetRecordedUsage(ctx context.Context, token string, input Reco
 		}
 		if incomplete {
 			view.Limitations = append(view.Limitations, "DAILY_COVERAGE_INCOMPLETE")
+		}
+		for _, reason := range legacyLimitations {
+			if !slices.Contains(view.Limitations, reason) {
+				view.Limitations = append(view.Limitations, reason)
+			}
 		}
 		ids := make([]int64, 0, len(selections))
 		windows := make(map[string][]UsageSelection, len(selections))
@@ -130,11 +181,16 @@ func (s *Service) GetRecordedUsage(ctx context.Context, token string, input Reco
 			}
 			view.NewestCaptureAt = maxTime(view.NewestCaptureAt, item.CapturedAt)
 		}
-		view, err = readAttributedUsageFacts(ctx, tx, access, input.AttributedUsageQuery, ids, location, view, windows)
+		query := input.AttributedUsageQuery
+		query.participantBreakdown = input.ParticipantBreakdown
+		view, err = readAttributedUsageFacts(ctx, tx, access, query, ids, location, view, windows)
 		if err != nil {
 			return out, err
 		}
 		out.View = &view
+		if out.ParticipantBreakdown != nil && len(view.participantUsage) > 0 {
+			out.ParticipantBreakdown = &view.participantUsage
+		}
 	}
 	if _, err = s.auth.AuthorizeRead(ctx, tx, token, "usage"); err == nil {
 		err = tx.Commit(ctx)
@@ -153,7 +209,7 @@ func recordedUsageBasis(input RecordedUsageQuery, connection, authority, setting
 }
 
 func recordedUsageSelections(ctx context.Context, tx pgx.Tx, access auth.Access, config storedConfig,
-	accounts []string, start, end time.Time) ([]UsageSelection, []string, bool, error) {
+	accounts []string, start, end time.Time, legacy map[string]recordedCapture) ([]UsageSelection, []string, bool, error) {
 	first, last := start.Truncate(24*time.Hour), end.Add(-time.Nanosecond).Truncate(24*time.Hour)
 	daily := map[string]map[string]recordedCapture{}
 	if config.SourceID != nil {
@@ -188,30 +244,6 @@ func recordedUsageSelections(ctx context.Context, tx pgx.Tx, access auth.Access,
 			return nil, nil, false, err
 		}
 	}
-	scope, args, err := scopedCaptureSQL(access, 2)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (c.account_id) c.id::text,c.snapshot
-		FROM usage_captures c WHERE c.account_id=ANY($1) AND c.collection_day IS NULL AND NOT c.staging AND `+scope+
-		` ORDER BY c.account_id,c.captured_at DESC,c.id DESC`, append([]any{accounts}, args...)...)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	legacy := map[string]recordedCapture{}
-	for rows.Next() {
-		var item recordedCapture
-		if err = rows.Scan(&item.id, &item.capture); err != nil {
-			rows.Close()
-			return nil, nil, false, err
-		}
-		legacy[item.capture.AccountID] = item
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, nil, false, err
-	}
 	selections, missing := []UsageSelection{}, []string{}
 	incomplete := false
 	for _, account := range accounts {
@@ -240,6 +272,11 @@ func recordedUsageSelections(ctx context.Context, tx pgx.Tx, access auth.Access,
 			missing = append(missing, account)
 		}
 	}
+	sortRecordedSelections(selections)
+	return selections, missing, incomplete, nil
+}
+
+func sortRecordedSelections(selections []UsageSelection) {
 	sort.Slice(selections, func(i, j int) bool {
 		a, b := selections[i], selections[j]
 		if a.ID == b.ID {
@@ -247,5 +284,37 @@ func recordedUsageSelections(ctx context.Context, tx pgx.Tx, access auth.Access,
 		}
 		return len(a.ID) < len(b.ID) || len(a.ID) == len(b.ID) && a.ID < b.ID
 	})
-	return selections, missing, incomplete, nil
+}
+
+func latestRecordedCaptures(ctx context.Context, tx pgx.Tx, access auth.Access, accounts []string) (map[string]recordedCapture, error) {
+	scope, args, err := visibleCaptureSQL(access, 2)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `SELECT account.id, latest.id, latest.snapshot
+		FROM unnest($1::text[]) AS account(id) CROSS JOIN LATERAL (
+			SELECT c.id,c.snapshot FROM usage_captures c WHERE c.account_id=account.id AND `+scope+`
+			ORDER BY c.captured_at DESC FETCH FIRST 1 ROW WITH TIES
+		) latest`, append([]any{accounts}, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[string]recordedCapture, len(accounts))
+	for rows.Next() {
+		var account string
+		var id int64
+		var item recordedCapture
+		if err := rows.Scan(&account, &id, &item.capture); err != nil {
+			return nil, err
+		}
+		item.id = strconv.FormatInt(id, 10)
+		previous, found := result[account]
+		previousID, _ := strconv.ParseInt(previous.id, 10, 64)
+		// Snapshot timestamps preserve the native precision within each PostgreSQL timestamp.
+		if !found || item.capture.CapturedAt.After(previous.capture.CapturedAt) || item.capture.CapturedAt.Equal(previous.capture.CapturedAt) && id > previousID {
+			result[account] = item
+		}
+	}
+	return result, rows.Err()
 }

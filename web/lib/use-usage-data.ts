@@ -9,7 +9,7 @@ import { RecordedSelectionError } from "@/lib/pools-data";
 import { usageWindow, UsageReadError, type UsageWindow } from "@/lib/usage-data";
 import { readRecordedUsagePage, type RecordedUsagePage, type UsageCursor } from "@/lib/recorded-usage-page";
 import type { useScope } from "@/lib/scope";
-import { useApp } from "@/lib/store";
+import { useApp, useFocusRefresh } from "@/lib/store";
 
 export function useUsageData(scope: ReturnType<typeof useScope>, days: 7 | 14, account: string) {
   const { auth, isAdmin, refreshSession, timezone, settingsRevision, refreshSettings } = useApp();
@@ -23,11 +23,7 @@ export function useUsageData(scope: ReturnType<typeof useScope>, days: 7 | 14, a
   const reload = useCallback(() => setRefresh(value => value + 1), []);
   const [page, setPage] = useState<(UsageCursor & { owner: string; account: string; days: number; refresh: number; window: UsageWindow; accounts: typeof accounts }) | null>(null);
   const [state, setState] = useState<{ owner: string; accounts: typeof accounts; days: number; account: string; refresh: number; data: RecordedUsagePage | null; window: UsageWindow | null; ready: boolean; error: string | null }>({ owner: "", accounts: [], days, account, refresh, data: null, window: null, ready: false, error: null });
-  useEffect(() => {
-    const focus = () => { if (document.visibilityState === "visible") setRefresh(value => value + 1); };
-    window.addEventListener("focus", focus);
-    return () => window.removeEventListener("focus", focus);
-  }, []);
+  useFocusRefresh(() => setRefresh(value => value + 1));
   useEffect(() => {
     let alive = true;
     const cursor = page && page.owner === owner && page.account === account && page.days === days && page.refresh === refresh && page.accounts === accounts ? page : null;
@@ -40,7 +36,7 @@ export function useUsageData(scope: ReturnType<typeof useScope>, days: 7 | 14, a
         if (account !== "all" && !accounts.some(item => item.id === account)) throw new RecordedSelectionError(uiCopy.chooseAccount);
         const client = createParticipantsClient(globalThis.window.location.origin), signal = abort.signal;
         const data = await readRecordedUsagePage(client.recorded, account === "all" ? accounts : accounts.filter(item => item.id === account),
-          window, { timezone, revision: settingsRevision, authority: authorityRevision }, "", cursor, signal);
+          window, { timezone, revision: settingsRevision, authority: authorityRevision }, "", cursor, signal, { breakdown: "day" });
         if (alive) setState({ ...base, data, ready: true, error: null });
       } catch (error) {
         if (!alive) return;

@@ -71,25 +71,26 @@ test("usage trend stays empty without any reported participant costs", () => {
   assert.equal(usageTrend(window, [[], unknown]), null);
 });
 
-test("recorded usage requests only the detail page and keeps collection changes local", async () => {
+test("recorded usage returns detail and participant trend in one read and rejects a changed page basis", async () => {
   const requested: number[] = [];
   const original = historyView(0);
   const basis = "a".repeat(64);
-  let captureChanged = false;
+  let basisChanged = false;
   const read: Parameters<typeof readRecordedUsagePage>[0] = async input => {
     requested.push(input.limit);
-    if (input.limit > 0) return { view: original, basis, missing_accounts: [] };
-    const history = original.history!;
-    const selections = captureChanged ? history.selections.map(item => ({ ...item, captured_at: "2026-11-03T00:00:01Z" })) : history.selections;
-    return { view: { ...original, history: { ...history, selections }, records: [], next_after: null }, basis, missing_accounts: [] };
+    assert.equal(input.participant_breakdown, "day");
+    return { view: original, basis: basisChanged ? "b".repeat(64) : basis, missing_accounts: [],
+      participant_breakdown: [{ participant_id: id(3), summary: original.summary, buckets: original.buckets }] };
   };
   const signal = new AbortController().signal;
-  const readPage = () => readRecordedUsagePage(read, accounts, window, { ...settings, authority: "7" }, "", null, signal);
+  const readPage = (cursor: { after: string; basis: string } | null = null) => readRecordedUsagePage(read,
+    accounts, window, { ...settings, authority: "7" }, "", cursor, signal, { breakdown: "day" });
   const page = await readPage();
   assert.equal(page.records.length, 1);
-  assert.deepEqual(requested, [100, 0]);
-  captureChanged = true;
-  await assert.rejects(readPage(), RecordedSelectionError);
+  assert.deepEqual(page.byParticipant[id(3)].buckets, original.buckets);
+  assert.deepEqual(requested, [100]);
+  basisChanged = true;
+  await assert.rejects(readPage({ after: "1.2", basis }), /pagination basis changed/);
 });
 
 test("saved-zone windows and trends follow civil days across DST and missing midnights", () => {

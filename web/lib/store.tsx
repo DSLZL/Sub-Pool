@@ -4,12 +4,17 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { usePathname } from "next/navigation";
 import { createAuthClient, createConnectionClient, createUsersClient, observePasswordChangeRequired } from "@sub-pool/contracts/client";
 import type { Session } from "@sub-pool/contracts/auth";
+import type { SystemSettings } from "@sub-pool/contracts/connection";
 import { initialAuth, SessionController, type AuthSnapshot } from "@/lib/session";
 import { useHelpData } from "@/lib/use-help-data";
 import { usageCalendar } from "@sub-pool/contracts/participants";
 
 export type Role = Session["user"]["role"];
 export type Toast = { id: number; tone: "ok" | "bad" | "warn" | "info" | "unk"; title: string; body?: string };
+
+type LocalRead = "settings" | "accounts" | "participants" | "connection" | "write-grants";
+type ReadEntry = { epoch: number; abort: AbortController; storedAt: number | null; result: Promise<unknown> };
+const focusInterval = 30_000;
 
 type AppState = {
   role: Role;
@@ -25,6 +30,10 @@ type AppState = {
   settingsRevision: string | null;
   settingsSavedAt: string | null;
   refreshSettings: () => Promise<void>;
+  readSettings: (force?: boolean) => Promise<SystemSettings>;
+  readLocal: <T>(key: LocalRead, read: (signal: AbortSignal) => Promise<T>, force?: boolean) => Promise<T>;
+  invalidateLocal: (key: LocalRead) => void;
+  focusRevision: number;
   theme: "light" | "dark";
   toggleTheme: () => void;
   toasts: Toast[];
@@ -49,38 +58,86 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
 function SessionAppProvider({ children }: { children: React.ReactNode }) {
   const channel = useRef<BroadcastChannel | null>(null);
-  const [controller] = useState(() => new SessionController(
+  const initialSettings = useRef<{ signal: AbortSignal; result: Promise<SystemSettings | null> } | null>(null);
+  const [controller] = useState<SessionController>(() => new SessionController(
     () => createAuthClient(window.location.origin),
-    signal => createUsersClient(window.location.origin).access({}, { signal }),
+    signal => {
+      const origin = window.location.origin;
+      if (controller.getSnapshot().epoch === initialAuth.epoch) {
+        const result = createConnectionClient(origin).settings({}, { signal }).catch(() => null);
+        initialSettings.current = { signal, result };
+      }
+      return createUsersClient(origin).access({}, { signal });
+    },
     event => {
       if (channel.current) channel.current.postMessage(event);
       else safeSet("sp.auth.invalidate", `${event}:${Date.now()}:${Math.random()}`);
     },
   ));
   const auth = useSyncExternalStore(controller.subscribe, controller.getSnapshot, () => initialAuth);
-  const help = useHelpData(auth, controller);
+  const [focusRevision, setFocusRevision] = useState(0);
+  const help = useHelpData(auth, controller, focusRevision);
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [toastState, setToasts] = useState<{ epoch: number; items: Toast[] }>({ epoch: 0, items: [] });
   const [settingsState, setSettingsState] = useState<{ epoch: number; timezone: string | null; revision: string | null; savedAt: string | null }>({ epoch: -1, timezone: null, revision: null, savedAt: null });
-  const settingsRequest = useRef({ generation: 0, abort: new AbortController() });
-  const refreshSettings = useCallback(async () => {
+  const localReads = useRef(new Map<LocalRead, ReadEntry>());
+  const invalidateLocal = useCallback((key: LocalRead) => {
+    localReads.current.get(key)?.abort.abort();
+    localReads.current.delete(key);
+  }, []);
+  const readLocal = useCallback(<T,>(key: LocalRead, read: (signal: AbortSignal) => Promise<T>, force = false): Promise<T> => {
     const before = controller.getSnapshot();
-    if (before.status !== "authenticated") return;
-    settingsRequest.current.abort.abort(); settingsRequest.current.abort = new AbortController();
-    const generation = ++settingsRequest.current.generation;
-    const matches = () => settingsRequest.current.generation === generation
-      && controller.getSnapshot().status === "authenticated" && controller.getSnapshot().epoch === before.epoch;
-    try {
-      const settings = await createConnectionClient(window.location.origin).settings({}, { signal: settingsRequest.current.abort.signal });
-      usageCalendar(settings.timezone);
-      if (matches()) setSettingsState({ epoch: before.epoch, timezone: settings.timezone, revision: settings.revision, savedAt: settings.saved_at });
-    } catch { if (matches()) setSettingsState({ epoch: before.epoch, timezone: null, revision: null, savedAt: null }); }
-  }, [controller]);
+    if (before.status !== "authenticated") return Promise.reject(new Error("Session is unavailable"));
+    const active = localReads.current.get(key);
+    if (!force && active?.epoch === before.epoch && (active.storedAt === null || Date.now() - active.storedAt < focusInterval)) {
+      return active.result as Promise<T>;
+    }
+    invalidateLocal(key);
+    const abort = new AbortController();
+    const result = Promise.resolve().then(() => read(abort.signal)).then(value => {
+      const current = controller.getSnapshot();
+      if (abort.signal.aborted || current.status !== "authenticated" || current.epoch !== before.epoch) throw new Error("Read scope changed");
+      entry.storedAt = Date.now();
+      return value;
+    }).catch(error => {
+      if (localReads.current.get(key) === entry) localReads.current.delete(key);
+      throw error;
+    });
+    const entry: ReadEntry = { epoch: before.epoch, abort, storedAt: null, result };
+    localReads.current.set(key, entry);
+    return result;
+  }, [controller, invalidateLocal]);
+
+  const readSettings = useCallback((force = false) => {
+    const epoch = controller.getSnapshot().epoch;
+    return readLocal("settings", async signal => {
+      try {
+        const pending = initialSettings.current;
+        initialSettings.current = null;
+        const preloaded = !force && epoch === initialAuth.epoch + 1 && pending && !pending.signal.aborted
+          ? await pending.result : null;
+        signal.throwIfAborted();
+        const settings = preloaded && !pending?.signal.aborted
+          ? preloaded : await createConnectionClient(window.location.origin).settings({}, { signal });
+        usageCalendar(settings.timezone);
+        if (!signal.aborted && controller.getSnapshot().epoch === epoch) {
+          setSettingsState({ epoch, timezone: settings.timezone, revision: settings.revision, savedAt: settings.saved_at });
+        }
+        return settings;
+      } catch (error) {
+        if (!signal.aborted && controller.getSnapshot().epoch === epoch) setSettingsState({ epoch, timezone: null, revision: null, savedAt: null });
+        throw error;
+      }
+    }, force);
+  }, [controller, readLocal]);
+  const refreshSettings = useCallback(async () => { await readSettings(true).catch(() => undefined); }, [readSettings]);
 
   useEffect(() => {
-    if (auth.status === "authenticated") void refreshSettings();
-    return () => { settingsRequest.current.generation++; settingsRequest.current.abort.abort(); };
-  }, [auth.status, auth.epoch, refreshSettings]);
+    if (auth.status === "authenticated") void readSettings().catch(() => undefined);
+    return () => {
+      for (const [key, entry] of localReads.current) if (entry.epoch === auth.epoch) invalidateLocal(key);
+    };
+  }, [auth.status, auth.epoch, readSettings, invalidateLocal]);
 
   useEffect(() => {
     const t = safeGet("sp.theme");
@@ -99,7 +156,18 @@ function SessionAppProvider({ children }: { children: React.ReactNode }) {
     const storage = (event: StorageEvent) => {
       if (event.key === "sp.auth.invalidate") receive(event.newValue?.split(":")[0]);
     };
-    const focus = () => { if (document.visibilityState === "visible") { void controller.refresh(); void refreshSettings(); } };
+    let lastFocus = Date.now(), alive = true;
+    const focus = () => {
+      const now = Date.now(), before = controller.getSnapshot();
+      if (document.visibilityState !== "visible" || before.busy || now - lastFocus < focusInterval) return;
+      lastFocus = now;
+      void controller.refresh().then(() => {
+        const after = controller.getSnapshot();
+        if (!alive || after.status !== "authenticated" || before.epoch !== after.epoch) return;
+        void refreshSettings();
+        setFocusRevision(revision => revision + 1);
+      });
+    };
     const activity = (event: Event) => {
       if (event.isTrusted && document.visibilityState === "visible") void controller.activity();
     };
@@ -113,6 +181,7 @@ function SessionAppProvider({ children }: { children: React.ReactNode }) {
     window.addEventListener("keydown", activity);
     void controller.refresh();
     return () => {
+      alive = false;
       stopObserving();
       controller.dispose();
       channel.current?.close(); channel.current = null;
@@ -145,14 +214,16 @@ function SessionAppProvider({ children }: { children: React.ReactNode }) {
     signOut: () => controller.logout(),
     changePassword: (current, next) => controller.changePassword(current, next),
     refreshSession,
-    timezone: settingsState.epoch === auth.epoch ? settingsState.timezone : null, refreshSettings,
+    timezone: settingsState.epoch === auth.epoch ? settingsState.timezone : null, refreshSettings, readSettings,
+    readLocal, invalidateLocal, focusRevision,
     displayTimezone: settingsState.epoch === auth.epoch ? settingsState.timezone : undefined,
     settingsRevision: settingsState.epoch === auth.epoch ? settingsState.revision : null,
     settingsSavedAt: settingsState.epoch === auth.epoch ? settingsState.savedAt : null,
     theme, toggleTheme,
     toasts: toastState.epoch === auth.epoch ? toastState.items : [], toast, dismiss,
     help,
-  }), [auth, controller, refreshSession, settingsState, refreshSettings, theme, toggleTheme, toastState, toast, dismiss, help]);
+  }), [auth, controller, refreshSession, settingsState, refreshSettings, readSettings, readLocal, invalidateLocal,
+    focusRevision, theme, toggleTheme, toastState, toast, dismiss, help]);
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 
@@ -160,4 +231,14 @@ export function useApp() {
   const value = useContext(Ctx);
   if (!value) throw new Error("useApp outside provider");
   return value;
+}
+
+export function useFocusRefresh(reload: () => void) {
+  const { focusRevision } = useApp();
+  const seen = useRef(focusRevision);
+  useEffect(() => {
+    if (seen.current === focusRevision) return;
+    seen.current = focusRevision;
+    reload();
+  }, [focusRevision, reload]);
 }

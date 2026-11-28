@@ -34,6 +34,7 @@ func TestUsageHTTPUsesStrictCurrentTrustBoundary(t *testing.T) {
 		{"POST", "captures/list", valid, "http://127.0.0.1:3000", token + "; sub_pool_dev_session=" + token, 401},
 		{"POST", "captures/list", valid, "http://127.0.0.1:3000", token, 200},
 		{"POST", "capture", `{"id":"AAAAAAAAAAAAAAAAAAAAAA","revision":"1","source_id":"AAAAAAAAAAAAAAAAAAAAAA","connection_revision":"1","start_at":"2026-11-01T00:00:00Z","end_at":"2026-12-03T00:00:00Z"}`, "http://127.0.0.1:3000", token, 400},
+		{"POST", "capture", `{}`, "http://127.0.0.1:3000", token, 404},
 	} {
 		r := httptest.NewRequest(tc.method, "/api/v1/usage/"+tc.action, strings.NewReader(tc.body))
 		r.Header.Set("Content-Type", "application/json")

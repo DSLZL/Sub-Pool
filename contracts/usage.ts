@@ -91,7 +91,6 @@ const captureInput = z.object({
   start_at: timestamp, end_at: timestamp,
 }).strict().refine(v => timeRange.safeParse({ start_at: v.start_at, end_at: v.end_at }).success);
 export const usageContract = {
-  capture: base.route({ method: "POST", path: "/api/v1/usage/capture" }).input(captureInput).output(usageOutputs.capture),
   queueDays: base.route({ method: "POST", path: "/api/v1/usage/days/queue" }).input(captureInput).output(usageOutputs.days),
   dayStatus: base.route({ method: "POST", path: "/api/v1/usage/days/status" }).input(captureInput).output(usageOutputs.days),
   captures: base.route({ method: "POST", path: "/api/v1/usage/captures/list" }).input(paging.extend({ account_id: objectID })).output(usageOutputs.captures),

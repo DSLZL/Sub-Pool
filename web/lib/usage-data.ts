@@ -23,10 +23,15 @@ export function millionTokens(value: string | null | undefined) {
 
 export function usageDayCost(buckets: AttributedUsage["buckets"], date: string, metric: "actual_cost" | "total_cost", timezone = "UTC") {
   const calendar = usageCalendar(timezone), values = buckets.filter(bucket => calendar.day(bucket.start_at) === date).map(bucket => bucket.metrics[metric]);
-  if (!values.length || values.some(value => value === null)) return null;
+  return sumUsageCost(values);
+}
+
+function sumUsageCost(values: (string | null)[] | undefined) {
+  if (!values?.length) return null;
   let sum = 0n;
   for (const value of values) {
-    const [whole, fraction = ""] = value!.split(".");
+    if (value === null) return null;
+    const [whole, fraction = ""] = value.split(".");
     sum += BigInt(whole + fraction.padEnd(36, "0"));
   }
   const digits = sum.toString().padStart(37, "0"), fraction = digits.slice(-36).replace(/0+$/, "");
@@ -36,10 +41,20 @@ export function usageDayCost(buckets: AttributedUsage["buckets"], date: string, 
 export function usageTrend(window: UsageWindow, participants: AttributedUsage["buckets"][], timezone = "UTC") {
   if (!participants.length) return null;
   const calendar = usageCalendar(timezone);
+  const costsByParticipant = participants.map(buckets => {
+    const costsByDate = new Map<string, (string | null)[]>();
+    for (const bucket of buckets) {
+      const date = calendar.day(bucket.start_at);
+      const costs = costsByDate.get(date);
+      if (costs) costs.push(bucket.metrics.actual_cost);
+      else costsByDate.set(date, [bucket.metrics.actual_cost]);
+    }
+    return costsByDate;
+  });
   const dates = [
     calendar.day(window.start_at),
     calendar.day(Date.parse(window.end_at) - 1),
-    ...participants.flatMap(buckets => buckets.map(bucket => calendar.day(bucket.start_at))),
+    ...costsByParticipant.flatMap(costs => [...costs.keys()]),
   ].sort();
   const labels: string[] = [];
   const day = new Date(`${dates[0]}T00:00:00Z`), last = dates.at(-1)!;
@@ -48,7 +63,7 @@ export function usageTrend(window: UsageWindow, participants: AttributedUsage["b
     if (calendar.day(calendar.boundary(date)) !== date) continue;
     labels.push(date);
   }
-  const values = participants.map(buckets => labels.map(date => usageDayCost(buckets, date, "actual_cost", timezone)));
+  const values = costsByParticipant.map(costs => labels.map(date => sumUsageCost(costs.get(date))));
   return values.some(series => series.some(value => value !== null)) ? { labels, values } : null;
 }
 

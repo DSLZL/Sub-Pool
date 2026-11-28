@@ -6,7 +6,7 @@ import { requestFailureText } from "./request-id";
 import { createWalletApplicationsClient, createWalletsClient } from "@sub-pool/contracts/client";
 import type { WalletView } from "@sub-pool/contracts/wallets";
 import type { WalletApplication } from "@sub-pool/contracts/wallet-applications";
-import { useApp } from "./store";
+import { useApp, useFocusRefresh } from "./store";
 import { connectionFailure } from "./connection-data";
 import { readWalletData, readWalletHistory, readWalletOperationPage, readWalletRequests, WalletReadError, walletOperation, walletRow, type WalletData, type WalletHistory, type WalletOperationFilter } from "./wallets-data";
 import { backupRequestID } from "./backup-data";
@@ -40,10 +40,9 @@ export function useWalletData(operationFilter: WalletOperationFilter | null = nu
   const reload = useCallback(() => { closeDetail(); setRefresh(value => value + 1); }, [closeDetail]);
   useEffect(() => {
     mounted.current = true;
-    const focus = () => { if (document.visibilityState === "visible") reload(); };
-    window.addEventListener("focus", focus);
-    return () => { mounted.current = false; ticket.current++; detailAbort.current.abort(); writer.current?.abort.abort(); window.removeEventListener("focus", focus); };
+    return () => { mounted.current = false; ticket.current++; detailAbort.current.abort(); writer.current?.abort.abort(); };
   }, [reload]);
+  useFocusRefresh(reload);
   useEffect(() => {
     writer.current?.abort.abort(); writer.current = null; uncertain.current = [];
     setMutation({ owner, action: null, error: null, notice: null });

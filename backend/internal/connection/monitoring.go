@@ -369,8 +369,12 @@ func (s *Service) GetAccountObservation(ctx context.Context, token, id string) (
 	if err != nil {
 		return AccountObservation{}, err
 	}
-	now := time.Now().UTC()
-	view := AccountObservation{AccountID: id, RequestedMode: a.SourceMode, Snapshot: h.Snapshot, LatestAttempt: h.Job, Freshness: "missing", NextScheduledAt: s.nextCollection(now, policy, a, c, h)}
+	view := s.accountObservation(time.Now().UTC(), policy, a, c, h)
+	return view, s.finishAccountRead(ctx, tx, token)
+}
+
+func (s *Service) accountObservation(now time.Time, policy MonitoringConfig, a storedAccount, c storedConfig, h collectionHistory) AccountObservation {
+	view := AccountObservation{AccountID: a.ID, RequestedMode: a.SourceMode, Snapshot: h.Snapshot, LatestAttempt: h.Job, Freshness: "missing", NextScheduledAt: s.nextCollection(now, policy, a, c, h)}
 	if h.Snapshot != nil {
 		switch {
 		case !a.SourceCurrent || h.Snapshot.SourceID != a.SourceID:
@@ -398,8 +402,7 @@ func (s *Service) GetAccountObservation(ctx context.Context, token, id string) (
 		}
 	}
 	view.StaleWarning = policy.StaleWarningsEnabled && (view.Freshness == "missing" || view.Freshness == "unknown" || view.Freshness == "future" || view.Freshness == "stale")
-	err = s.finishAccountRead(ctx, tx, token)
-	return view, err
+	return view
 }
 
 type MonitoringStatus struct {

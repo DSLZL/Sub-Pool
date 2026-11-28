@@ -42,8 +42,16 @@ type Participant struct {
 }
 
 type ParticipantPage struct {
-	Participants []Participant `json:"participants"`
-	NextAfter    *string       `json:"next_after"`
+	Participants []Participant           `json:"participants"`
+	NextAfter    *string                 `json:"next_after"`
+	PoolShares   *[]ParticipantPoolShare `json:"pool_shares,omitempty"`
+}
+
+type ParticipantPoolShare struct {
+	ParticipantID string `json:"participant_id"`
+	PoolID        string `json:"pool_id"`
+	PoolName      string `json:"pool_name"`
+	Percent       string `json:"share_percent"`
 }
 
 type ParticipantInput struct {
@@ -68,13 +76,19 @@ type ParticipantMutation struct {
 }
 
 type UserCandidates struct {
-	SourceID           string       `json:"source_id"`
-	ConnectionRevision string       `json:"connection_revision"`
-	Page               int          `json:"page"`
-	NextPage           *int         `json:"next_page"`
-	Total              *string      `json:"total"`
-	Users              []NativeUser `json:"users"`
-	Read               Check        `json:"read"`
+	SourceID           string                            `json:"source_id"`
+	ConnectionRevision string                            `json:"connection_revision"`
+	Page               int                               `json:"page"`
+	NextPage           *int                              `json:"next_page"`
+	Total              *string                           `json:"total"`
+	Users              []NativeUser                      `json:"users"`
+	Read               Check                             `json:"read"`
+	BindingOwners      *map[string]CandidateBindingOwner `json:"binding_owners,omitempty"`
+}
+
+type CandidateBindingOwner struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 func (s *Service) DiscoverUsers(ctx context.Context, token string, input DiscoverInput) (UserCandidates, error) {
@@ -140,6 +154,35 @@ func (s *Service) DiscoverUsers(ctx context.Context, token string, input Discove
 	if current.SourceID == nil || *current.SourceID != input.SourceID || current.Revision != input.Revision {
 		return UserCandidates{}, auth.ErrConflict
 	}
+	if input.includeBindingOwners {
+		owners := make(map[string]CandidateBindingOwner)
+		if len(result.Users) > 0 {
+			ids := make([]string, 0, len(result.Users))
+			for _, user := range result.Users {
+				ids = append(ids, user.UpstreamID)
+			}
+			rows, err := tx.Query(ctx, `SELECT b.upstream_user_id::text,p.id,p.name FROM participant_bindings b
+				JOIN participants p ON p.id=b.participant_id
+				WHERE b.source_id=$1 AND b.upstream_user_id=ANY($2::text[]::bigint[])
+				AND b.ended_at IS NULL AND p.deleted_at IS NULL`, input.SourceID, ids)
+			if err != nil {
+				return UserCandidates{}, err
+			}
+			for rows.Next() {
+				var id string
+				var owner CandidateBindingOwner
+				if err = rows.Scan(&id, &owner.ID, &owner.Name); err != nil {
+					rows.Close()
+					return UserCandidates{}, err
+				}
+				owners[id] = owner
+			}
+			if err = rows.Err(); err != nil {
+				return UserCandidates{}, err
+			}
+		}
+		result.BindingOwners = &owners
+	}
 	outcome := "succeeded"
 	if result.Read.State != "available" {
 		outcome = "failed"
@@ -197,6 +240,10 @@ func readParticipant(ctx context.Context, tx pgx.Tx, id string, c storedConfig, 
 }
 
 func (s *Service) ListParticipants(ctx context.Context, token, after, search string, limit int) (ParticipantPage, error) {
+	return s.listParticipants(ctx, token, after, search, limit, false)
+}
+
+func (s *Service) listParticipants(ctx context.Context, token, after, search string, limit int, withPoolShares bool) (ParticipantPage, error) {
 	if after != "" && !managedID(after) || limit < 1 || limit > 100 || len(search) > 256 || !utf8.ValidString(search) || strings.ContainsFunc(search, unicode.IsControl) {
 		return ParticipantPage{}, auth.ErrInput
 	}
@@ -242,6 +289,13 @@ func (s *Service) ListParticipants(ctx context.Context, token, after, search str
 		result.Participants = result.Participants[:limit]
 		result.NextAfter = &result.Participants[limit-1].ID
 	}
+	if withPoolShares {
+		shares, err := participantPoolShares(ctx, tx, access, result.Participants)
+		if err != nil {
+			return ParticipantPage{}, err
+		}
+		result.PoolShares = &shares
+	}
 	if _, err = s.auth.AuthorizeRead(ctx, tx, token, "pools"); err == nil {
 		err = tx.Commit(ctx)
 	}
@@ -249,6 +303,42 @@ func (s *Service) ListParticipants(ctx context.Context, token, after, search str
 		return ParticipantPage{}, err
 	}
 	return result, nil
+}
+
+func participantPoolShares(ctx context.Context, tx pgx.Tx, access auth.Access, participants []Participant) ([]ParticipantPoolShare, error) {
+	shares := []ParticipantPoolShare{}
+	if len(participants) == 0 {
+		return shares, nil
+	}
+	ids := make([]string, len(participants))
+	for i, p := range participants {
+		ids[i] = p.ID
+	}
+	visible, args, err := poolVisibility(access, 2)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `SELECT m.participant_id,p.id,c.name,m.share_units`+poolSummaryJoin+`
+		JOIN pool_contract_participants m ON m.contract_id=c.id
+		WHERE c.revision=p.revision AND m.participant_id=ANY($1::text[]) AND `+visible+`
+		ORDER BY p.id,m.participant_id LIMIT 10001`, append([]any{ids}, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var item ParticipantPoolShare
+		var units int64
+		if err := rows.Scan(&item.ParticipantID, &item.PoolID, &item.PoolName, &units); err != nil {
+			return nil, err
+		}
+		item.Percent = sharePercent(units)
+		shares = append(shares, item)
+	}
+	if len(shares) > 10000 {
+		return nil, auth.ErrConflict
+	}
+	return shares, rows.Err()
 }
 
 func (s *Service) GetParticipant(ctx context.Context, token, id string) (Participant, error) {

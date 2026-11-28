@@ -243,13 +243,14 @@ func TestRestoreArchivesBeforeBackgroundMonitoring(t *testing.T) {
 	t.Run("040", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 40) })
 	t.Run("041", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 41) })
 	t.Run("042", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 42) })
+	t.Run("044", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 44) })
 }
 
 func dropReadProjectionsForTest(t *testing.T, tx pgx.Tx) {
 	t.Helper()
 	if _, err := tx.Exec(context.Background(), `DROP TABLE usage_fact_projections,usage_projection_progress,
 		weekly_observation_checkpoints,weekly_observation_projections;
-		DELETE FROM schema_migrations WHERE name IN ('migrations/043_usage_fact_projection.sql','migrations/044_weekly_observation_projection.sql')`); err != nil {
+		DELETE FROM schema_migrations WHERE name IN ('migrations/043_usage_fact_projection.sql','migrations/044_weekly_observation_projection.sql','migrations/045_usage_segment_summary.sql')`); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -282,11 +283,20 @@ func testRestorePreviousWorkerCatalog(t *testing.T, migration int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous, err := schemaBeforeReadProjections(current)
+	previous, err := schemaBeforeUsageSegments(current)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dropReadProjectionsForTest(t, tx)
+	if migration < 44 {
+		previous, err = schemaBeforeReadProjections(previous)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dropReadProjectionsForTest(t, tx)
+	} else if _, err = tx.Exec(ctx, `ALTER TABLE usage_projection_progress DROP COLUMN segment_summary;
+		DELETE FROM schema_migrations WHERE name='migrations/045_usage_segment_summary.sql'`); err != nil {
+		t.Fatal(err)
+	}
 	if migration < 42 {
 		previous, err = schemaBeforeBackgroundWorkers(previous)
 		if err != nil {

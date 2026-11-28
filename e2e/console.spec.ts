@@ -1,6 +1,7 @@
 import { join } from "node:path";
-import { expect, test, type APIResponse, type Page, type Response } from "@playwright/test";
+import { expect, test, type APIResponse, type Page, type Request, type Response } from "@playwright/test";
 import type { MonitoringBackground } from "../contracts/monitoring";
+import { participantsOutputs } from "../contracts/participants";
 import { fixtureBearer, fixtureKey, startServices } from "./services";
 
 const account = "Browser account";
@@ -147,6 +148,105 @@ function watchErrors(target: Page, errors: string[], restoring = () => false) {
   });
   target.on("pageerror", error => errors.push(target.url() + " " + error.message));
 }
+
+test("recorded usage reaches the browser within budget at production fixture size", async ({ page }, info) => {
+  test.skip(process.env.SUB_POOL_E2E_PERFORMANCE !== "1", "requires the seven million fact fixture");
+  test.setTimeout(15 * 60_000);
+  await firstLogin(page);
+  const session = (await page.context().cookies(app.origin)).find(cookie => cookie.name === "sub_pool_dev_session");
+  expect(session).toBeDefined();
+  if (!session) throw new Error("Missing isolated Playwright session");
+
+  const day = new Date(Date.now() - 2 * 86_400_000).toISOString().slice(0, 10);
+  await app.seedRecordedUsage(session.value, day);
+  await page.clock.setFixedTime(new Date(`${day}T00:15:00Z`));
+
+  const samples: { label: string; ready_ms: number; requests: number; request_ms: number; go_ms: number | null; bytes: number; decode_ms: number; validate_ms: number; encode_ms: number }[] = [];
+  const detailSamples: { label: string; ready_ms: number; requests: number }[] = [];
+  const recorded = "/api/v1/participants/usage/recorded";
+  const requests: Request[] = [];
+  const collect = (request: Request) => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/api/v1/participants/usage/") || path.startsWith("/api/v1/usage/")) requests.push(request);
+  };
+  const waitRecorded = () => page.waitForResponse(value => value.url().endsWith(recorded) && value.request().method() === "POST");
+  const getUsage = async (label: string, action: () => Promise<unknown>) => {
+    const before = requests.length;
+    const response = waitRecorded();
+    const started = performance.now();
+    const [read] = await Promise.all([response, action()]);
+    expect(read.status(), read.ok() ? label : `${label} ${await read.text()}`).toBe(200);
+    await page.getByText("6899980", { exact: true }).waitFor({ state: "visible" });
+    await page.getByRole("img", { name: "趋势图" }).waitFor({ state: "visible" });
+    const ready = performance.now() - started;
+    const body = await read.text();
+    const beforeDecode = performance.now(), payload: unknown = JSON.parse(body), afterDecode = performance.now();
+    const result = participantsOutputs.recorded.parse(payload), afterValidate = performance.now();
+    const bytes = Buffer.byteLength(JSON.stringify(result)), afterEncode = performance.now();
+    expect(result.view?.summary.request_count).toBe("6899980");
+    expect(result.view?.records).toHaveLength(100);
+    expect(result.participant_breakdown).toHaveLength(50);
+    const timing = read.request().timing();
+    const id = read.headers()["x-request-id"];
+    const goLine = id && app.logs().split("\n").findLast(line => line.includes('"msg":"http request"') && line.includes(`"request_id":"${id}"`));
+    const goDuration = goLine ? /"duration_ms":(\d+)/.exec(goLine)?.[1] : undefined;
+    samples.push({ label, ready_ms: Math.round(ready), requests: requests.length - before, request_ms: timing.responseEnd,
+      go_ms: goDuration === undefined ? null : Number(goDuration), bytes,
+      decode_ms: afterDecode - beforeDecode, validate_ms: afterValidate - afterDecode, encode_ms: afterEncode - afterValidate });
+    return result;
+  };
+  page.on("request", collect);
+  try {
+    await getUsage("UTC default 14 days", () => page.goto(app.origin + "/console/usage", { waitUntil: "domcontentloaded" }));
+    await getUsage("UTC 7 days", () => page.getByText("7 天", { exact: true }).click());
+    await getUsage("UTC 14 days", () => page.getByText("14 天", { exact: true }).click());
+    const settings = await json<{ revision: string }>(await page.request.get(app.origin + "/api/v1/settings"));
+    await json(await page.request.post(app.origin + "/api/v1/settings/update", {
+      headers: { Origin: app.origin }, data: { revision: settings.revision, timezone: "Asia/Taipei" },
+    }));
+    await getUsage("Asia/Taipei default 14 days", () => page.reload({ waitUntil: "domcontentloaded" }));
+    const first = await getUsage("Asia/Taipei 7 days", () => page.getByText("7 天", { exact: true }).click());
+    const firstView = first.view;
+    if (!firstView?.next_after || !firstView.records[0]) throw new Error("Missing first detail page or cursor");
+    const detailRows = page.getByRole("main").locator("tbody time");
+    const factTitle = (id: string) => new RegExp(`日志 #${id}(?: · |$)`);
+    const firstTitle = factTitle(firstView.records[0].fact.id);
+
+    const beforeTab = requests.length, tabStarted = performance.now();
+    await tab(page, "费用明细").click();
+    await expect(detailRows).toHaveCount(100);
+    await expect(detailRows.first()).toBeVisible();
+    await expect(detailRows.first()).toHaveAttribute("title", firstTitle);
+    detailSamples.push({ label: "detail tab", ready_ms: Math.round(performance.now() - tabStarted), requests: requests.length - beforeTab });
+
+    const beforePage = requests.length, response = waitRecorded(), pageStarted = performance.now();
+    const [read] = await Promise.all([response, button(page, "下一页").click()]);
+    await expect(detailRows.first()).not.toHaveAttribute("title", firstTitle);
+    await expect(detailRows).toHaveCount(100);
+    await expect(detailRows.first()).toBeVisible();
+    detailSamples.push({ label: "detail continuation", ready_ms: Math.round(performance.now() - pageStarted), requests: requests.length - beforePage });
+
+    const second = participantsOutputs.recorded.parse(await json<unknown>(read));
+    const secondFact = second.view?.records[0];
+    if (!secondFact) throw new Error("Missing second detail page");
+    await expect(detailRows.first()).toHaveAttribute("title", factTitle(secondFact.fact.id));
+    expect(read.request().postDataJSON()).toMatchObject({ after: firstView.next_after, basis: first.basis });
+    expect(second.basis).toBe(first.basis);
+    expect(second.view?.summary).toEqual(firstView.summary);
+    const firstKeys = new Set(firstView.records.map(row => `${row.capture_id}.${row.fact.id}`));
+    expect(second.view?.records.some(row => firstKeys.has(`${row.capture_id}.${row.fact.id}`))).toBe(false);
+    expect(detailSamples.map(sample => sample.requests)).toEqual([0, 1]);
+  } finally {
+    page.off("request", collect);
+    await info.attach("recorded usage timings", { body: JSON.stringify(samples, null, 2), contentType: "application/json" });
+    await info.attach("recorded usage detail timings", { body: JSON.stringify(detailSamples, null, 2), contentType: "application/json" });
+  }
+  for (const sample of samples) {
+    expect(sample.requests, sample.label).toBeGreaterThanOrEqual(1);
+    expect(sample.requests, sample.label).toBeLessThanOrEqual(2);
+    expect(sample.ready_ms, sample.label).toBeLessThanOrEqual(1000);
+  }
+});
 
 test("setup, usage, attribution, wallets, access and console navigation", async ({ page, browser }) => {
   const errors: string[] = [];
@@ -744,7 +844,12 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
         await route.fulfill({ response });
       }, { times: 1 });
       try {
-        await reader.evaluate(() => window.dispatchEvent(new Event("focus")));
+        await reader.evaluate(() => {
+          const now = Date.now;
+          Date.now = () => now() + 31_000;
+          try { window.dispatchEvent(new Event("focus")); }
+          finally { Date.now = now; }
+        });
         await expect.poll(() => received).toBe(200);
         await open("/console/users");
         await row(page, ordinary).getByRole("button", { name: "编辑", exact: true }).click();
@@ -976,6 +1081,84 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
       }, "W".repeat(40));
       expect(layout).toMatchObject({ twoColumns: true, wrapped: true, fits: true });
       expect(layout.documentWidth).toBeLessThanOrEqual(390);
+    });
+
+    await test.step("P8–P9 overview, usage and connection load within the request budgets", async () => {
+      const calls: string[] = [];
+      const track = (request: Request) => {
+        const url = new URL(request.url());
+        if (url.origin === app.origin && (url.pathname.startsWith("/api/v1/") || url.pathname === "/health")) calls.push(url.pathname);
+      };
+      const recorded = "/api/v1/participants/usage/recorded";
+      const overview = "/api/v1/console/overview";
+      const wait = (path: string) => page.waitForResponse(response => response.url() === app.origin + path && response.ok());
+      const stats: Record<string, { paths: string[]; elapsed_ms: number }> = {};
+      page.on("request", track);
+      try {
+        let started = performance.now();
+        const allowAccess = Promise.withResolvers<void>();
+        const accessURL = app.origin + "/api/v1/access";
+        await page.route(accessURL, async route => {
+          await allowAccess.promise;
+          await route.continue();
+        });
+        try {
+          await Promise.all([
+            wait(overview), wait(recorded), open("/console"),
+            wait("/api/v1/settings").then(() => {
+              expect(calls).not.toContain(overview);
+              allowAccess.resolve();
+            }),
+          ]);
+        } finally {
+          allowAccess.resolve();
+          await page.unroute(accessURL);
+        }
+        await expect(page.getByText(/读取于/)).toBeVisible();
+        await expect(page.getByText("确认读数", { exact: true })).toBeVisible();
+        stats.overview = { paths: calls.slice(), elapsed_ms: performance.now() - started };
+        expect(stats.overview.paths).toContain(overview);
+        expect(stats.overview.paths.length).toBeLessThanOrEqual(8);
+
+        const focus = () => page.evaluate(() => {
+          const now = Date.now;
+          Date.now = () => now() + 31_000;
+          try {
+            window.dispatchEvent(new Event("focus"));
+            document.dispatchEvent(new Event("visibilitychange"));
+            window.dispatchEvent(new Event("focus"));
+          } finally { Date.now = now; }
+        });
+        calls.length = 0;
+        started = performance.now();
+        await Promise.all([wait(overview), wait(recorded), focus()]);
+        await focus();
+        await page.waitForTimeout(150);
+        stats.focus = { paths: calls.slice(), elapsed_ms: performance.now() - started };
+        expect(calls.filter(path => path === overview)).toHaveLength(1);
+        expect(calls.filter(path => path === "/api/v1/auth/session")).toHaveLength(1);
+
+        calls.length = 0;
+        started = performance.now();
+        await Promise.all([wait(recorded), open("/console/usage")]);
+        await expect(page.getByText("用量与费用", { exact: true }).last()).toBeVisible();
+        stats.usage = { paths: calls.slice(), elapsed_ms: performance.now() - started };
+        expect(calls.filter(path => path.startsWith("/api/v1/participants/usage/") || path.startsWith("/api/v1/usage/"))).toEqual([recorded]);
+
+        calls.length = 0;
+        started = performance.now();
+        await Promise.all([
+          wait("/api/v1/settings"), wait("/api/v1/connection"), wait("/api/v1/connection/write-grants"), open("/console/connection"),
+        ]);
+        await expect(page.getByRole("heading", { name: "连接与采集" })).toBeVisible();
+        stats.connection = { paths: calls.slice(), elapsed_ms: performance.now() - started };
+        for (const path of ["/api/v1/settings", "/api/v1/connection", "/api/v1/connection/write-grants"]) {
+          expect(calls.filter(value => value === path), path).toHaveLength(1);
+        }
+      } finally {
+        page.off("request", track);
+        await test.info().attach("console request budgets", { body: JSON.stringify(stats, null, 2), contentType: "application/json" });
+      }
     });
 
     await test.step("F-13 console tables share the saved zone, compact text and exact timestamp", async () => {

@@ -10,7 +10,7 @@ import { connectionFailure } from "@/lib/connection-data";
 import { readEstimateSummaries } from "@/lib/estimates-data";
 import type { NativeWeeklyCurrent } from "@sub-pool/contracts/estimates";
 import type { useScope } from "@/lib/scope";
-import { useApp } from "@/lib/store";
+import { useApp, useFocusRefresh } from "@/lib/store";
 import { UsageReadError, type UsageWindow } from "./usage-data";
 import { readCurrentKeyUsage, readDailyObservationHistory } from "./usage-account-data";
 import { verifyRecordedUsageWindow } from "./recorded-usage-page";
@@ -31,11 +31,7 @@ export function useUsageAccount(scope: ReturnType<typeof useScope>, account: str
   const selections = JSON.stringify(selectionView?.history?.selections ?? []);
   const key = `${auth.epoch}:${auth.access?.user.revision}:${account}:${tab}:${usageAllowed}:${accountsAllowed}:${estimatesAllowed}:${observationsAllowed}:${scope.accountCatalogAvailable}:${scope.connectionRevision}:${managed?.revision}:${managed?.source_id}:${managed?.source_mode}:${settingsRevision}:${timezone}:${range?.start_at}:${range?.end_at}:${selections}:${refresh}`;
   const [state, setState] = useState<Result & { key: string; ready: boolean }>({ ...empty, key: "", ready: false });
-  useEffect(() => {
-    const focus = () => { if (document.visibilityState === "visible") setRefresh(value => value + 1); };
-    window.addEventListener("focus", focus);
-    return () => window.removeEventListener("focus", focus);
-  }, []);
+  useFocusRefresh(() => setRefresh(value => value + 1));
   useEffect(() => {
     let alive = true;
     const abort = new AbortController(), signal = abort.signal;
