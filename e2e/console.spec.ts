@@ -238,6 +238,7 @@ test("recorded usage reaches the browser within budget at production fixture siz
     expect(detailSamples.map(sample => sample.requests)).toEqual([0, 1]);
   } finally {
     page.off("request", collect);
+    console.log("Recorded usage timings %s", JSON.stringify(samples));
     await info.attach("recorded usage timings", { body: JSON.stringify(samples, null, 2), contentType: "application/json" });
     await info.attach("recorded usage detail timings", { body: JSON.stringify(detailSamples, null, 2), contentType: "application/json" });
   }

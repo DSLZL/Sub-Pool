@@ -162,6 +162,11 @@ func readProjectedUsage(ctx context.Context, tx pgx.Tx, access auth.Access, inpu
 			sources = append(sources, `SELECT clipped.* FROM unnest(`+param(rawIDs, "bigint[]")+`) target(id)
 				CROSS JOIN LATERAL (SELECT `+columns+`,`+bucket+`,count(*) AS request_count,`+usageSummaryMeasures()+`
 				FROM matched m`+bucketJoin+` WHERE m.capture_id=target.id GROUP BY `+columns+`,`+bucket+`) clipped`)
+		} else {
+			// The planner still costs fallback fact scans when summaries cover every capture.
+			if _, err := tx.Exec(ctx, "SET LOCAL jit = off"); err != nil {
+				return AttributedUsageView{}, err
+			}
 		}
 		summarySource = "(" + strings.Join(sources, " UNION ALL ") + ") m"
 		bucket, bucketJoin = "m.bucket", ""
