@@ -15,11 +15,16 @@ import (
 // Runtime identities and target-local recovery material never travel in a business archive.
 var legacyExcludedTables = []string{"auth_sessions", "backup_archives", "monitoring_worker", "restore_plans"}
 var beforeWorkerExclusions = []string{"auth_sessions", "backup_archives", "backup_blob_chunks", "backup_blobs", "monitoring_worker", "restore_plans"}
-var excludedTables = []string{"auth_sessions", "background_work_claims", "backup_archives", "backup_blob_chunks", "backup_blobs", "monitoring_worker", "restore_plans", "upstream_request_budgets"}
+var beforeReadProjectionExclusions = []string{"auth_sessions", "background_work_claims", "backup_archives", "backup_blob_chunks", "backup_blobs", "monitoring_worker", "restore_plans", "upstream_request_budgets"}
+var readProjectionTables = []string{"usage_fact_projections", "usage_projection_progress", "weekly_observation_checkpoints", "weekly_observation_projections"}
+var excludedTables = append(append([]string{}, beforeReadProjectionExclusions...), readProjectionTables...)
 
 func archiveExclusions(shape schema) []string {
-	if _, current := shape.Migrations[backgroundWorkersMigration]; current {
+	if _, current := shape.Migrations[weeklyProjectionMigration]; current {
 		return excludedTables
+	}
+	if _, current := shape.Migrations[backgroundWorkersMigration]; current {
+		return beforeReadProjectionExclusions
 	}
 	return beforeWorkerExclusions
 }

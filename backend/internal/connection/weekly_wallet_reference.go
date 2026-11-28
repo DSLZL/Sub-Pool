@@ -130,7 +130,11 @@ func readWeeklyWalletReferenceAccount(ctx context.Context, tx pgx.Tx, c storedCo
 		row.Reason = "period_changed"
 		return nil
 	}
-	if !plan.includesCompleted(latest.Work.Plan) || latest.Work.Plan.CostVersion != plan.CostVersion {
+	matches, err := plan.includesSaved(ctx, tx, latest.Work.Plan, true)
+	if err != nil {
+		return err
+	}
+	if !matches || latest.Work.Plan.CostVersion != plan.CostVersion {
 		row.Reason = "condition_changed"
 		return nil
 	}

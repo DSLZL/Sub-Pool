@@ -351,6 +351,9 @@ func (s *Service) replace(ctx context.Context, conn *pgxpool.Conn, shape schema,
 		return err
 	}
 	all := []string{shape.table("auth_sessions")}
+	for _, name := range readProjectionTables {
+		all = append(all, shape.table(name))
+	}
 	for _, name := range businessTables {
 		all = append(all, shape.table(name))
 	}

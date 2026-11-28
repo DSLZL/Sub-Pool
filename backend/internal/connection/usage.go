@@ -185,6 +185,16 @@ func (s *Service) CaptureUsage(ctx context.Context, token string, input UsageCap
 			return UsageCapture{}, err
 		}
 	}
+	captureID, err := strconv.ParseInt(result.ID, 10, 64)
+	if err != nil {
+		return UsageCapture{}, err
+	}
+	if err = copyUsageProjection(ctx, tx, captureID, a.ID, facts); err != nil {
+		return UsageCapture{}, err
+	}
+	if err = markUsageProjectionComplete(ctx, tx, result.ID); err != nil {
+		return UsageCapture{}, err
+	}
 	if err = attributeUsage(ctx, tx, result.ID, result.SourceID, facts); err != nil {
 		return UsageCapture{}, err
 	}

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/auth"
 	"sub-pool/backend/internal/connection"
 	"sub-pool/backend/internal/fakesub2api"
@@ -94,7 +95,11 @@ func TestStreamPreIssuanceCatalogAndHistoryProtection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeWorkers, err := schemaBeforeBackgroundWorkers(current)
+	beforeProjections, err := schemaBeforeReadProjections(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeWorkers, err := schemaBeforeBackgroundWorkers(beforeProjections)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +160,11 @@ func TestRestoreArchivesBeforeBackgroundAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeWorkers, err := schemaBeforeBackgroundWorkers(current)
+	beforeProjections, err := schemaBeforeReadProjections(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeWorkers, err := schemaBeforeBackgroundWorkers(beforeProjections)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,6 +176,7 @@ func TestRestoreArchivesBeforeBackgroundAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dropReadProjectionsForTest(t, tx)
 	if _, err = tx.Exec(ctx, `DROP TABLE background_work_claims,upstream_request_budgets;
 		DELETE FROM schema_migrations WHERE name IN ('migrations/042_background_workers.sql','migrations/041_background_monitoring.sql','migrations/040_background_authority.sql');
 		ALTER TABLE auth_users DROP COLUMN background_min_revision;
@@ -230,11 +240,21 @@ func TestRestoreArchivesBeforeBackgroundAuthority(t *testing.T) {
 }
 
 func TestRestoreArchivesBeforeBackgroundMonitoring(t *testing.T) {
-	t.Run("040", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, false) })
-	t.Run("041", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, true) })
+	t.Run("040", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 40) })
+	t.Run("041", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 41) })
+	t.Run("042", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 42) })
 }
 
-func testRestorePreviousWorkerCatalog(t *testing.T, hasMonitoring bool) {
+func dropReadProjectionsForTest(t *testing.T, tx pgx.Tx) {
+	t.Helper()
+	if _, err := tx.Exec(context.Background(), `DROP TABLE usage_fact_projections,usage_projection_progress,
+		weekly_observation_checkpoints,weekly_observation_projections;
+		DELETE FROM schema_migrations WHERE name IN ('migrations/043_usage_fact_projection.sql','migrations/044_weekly_observation_projection.sql')`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testRestorePreviousWorkerCatalog(t *testing.T, migration int) {
 	f := setup(t)
 	ctx := context.Background()
 	upstream := httptest.NewServer(fakesub2api.New(fakesub2api.Options{}))
@@ -262,15 +282,22 @@ func testRestorePreviousWorkerCatalog(t *testing.T, hasMonitoring bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous, err := schemaBeforeBackgroundWorkers(current)
+	previous, err := schemaBeforeReadProjections(current)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = tx.Exec(ctx, `DROP TABLE background_work_claims,upstream_request_budgets;
-		DELETE FROM schema_migrations WHERE name='migrations/042_background_workers.sql'`); err != nil {
-		t.Fatal(err)
+	dropReadProjectionsForTest(t, tx)
+	if migration < 42 {
+		previous, err = schemaBeforeBackgroundWorkers(previous)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(ctx, `DROP TABLE background_work_claims,upstream_request_budgets;
+			DELETE FROM schema_migrations WHERE name='migrations/042_background_workers.sql'`); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if !hasMonitoring {
+	if migration < 41 {
 		previous, err = schemaBeforeBackgroundMonitoring(previous)
 		if err != nil {
 			t.Fatal(err)

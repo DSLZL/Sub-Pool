@@ -136,8 +136,12 @@ func backgroundEstimateStatus(ctx context.Context, tx pgx.Tx, policy MonitoringC
 	}
 	pending, latest, err := readNativeWeeklyWork(ctx, tx, a.ID, plan.key())
 	if err != nil || pending == nil || pending.Work.Local == nil || !pending.Retry.After(now) ||
-		pending.Work.Plan.CostVersion != plan.CostVersion || !plan.includes(pending.Work.Plan) ||
+		pending.Work.Plan.CostVersion != plan.CostVersion ||
 		pending.Work.State == "no_cost" || pending.Work.State == "cost_unavailable" {
+		return backgroundTaskState(true, eligible, nil), err
+	}
+	matches, err := plan.includesSaved(ctx, tx, pending.Work.Plan, false)
+	if err != nil || !matches {
 		return backgroundTaskState(true, eligible, nil), err
 	}
 	if latest != nil && plan.sameCheckpoints(latest.Work.Plan) && plan.includesCompleted(latest.Work.Plan) {

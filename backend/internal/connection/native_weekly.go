@@ -88,6 +88,7 @@ type nativeWeeklyPlan struct {
 	WalletBasis bool                `json:"wallet_basis,omitempty"`
 	CostVersion int                 `json:"actual_cost_version,omitempty"`
 	qualified   []NativeWeeklyPoint
+	projection  *weeklyMembership
 }
 
 func (p nativeWeeklyPlan) key() string {
@@ -95,10 +96,14 @@ func (p nativeWeeklyPlan) key() string {
 	return fmt.Sprintf("%x", sha256.Sum256(body))
 }
 
+func (p nativeWeeklyPlan) matches(old nativeWeeklyPlan) bool {
+	return p.Binding == old.Binding && p.WalletBasis == old.WalletBasis && p.Period != nil && old.Period != nil &&
+		p.Period.StartAt.Equal(old.Period.StartAt) && p.Period.EndAt.Equal(old.Period.EndAt) &&
+		p.Period.DurationSeconds == old.Period.DurationSeconds && len(old.Points) != 0
+}
+
 func (p nativeWeeklyPlan) includes(old nativeWeeklyPlan) bool {
-	if p.Binding != old.Binding || p.WalletBasis != old.WalletBasis || p.Period == nil || old.Period == nil ||
-		!p.Period.StartAt.Equal(old.Period.StartAt) || !p.Period.EndAt.Equal(old.Period.EndAt) ||
-		p.Period.DurationSeconds != old.Period.DurationSeconds || len(old.Points) == 0 {
+	if !p.matches(old) {
 		return false
 	}
 	points := p.qualified
@@ -122,15 +127,22 @@ func (p nativeWeeklyPlan) sameCheckpoints(old nativeWeeklyPlan) bool {
 	return p.CostVersion == old.CostVersion && slices.EqualFunc(p.Points, old.Points, sameWeeklyPoint)
 }
 
-func (p nativeWeeklyPlan) includesCompleted(old nativeWeeklyPlan) bool {
-	if p.Binding != old.Binding {
+func (p nativeWeeklyPlan) matchesCompletedBinding(binding string) bool {
+	if p.Binding != binding {
 		// Persisted binding: source:connection revision:upstream account:fingerprint:management revision.
-		current, previous := strings.SplitN(p.Binding, ":", 3), strings.SplitN(old.Binding, ":", 3)
+		current, previous := strings.SplitN(p.Binding, ":", 3), strings.SplitN(binding, ":", 3)
 		if len(current) != 3 || len(previous) != 3 || current[0] != previous[0] || current[2] != previous[2] || !validRevision(previous[1]) {
 			return false
 		}
-		old.Binding = p.Binding
 	}
+	return true
+}
+
+func (p nativeWeeklyPlan) includesCompleted(old nativeWeeklyPlan) bool {
+	if !p.matchesCompletedBinding(old.Binding) {
+		return false
+	}
+	old.Binding = p.Binding
 	return p.includes(old)
 }
 
@@ -165,9 +177,9 @@ func weeklyObservation(id string, snapshot QuotaSnapshot) weeklyPoint {
 }
 
 // Keep the first reported reset for a cycle while the provider's reset estimates drift.
-func weeklyCycle(points []weeklyPoint) (*ObservationPeriod, []NativeWeeklyPoint, *NativeWeeklyPoint) {
+func weeklyCycleSuffix(points []weeklyPoint) ([]weeklyPoint, *time.Time) {
 	if len(points) == 0 {
-		return nil, nil, nil
+		return nil, nil
 	}
 	// The input is in receipt order. Keep the earliest equivalent observation at a tie.
 	sort.SliceStable(points, func(i, j int) bool { return points[i].At.Before(points[j].At) })
@@ -186,23 +198,34 @@ func weeklyCycle(points []weeklyPoint) (*ObservationPeriod, []NativeWeeklyPoint,
 		}
 	}
 	if len(usable) == 0 {
-		return nil, nil, nil
+		return nil, nil
 	}
 	points = usable
 	first := len(points) - 1
 	latest := points[first]
 	for first > 0 {
 		previous := points[first-1]
-		drift := previous.period.EndAt.Sub(latest.period.EndAt)
-		if drift < -nativeResetDrift || drift > nativeResetDrift || !latest.At.Before(previous.period.EndAt) {
-			break
+		if !joinsWeeklySuffix(previous.period.EndAt, latest) {
+			return points[first:], &previous.period.EndAt
 		}
 		first--
 	}
-	period := points[first].period
+	return points, nil
+}
+
+func joinsWeeklySuffix(reset time.Time, latest weeklyPoint) bool {
+	drift := reset.Sub(latest.period.EndAt)
+	return drift >= -nativeResetDrift && drift <= nativeResetDrift && latest.At.Before(reset)
+}
+
+func reduceWeeklyCycle(points []weeklyPoint) (*ObservationPeriod, []NativeWeeklyPoint, *NativeWeeklyPoint) {
+	if len(points) == 0 {
+		return nil, nil, nil
+	}
+	period := points[0].period
 	var qualified []NativeWeeklyPoint
 	var current *weeklyPoint
-	for i := first; i < len(points); i++ {
+	for i := range points {
 		point := &points[i]
 		if point.At.Before(period.StartAt) || !point.At.Before(period.EndAt) {
 			continue
@@ -221,6 +244,11 @@ func weeklyCycle(points []weeklyPoint) (*ObservationPeriod, []NativeWeeklyPoint,
 	return period, qualified, &current.NativeWeeklyPoint
 }
 
+func weeklyCycle(points []weeklyPoint) (*ObservationPeriod, []NativeWeeklyPoint, *NativeWeeklyPoint) {
+	suffix, _ := weeklyCycleSuffix(points)
+	return reduceWeeklyCycle(suffix)
+}
+
 func sampleWeeklyPoints(qualified []NativeWeeklyPoint, start time.Time) []NativeWeeklyPoint {
 	var points []NativeWeeklyPoint
 	for _, point := range qualified {
@@ -231,6 +259,10 @@ func sampleWeeklyPoints(qualified []NativeWeeklyPoint, start time.Time) []Native
 	if len(points) <= nativeWeeklyPointLimit {
 		return points
 	}
+	return compressWeeklySamples(points, start)
+}
+
+func compressWeeklySamples(points []NativeWeeklyPoint, start time.Time) []NativeWeeklyPoint {
 	const bucketCount = nativeWeeklyPointLimit - 4
 	buckets := [bucketCount]int{}
 	for i := 1; i < len(points)-3; i++ {
@@ -291,45 +323,59 @@ func readNativeWeeklyPlan(ctx context.Context, tx pgx.Tx, a storedAccount, c sto
 		out.State = "quota_unavailable"
 		return out, plan, nil
 	}
-	var management string
-	if err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT revision FROM observation_management WHERE account_id=$1),1)::text`, a.ID).Scan(&management); err != nil {
-		return nil, plan, err
-	}
-	points, scanned, err := readNativeWeeklyPoints(ctx, tx, a, now)
+	state, membership, err := readWeeklyCheckpoint(ctx, tx, a, now)
 	if err != nil {
 		return nil, plan, err
 	}
-	if !scanned {
+	management := state.Management
+	var qualified []NativeWeeklyPoint
+	if membership == nil {
+		var points []weeklyPoint
+		if state.Complete {
+			points, state, err = readWeeklyProjection(ctx, tx, a.ID, a.SourceID, now)
+		} else {
+			points, state.Scanned, err = readNativeWeeklyPoints(ctx, tx, a, now)
+			slices.Reverse(points)
+		}
+		if err != nil {
+			return nil, plan, err
+		}
+		state.HasPoints = len(points) != 0
+		state.Period, qualified, state.Observation = weeklyCycle(points)
+		if len(qualified) != 0 {
+			state.Samples = sampleWeeklyPoints(qualified, state.Period.StartAt)
+		}
+	}
+	if !state.Scanned {
 		out.State = "awaiting_observation"
 		return out, plan, nil
 	}
-	if len(points) == 0 {
+	if !state.HasPoints {
 		out.State = "period_unknown"
 		return out, plan, nil
 	}
-	slices.Reverse(points)
-	period, qualified, observation := weeklyCycle(points)
-	if observation == nil {
+	if state.Observation == nil {
 		out.State = "invalid_evidence"
 		return out, plan, nil
 	}
-	out.Observation, out.Period = observation, period
+	out.Observation, out.Period = state.Observation, state.Period
 	switch {
 	case out.stale(policy, now):
 		out.State = "source_stale"
-	case len(qualified) == 0:
+	case len(state.Samples) == 0:
 		out.State = "awaiting_increase"
 	default:
 		out.State = "collecting"
 	}
-	if out.activeCycle(now) && len(qualified) != 0 {
+	if out.activeCycle(now) && len(state.Samples) != 0 {
 		plan = nativeWeeklyPlan{
 			Binding:     fmt.Sprintf("%s:%s:%s:%x:%s", a.SourceID, c.Revision, a.UpstreamID, a.fingerprint, management),
-			Period:      period,
-			Points:      sampleWeeklyPoints(qualified, period.StartAt),
+			Period:      state.Period,
+			Points:      state.Samples,
 			WalletBasis: true,
 			CostVersion: 1,
 			qualified:   qualified,
+			projection:  membership,
 		}
 	}
 	return out, plan, nil
@@ -408,9 +454,15 @@ func (s *Service) nativeWeeklyCurrent(ctx context.Context, tx pgx.Tx, a storedAc
 		if err != nil {
 			return nil, err
 		}
-		if pending != nil && plan.includes(pending.Work.Plan) && plan.CostVersion == pending.Work.Plan.CostVersion {
-			out.State = pending.Work.State
-			out.Progress = pending.Work.progress()
+		if pending != nil && plan.CostVersion == pending.Work.Plan.CostVersion {
+			matches, err := plan.includesSaved(ctx, tx, pending.Work.Plan, false)
+			if err != nil {
+				return nil, err
+			}
+			if matches {
+				out.State = pending.Work.State
+				out.Progress = pending.Work.progress()
+			}
 		}
 	}
 	latest, err := readNativeWeeklyResult(ctx, tx, a, c, plan, true, false)

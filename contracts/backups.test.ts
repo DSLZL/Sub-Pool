@@ -41,6 +41,10 @@ test("backups require complete current table counts, protected material and expl
   const streamed = { ...archive(), format: "sub-pool-pg-v2", scope: "full", bytes: "500000000",
     excluded: ["auth_sessions", "backup_archives", "backup_blob_chunks", "backup_blobs", "monitoring_worker", "restore_plans"] };
   assert.ok(backupFile.safeParse({ archive: streamed, filename: `sub-pool-${id}.spbak` }).success);
+  const upgradeExcluded = ["auth_sessions", "background_work_claims", "backup_archives", "backup_blob_chunks", "backup_blobs", "monitoring_worker",
+    "restore_plans", "upstream_request_budgets", "usage_fact_projections", "usage_projection_progress", "weekly_observation_checkpoints", "weekly_observation_projections"];
+  assert.ok(backupArchive.safeParse({ ...streamed, excluded: upgradeExcluded }).success);
+  assert.equal(backupArchive.safeParse({ ...streamed, excluded: upgradeExcluded.slice(0, -1) }).success, false);
   assert.ok(backupArchive.safeParse({ ...streamed, tables: streamed.tables.filter(table => !beforeIssuance.includes(table.name)) }).success);
   assert.equal(backupFile.safeParse({ archive: streamed, filename: `sub-pool-${id}.spbak`, content }).success, false);
   assert.equal(backupArchive.safeParse({ ...streamed, scope: "light" }).success, false);

@@ -102,6 +102,43 @@ go -C backend run ./cmd/sub-pool serve
 2. 下载并保存预检生成的恢复前备份。在预检有效期间确认恢复。恢复前的数据发生变化时重新预检。
 3. 使用备份中的管理员重新登录，读取恢复记录并检查当前 Sub2API 连接。旧会话会被清除，导入的 API Key 和写入授权会被撤销，采集与邮件暂停，需要管理员重新确认相应设置。
 
+### 观测与用量查询升级
+
+从迁移 042 升级时，先停止连接同一数据库的其他 Sub-Pool 实例，再启动一个新实例应用 043、044。其他实例可以在迁移成功后使用新版本启动。Go 和 Next 构建需一起升级，以读取当前备份清单。运行中的旧实例会继续写入原始记录，首次安装派生表时会检测并拒绝这种并行升级。
+
+应用启动后即可读取原有记录。采集事务保存原始 JSONB 和对应的普通列，后台按主键分批完成历史回填。恢复业务备份时保留原始记录并重建派生数据。新表和索引需要额外磁盘空间。
+
+要回退到迁移 042 的版本，先停服并验证可恢复的 PostgreSQL 备份。对照首次升级前导出的 42 条迁移名和摘要。以下流程针对迁移上限为 044 且摘要与该版本相同的数据库，保留升级期间新增的业务记录、原标识和序列。用 `psql -v ON_ERROR_STOP=1` 连接已确认的目标库执行。
+
+```sql
+BEGIN;
+DO $$
+BEGIN
+    IF NOT pg_try_advisory_xact_lock(23450599841486158) THEN
+        RAISE EXCEPTION 'Sub-Pool is still running';
+    END IF;
+END $$;
+SELECT pg_advisory_xact_lock(7210461101);
+LOCK TABLE schema_migrations IN ACCESS EXCLUSIVE MODE;
+DO $$
+BEGIN
+    IF (SELECT count(*) FROM schema_migrations) <> 44
+       OR (SELECT digest FROM schema_migrations WHERE name='migrations/043_usage_fact_projection.sql')
+          IS DISTINCT FROM 'e6484178d854ad3bfe82048339200fc7eb11ec038b1b38fd62ceef8a72213c62'
+       OR (SELECT digest FROM schema_migrations WHERE name='migrations/044_weekly_observation_projection.sql')
+          IS DISTINCT FROM '17a63a2e35bd91999cd6152b8fa9b043432a3c4ad7380ad2e288a0751ed6559a' THEN
+        RAISE EXCEPTION 'unexpected migration ledger';
+    END IF;
+END $$;
+DROP TABLE usage_fact_projections, usage_projection_progress,
+           weekly_observation_checkpoints, weekly_observation_projections;
+DELETE FROM schema_migrations
+WHERE name IN ('migrations/043_usage_fact_projection.sql', 'migrations/044_weekly_observation_projection.sql');
+COMMIT;
+```
+
+启动旧版并检查 `/health`、迁移账本和业务读回。再次升级会从当前原始记录重建索引和检查点。
+
 ### 历史维护
 
 在 **历史维护** 选择账号和时间范围，查看预检差异并重新读取有效计划后应用。维护结果由本地已保留的观测和估算生成，原采集记录继续保留。使用计划 ID 查看排队、执行与最终结果。

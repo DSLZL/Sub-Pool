@@ -221,16 +221,26 @@ func (s *Service) prepareNativeWeekly(ctx context.Context, tx pgx.Tx, a storedAc
 	if latest != nil && plan.sameCheckpoints(latest.Work.Plan) && plan.includesCompleted(latest.Work.Plan) {
 		current, err := nativeWeeklyLocalCurrent(ctx, tx, a, c, latest.Work)
 		if err != nil || current {
-			if err == nil && pending != nil && !plan.includes(pending.Work.Plan) {
-				_, err = tx.Exec(ctx, `DELETE FROM native_weekly_estimates WHERE id=$1 AND result IS NULL`, pending.ID)
+			if err == nil && pending != nil {
+				matches, matchErr := plan.includesSaved(ctx, tx, pending.Work.Plan, false)
+				if matchErr != nil {
+					return nil, matchErr
+				}
+				if !matches {
+					_, err = tx.Exec(ctx, `DELETE FROM native_weekly_estimates WHERE id=$1 AND result IS NULL`, pending.ID)
+				}
 			}
 			return nil, err
 		}
 	}
 	if pending != nil {
 		exhausted := pending.Work.State == "no_cost" || pending.Work.State == "cost_unavailable"
+		matches, err := plan.includesSaved(ctx, tx, pending.Work.Plan, false)
+		if err != nil {
+			return nil, err
+		}
 		if pending.Work.Local != nil && plan.CostVersion == pending.Work.Plan.CostVersion &&
-			plan.includes(pending.Work.Plan) && (!exhausted || plan.sameCheckpoints(pending.Work.Plan)) {
+			matches && (!exhausted || plan.sameCheckpoints(pending.Work.Plan)) {
 			if exhausted {
 				current, err := nativeWeeklyLocalCurrent(ctx, tx, a, c, pending.Work)
 				if err != nil || current {
@@ -370,7 +380,11 @@ func (s *Service) saveNativeWeeklyWork(ctx context.Context, account string, job 
 		return err
 	}
 	w := &job.Work
-	if plan.CostVersion != w.Plan.CostVersion || !plan.includes(w.Plan) || view.State == "source_stale" {
+	matches, err := plan.includesSaved(ctx, tx, w.Plan, false)
+	if err != nil {
+		return err
+	}
+	if plan.CostVersion != w.Plan.CostVersion || !matches || view.State == "source_stale" {
 		return tx.Commit(ctx)
 	}
 	if w.done() {

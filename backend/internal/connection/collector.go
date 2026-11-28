@@ -124,6 +124,7 @@ func (s *Service) collectorLeader(ctx context.Context, conn *pgxpool.Conn) error
 	}
 	start(2, "collection", s.collectQuota)
 	start(2, "usage_day", func(ctx context.Context) (bool, error) { return s.processUsageDay(ctx, s.pool) })
+	start(1, "read_projection", s.processReadProjections)
 
 	var estimateAfter, issuanceAfter, groupUsageAfter, walletAfter string
 	start(1, "native_weekly_estimates", func(ctx context.Context) (bool, error) {
@@ -346,8 +347,15 @@ func (s *Service) finishCollection(ctx context.Context, tx pgx.Tx, j CollectionJ
 		if err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, `INSERT INTO quota_observations(job_id,account_id,received_at,snapshot) VALUES ($1,$2,$3,$4)`, j.ID, j.AccountID, snapshot.ReceivedAt, encoded); err != nil {
+		var observationID int64
+		if err = tx.QueryRow(ctx, `INSERT INTO quota_observations(job_id,account_id,received_at,snapshot) VALUES ($1,$2,$3,$4) RETURNING id`,
+			j.ID, j.AccountID, snapshot.ReceivedAt, encoded).Scan(&observationID); err != nil {
 			return err
+		}
+		if j.SourceMode == "passive" && reason == "VERIFIED_PASSIVE_SNAPSHOT" {
+			if err := recordWeeklyProjection(ctx, tx, observationID, j, *snapshot); err != nil {
+				return err
+			}
 		}
 	}
 	outcome := "failed"

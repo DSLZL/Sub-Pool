@@ -89,7 +89,11 @@ func (s *Service) validateNativeEstimateNotification(ctx context.Context, tx pgx
 	if err != nil || current == nil || current.ID != e.RecordID || current.Result.AccountID != e.SubjectID ||
 		current.Result.SourceID != e.SourceID || current.Result.ConnectionRevision != e.ConnectionRevision ||
 		current.Result.AccountRevision != e.SubjectRevision || !e.AsOf.Equal(current.Result.GeneratedAt) ||
-		!plan.includes(current.Work.Plan) || plan.CostVersion != current.Work.Plan.CostVersion {
+		plan.CostVersion != current.Work.Plan.CostVersion {
+		return false, err
+	}
+	matches, err := plan.includesSaved(ctx, tx, current.Work.Plan, false)
+	if err != nil || !matches {
 		return false, err
 	}
 	previous, err := readPublishedNativeEstimate(tx.QueryRow(ctx, `SELECT id::text,work,result FROM native_weekly_estimates

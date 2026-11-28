@@ -83,8 +83,15 @@ func readNativeWeeklyResult(ctx context.Context, tx pgx.Tx, a storedAccount, c s
 		result, work := candidate.Result, candidate.Work
 		cursor := strings.TrimSuffix(result.Observation.At.UTC().Format(time.RFC3339Nano), "Z")
 		before, id = &cursor, &candidate.ID
-		if work.Plan.CostVersion != plan.CostVersion || !plan.includesCompleted(work.Plan) ||
+		if work.Plan.CostVersion != plan.CostVersion || len(work.Plan.Points) == 0 ||
 			result.Cumulative == nil || !sameWeeklyPoint(result.Observation, work.Plan.through()) {
+			continue
+		}
+		matches, err := plan.includesSaved(ctx, tx, work.Plan, true)
+		if err != nil {
+			return nil, err
+		}
+		if !matches {
 			continue
 		}
 		if wallet {

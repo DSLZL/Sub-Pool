@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"reflect"
 	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/auth"
 	"sub-pool/backend/internal/fakesub2api"
 )
@@ -225,6 +227,55 @@ func testUsageDayResumesAndPublishes(t *testing.T, count int, spacing time.Durat
 	next, err := s.GetRecordedUsage(ctx, token, query)
 	if err != nil || next.View == nil || len(next.View.Records) != 100 || next.View.Records[0].Fact.ID != "101" || next.Basis != view.Basis {
 		t.Fatalf("read-back cursor failed: %+v %v", next, err)
+	}
+
+	captureID := retained.Captures[0].ID
+	exec(t, pool, `DELETE FROM usage_fact_projections WHERE capture_id=$1 AND upstream_id<=1100`, captureID)
+	exec(t, pool, `DELETE FROM usage_projection_progress WHERE capture_id=$1`, captureID)
+	runProjectionStep := func(step func(context.Context, pgx.Tx) (bool, error)) {
+		t.Helper()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if worked, err := step(ctx, tx); err != nil || !worked {
+			t.Fatal("usage projection job did not advance", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runProjectionStep(backfillUsageProjection)
+	var after int64
+	var complete bool
+	progress := func() {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT after_id,complete FROM usage_projection_progress WHERE capture_id=$1`, captureID).
+			Scan(&after, &complete); err != nil {
+			t.Fatal(err)
+		}
+	}
+	progress()
+	if after != 1000 || complete {
+		t.Fatal("partial projection was published before its last batch", after, complete)
+	}
+	if s, err = New(pool, s.auth, bytes.Repeat([]byte{7}, 32), true); err != nil {
+		t.Fatal(err)
+	}
+	during, err := s.GetRecordedUsage(ctx, token, query)
+	if err != nil || during.View == nil || during.View.Summary.RequestCount != expected || during.Basis != next.Basis {
+		t.Fatal("partially backfilled capture changed its visible result", err)
+	}
+	runProjectionStep(backfillUsageProjection)
+	progress()
+	if after != 1100 || !complete {
+		t.Fatal("usage projections did not resume after service reconstruction", after, complete)
+	}
+	runProjectionStep(buildUsageDaySummary)
+	afterSummary, err := s.GetRecordedUsage(ctx, token, query)
+	if err != nil || !reflect.DeepEqual(afterSummary, next) {
+		t.Fatal("full-day summary changed the filtered page or totals", err)
 	}
 }
 

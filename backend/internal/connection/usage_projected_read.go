@@ -1,0 +1,293 @@
+package connection
+
+import (
+	"context"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"sub-pool/backend/internal/auth"
+)
+
+func readAttributedUsageFacts(ctx context.Context, tx pgx.Tx, access auth.Access, input AttributedUsageQuery, ids []int64,
+	location *time.Location, result AttributedUsageView, windows map[string][]UsageSelection) (AttributedUsageView, error) {
+	var complete bool
+	err := tx.QueryRow(ctx, `SELECT count(*)=cardinality($1::bigint[]) FROM usage_projection_progress
+		WHERE capture_id=ANY($1::bigint[]) AND complete`, ids).Scan(&complete)
+	if err != nil {
+		return AttributedUsageView{}, err
+	}
+	if !complete {
+		return readAttributedUsageFactsLegacy(ctx, tx, access, input, ids, location, result, windows)
+	}
+	return readProjectedUsage(ctx, tx, access, input, ids, location, result, windows)
+}
+
+type projectedUsageSummary struct {
+	Kind          string  `json:"kind"`
+	AccountID     *string `json:"account_id"`
+	ParticipantID *string `json:"participant_id"`
+	Basis         *string `json:"basis"`
+	APIKeyID      *string `json:"api_key_id"`
+	Bucket        *int64  `json:"bucket"`
+	UsageSummary
+}
+
+func readProjectedUsage(ctx context.Context, tx pgx.Tx, access auth.Access, input AttributedUsageQuery, ids []int64,
+	location *time.Location, result AttributedUsageView, windows map[string][]UsageSelection) (AttributedUsageView, error) {
+	scope, args, err := access.ScopeSQL(pgx.Identifier{"c", "account_id"}, pgx.Identifier{"a", "participant_id"}, 2)
+	if err != nil {
+		return AttributedUsageView{}, err
+	}
+	args = append([]any{ids}, args...)
+	param := func(value any, cast string) string {
+		args = append(args, value)
+		return "$" + strconv.Itoa(len(args)) + "::" + cast
+	}
+	predicate := "p.capture_id=ANY($1::bigint[]) AND " + scope
+	participantFilter := ""
+	if input.ParticipantID != "" {
+		participantFilter = " AND a.participant_id=" + param(input.ParticipantID, "text")
+		predicate += participantFilter
+	}
+	if input.Model != "" {
+		predicate += " AND p.model=" + param(input.Model, "text")
+	}
+	if input.APIKeyID != "" {
+		key, err := strconv.ParseInt(input.APIKeyID, 10, 64)
+		if err != nil {
+			return AttributedUsageView{}, err
+		}
+		predicate += " AND p.api_key_id=" + param(key, "bigint")
+	}
+	const instant = "(p.created_seconds,p.created_nanoseconds)"
+	if result.QueryStartAt != nil {
+		bound := func(at time.Time) string {
+			return "(" + param(at.Unix(), "bigint") + "," + param(int32(at.Nanosecond()), "integer") + ")"
+		}
+		predicate += " AND " + instant + ">=" + bound(*result.QueryStartAt) + " AND " + instant + "<" + bound(*result.QueryEndAt)
+	}
+	duplicate := "false"
+	duplicateCandidates := ""
+	if windows != nil {
+		var captures, begins, ends []int64
+		var beginNS, endNS []int32
+		for capture, periods := range windows {
+			id, err := strconv.ParseInt(capture, 10, 64)
+			if err != nil {
+				return AttributedUsageView{}, err
+			}
+			for _, period := range periods {
+				captures = append(captures, id)
+				begins = append(begins, period.StartAt.Unix())
+				ends = append(ends, period.EndAt.Unix())
+				beginNS = append(beginNS, int32(period.StartAt.Nanosecond()))
+				endNS = append(endNS, int32(period.EndAt.Nanosecond()))
+			}
+		}
+		windowTable := "unnest(" + strings.Join([]string{param(captures, "bigint[]"), param(begins, "bigint[]"),
+			param(beginNS, "integer[]"), param(ends, "bigint[]"), param(endNS, "integer[]")}, ",") +
+			") AS w(capture_id,start_s,start_ns,end_s,end_ns)"
+		predicate += " AND EXISTS (SELECT 1 FROM " + windowTable + " WHERE w.capture_id=p.capture_id AND " +
+			instant + ">=(w.start_s,w.start_ns) AND " + instant + "<(w.end_s,w.end_ns))"
+		if len(ids) > 1 {
+			// Disjoint native ID ranges cannot repeat a fact, even if their time windows overlap.
+			duplicateCandidates = `, ranges AS MATERIALIZED (
+				SELECT c.id,c.account_id,
+					(SELECT upstream_id FROM usage_capture_facts WHERE capture_id=c.id ORDER BY upstream_id LIMIT 1) AS low,
+					(SELECT upstream_id FROM usage_capture_facts WHERE capture_id=c.id ORDER BY upstream_id DESC LIMIT 1) AS high
+				FROM usage_captures c WHERE c.id=ANY($1::bigint[])
+			), candidates AS MATERIALIZED (
+				SELECT DISTINCT a.id FROM ranges a JOIN ranges b ON a.account_id=b.account_id
+				AND a.id<>b.id AND a.low<=b.high AND b.low<=a.high
+			)`
+			duplicate = `CASE WHEN EXISTS (SELECT FROM candidates) THEN
+				EXISTS (SELECT FROM matched m JOIN candidates c ON c.id=m.capture_id
+				GROUP BY m.account_id,m.upstream_id HAVING count(*)>1) ELSE false END`
+		}
+	}
+
+	bucket := "(m.created_seconds/3600)*3600"
+	bucketJoin := ""
+	summarySource := "matched m"
+	requestCount := "count(*)"
+	useDaySummary := false
+	if windows != nil && location == time.UTC && input.Grain != "hour" && input.Model == "" && input.APIKeyID == "" {
+		useDaySummary, err = usageDaySummariesCover(ctx, tx, ids, result, windows)
+		if err != nil {
+			return AttributedUsageView{}, err
+		}
+	}
+	var bucketEnds map[int64]int64
+	if input.Grain != "hour" {
+		days, begins, ends, labels := usageBucketBounds(result.StartAt, result.EndAt, input.Grain, location)
+		bucketEnds = labels
+		if !useDaySummary {
+			bucket = "b.start_s"
+			bucketJoin = " LEFT JOIN unnest(" + strings.Join([]string{param(days, "bigint[]"), param(begins, "bigint[]"), param(ends, "bigint[]")}, ",") +
+				") AS b(utc_day,start_s,end_s) ON m.created_seconds/86400=b.utc_day AND m.created_seconds>=b.start_s AND m.created_seconds<b.end_s"
+		}
+	}
+	if useDaySummary {
+		bucket = "m.bucket"
+		summarySource = usageDaySummarySource(scope, participantFilter, input.Grain)
+		requestCount = "COALESCE(sum(request_count),0)"
+	}
+	grouping := "(),(assigned),(account_id,participant_id,basis),(" + bucket + ")"
+	keyColumn, keyLabel := "NULL::text", ""
+	if result.History != nil && windows == nil {
+		grouping += ",(account_id,participant_id,basis,api_key_id)"
+		keyColumn = "api_key_id::text"
+		keyLabel = " WHEN GROUPING(api_key_id)=0 THEN 'key'"
+	}
+	metrics := make([]string, 0, len(usageMeasures))
+	for _, measure := range usageMeasures {
+		metrics = append(metrics, "'"+measure+"',CASE WHEN count("+measure+")=count(*) THEN sum("+measure+")::text END")
+	}
+	afterCapture, afterFact, _ := attributionCursor(input.After)
+	page := " '[]'::jsonb"
+	if input.Limit > 0 {
+		afterCaptureArg, afterFactArg := param(afterCapture, "bigint"), param(afterFact, "bigint")
+		pageLimit := param(input.Limit+1, "integer")
+		page = `COALESCE((SELECT jsonb_agg(jsonb_build_object('capture_id',p.capture_id::text,'account_id',p.account_id,
+			'attribution',jsonb_build_object('participant_id',p.participant_id,'binding_id',p.binding_id::text,
+				'participant_name',p.participant_name,'basis',p.basis),'fact',f.fact) ORDER BY p.capture_id,p.upstream_id)
+			FROM (SELECT m.* FROM (SELECT id FROM unnest($1::bigint[]) AS captures(id)
+				WHERE id>=` + afterCaptureArg + ` ORDER BY id) c
+				CROSS JOIN LATERAL (SELECT capture_id,upstream_id,account_id,participant_id,binding_id,participant_name,basis
+					FROM matched WHERE capture_id=c.id
+					AND upstream_id>(CASE WHEN c.id=` + afterCaptureArg + ` THEN ` + afterFactArg + ` ELSE 0 END)
+					ORDER BY upstream_id LIMIT ` + pageLimit + `) m
+				ORDER BY c.id,m.upstream_id LIMIT ` + pageLimit + `) p
+			JOIN usage_capture_facts f USING(capture_id,upstream_id)), '[]'::jsonb)`
+	}
+
+	// One statement keeps totals, duplicates and page selection on the same snapshot.
+	query := `WITH matched AS NOT MATERIALIZED (
+		SELECT p.*,a.participant_id,a.binding_id,a.participant_name,a.basis,a.participant_id IS NOT NULL AS assigned
+		FROM usage_fact_projections p JOIN usage_captures c ON c.id=p.capture_id
+		JOIN usage_attributions a USING(capture_id,upstream_id) WHERE ` + predicate + `
+	)` + duplicateCandidates + `, summaries AS (
+		SELECT CASE WHEN GROUPING(` + bucket + `)=0 THEN 'bucket'` + keyLabel + `
+			WHEN GROUPING(account_id)=0 THEN 'group' WHEN GROUPING(assigned)=0 THEN
+				CASE WHEN assigned THEN 'assigned' ELSE 'unassigned' END ELSE 'total' END AS kind,
+			account_id,participant_id,basis,` + keyColumn + ` AS api_key_id,` + bucket + ` AS bucket,
+			(` + requestCount + `)::text AS request_count,jsonb_build_object(` + strings.Join(metrics, ",") + `) AS metrics
+		FROM ` + summarySource + bucketJoin + ` GROUP BY GROUPING SETS ( ` + grouping + ` )
+	)
+	SELECT ` + duplicate + `,(SELECT jsonb_agg(summaries) FROM summaries),` + page
+
+	var repeated bool
+	var summaries []projectedUsageSummary
+	if err := tx.QueryRow(ctx, query, args...).Scan(&repeated, &summaries, &result.Records); err != nil {
+		return AttributedUsageView{}, err
+	}
+	if repeated {
+		return AttributedUsageView{}, auth.ErrConflict
+	}
+
+	result.Assigned = summarizeUsage(nil)
+	if access.AllData {
+		empty := summarizeUsage(nil)
+		result.Unassigned = &empty
+	}
+	result.Buckets = []UsageBucket{}
+	bucketStart, bucketEnd := result.StartAt, result.EndAt
+	if result.QueryStartAt != nil {
+		bucketStart = maxTime(bucketStart, *result.QueryStartAt)
+		if result.QueryEndAt.Before(bucketEnd) {
+			bucketEnd = *result.QueryEndAt
+		}
+	}
+	for _, row := range summaries {
+		for name, value := range row.Metrics {
+			if value != nil && strings.Contains(*value, ".") {
+				text := strings.TrimSuffix(strings.TrimRight(*value, "0"), ".")
+				row.Metrics[name] = &text
+			}
+		}
+		switch row.Kind {
+		case "total":
+			result.Summary = row.UsageSummary
+		case "assigned":
+			result.Assigned = row.UsageSummary
+		case "unassigned":
+			if access.AllData {
+				sum := row.UsageSummary
+				result.Unassigned = &sum
+			}
+		case "group", "key":
+			group := AttributedUsageGroup{AccountID: *row.AccountID, ParticipantID: row.ParticipantID,
+				Basis: *row.Basis, UsageSummary: row.UsageSummary}
+			if row.Kind == "group" {
+				result.Groups = append(result.Groups, group)
+			} else {
+				result.KeyGroups = append(result.KeyGroups, AttributedUsageKeyGroup{AttributedUsageGroup: group, APIKeyID: row.APIKeyID})
+			}
+		case "bucket":
+			if row.Bucket == nil {
+				continue
+			}
+			end := *row.Bucket + 3600
+			if bucketEnds != nil {
+				end = bucketEnds[*row.Bucket]
+			}
+			from, to := maxTime(bucketStart, time.Unix(*row.Bucket, 0).UTC()), time.Unix(end, 0).UTC()
+			if to.After(bucketEnd) {
+				to = bucketEnd
+			}
+			result.Buckets = append(result.Buckets, UsageBucket{StartAt: from, EndAt: to, UsageSummary: row.UsageSummary})
+		}
+	}
+	sort.Slice(result.Buckets, func(i, j int) bool { return result.Buckets[i].StartAt.Before(result.Buckets[j].StartAt) })
+	sort.Slice(result.Groups, func(i, j int) bool { return usageGroupKey(result.Groups[i]) < usageGroupKey(result.Groups[j]) })
+	sort.Slice(result.KeyGroups, func(i, j int) bool {
+		a, b := result.KeyGroups[i], result.KeyGroups[j]
+		return usageGroupKey(a.AttributedUsageGroup)+":"+usageValue(a.APIKeyID) < usageGroupKey(b.AttributedUsageGroup)+":"+usageValue(b.APIKeyID)
+	})
+	if len(result.Records) > input.Limit {
+		result.Records = result.Records[:input.Limit]
+		last := result.Records[input.Limit-1]
+		next := last.CaptureID + "." + last.Fact.ID
+		result.NextAfter = &next
+	}
+	return result, nil
+}
+
+func usageValue(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+func usageGroupKey(group AttributedUsageGroup) string {
+	return group.AccountID + ":" + usageValue(group.ParticipantID) + ":" + group.Basis
+}
+
+func usageBucketBounds(start, end time.Time, grain string, location *time.Location) (days, begins, ends []int64, labels map[int64]int64) {
+	labels = make(map[int64]int64)
+	from, through := start.UTC().Add(-48*time.Hour), end.UTC().Add(48*time.Hour)
+	date := time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, time.UTC)
+	if grain == "month" {
+		date = date.AddDate(0, 0, 1-date.Day())
+	}
+	for !date.After(through) {
+		for _, period := range usageCalendarPeriods(date, grain, location) {
+			low, high := period.start.Unix(), period.end.Unix()
+			labels[low] = high
+			for at := period.start.Truncate(24 * time.Hour); at.Before(period.end); at = at.Add(24 * time.Hour) {
+				days = append(days, at.Unix()/86400)
+				begins, ends = append(begins, low), append(ends, high)
+			}
+		}
+		if grain == "month" {
+			date = date.AddDate(0, 1, 0)
+		} else {
+			date = date.AddDate(0, 0, 1)
+		}
+	}
+	return days, begins, ends, labels
+}

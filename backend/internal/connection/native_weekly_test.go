@@ -479,6 +479,38 @@ func TestNativeWeeklyCollectorDurablePaginationAndManagedRefresh(t *testing.T) {
 		t.Fatalf("expected 154 qualified observations after paging, got %d and %d selected: %v", len(sampled.qualified), len(sampled.Points), err)
 	}
 	t.Logf("current with %d+ observations in %v, selected %d of %d qualified observations", nativeWeeklyObservationLimit, elapsed, len(sampled.Points), len(sampled.qualified))
+	for range 35 {
+		worked, err := s.processReadProjections(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !worked {
+			break
+		}
+	}
+	func() {
+		tx, err := db.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		now := time.Now().UTC()
+		_, projected, err := readNativeWeeklyPlan(ctx, tx, account, connection, monitor, now)
+		if err != nil || projected.projection == nil || projected.key() != sampled.key() {
+			got, _ := json.Marshal(projected)
+			want, _ := json.Marshal(sampled)
+			t.Fatalf("backfilled checkpoint changed the weekly plan, warm=%v error=%v\ngot %s\nwant %s", projected.projection != nil, err, got, want)
+		}
+		old := sampled
+		old.Points = sampled.qualified[:nativeWeeklyPointLimit]
+		if projected.includes(old) {
+			t.Fatal("expected the former sample to require stored qualification")
+		}
+		ok, err := projected.includesSaved(ctx, tx, old, true)
+		if err != nil || !ok {
+			t.Fatal("backfilled qualification lost a saved checkpoint", err)
+		}
+	}()
 	for i := 0; i < 8 && read().NativeWeekly.Latest.ID == published.ID; i++ {
 		step()
 	}
@@ -492,6 +524,11 @@ func TestNativeWeeklyCollectorDurablePaginationAndManagedRefresh(t *testing.T) {
 	collectObservation(t, s, db, token, c, a)
 	use, observedAt = 26, now.Add(-12*time.Second)
 	collectObservation(t, s, db, token, c, a)
+	var incremental bool
+	if err := db.QueryRow(ctx, `SELECT checkpoint IS NOT NULL FROM weekly_observation_checkpoints WHERE account_id=$1`, a.ID).
+		Scan(&incremental); err != nil || !incremental {
+		t.Fatal("ordered observations should advance the existing checkpoint", err)
+	}
 	advanced := read().NativeWeekly
 	if advanced.Latest == nil || advanced.Latest.ID != resampled.Latest.ID || advanced.Observation.UsedPercent != "26" ||
 		!sameAmount(advanced.Remaining, "74", "1") || advanced.Allocation == nil ||

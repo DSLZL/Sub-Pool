@@ -398,7 +398,7 @@ func (s *Service) getAttributedUsage(ctx context.Context, token string, input At
 	return result, nil
 }
 
-func readAttributedUsageFacts(ctx context.Context, tx pgx.Tx, access auth.Access, input AttributedUsageQuery, ids []int64,
+func readAttributedUsageFactsLegacy(ctx context.Context, tx pgx.Tx, access auth.Access, input AttributedUsageQuery, ids []int64,
 	location *time.Location, result AttributedUsageView, windows map[string][]UsageSelection) (AttributedUsageView, error) {
 	afterCapture, afterFact, _ := attributionCursor(input.After)
 	scope, args, err := access.ScopeSQL(pgx.Identifier{"c", "account_id"}, pgx.Identifier{"a", "participant_id"}, 2)

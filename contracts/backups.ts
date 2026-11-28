@@ -46,13 +46,15 @@ const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
 const count = z.union([z.literal("0"), revision]);
 const exclusions = z.tuple([z.literal("auth_sessions"), z.literal("backup_archives"), z.literal("monitoring_worker"), z.literal("restore_plans")]);
 const streamExclusions = z.tuple([z.literal("auth_sessions"), z.literal("backup_archives"), z.literal("backup_blob_chunks"), z.literal("backup_blobs"), z.literal("monitoring_worker"), z.literal("restore_plans")]);
-const workerExclusions = z.tuple([z.literal("auth_sessions"), z.literal("background_work_claims"), z.literal("backup_archives"), z.literal("backup_blob_chunks"), z.literal("backup_blobs"), z.literal("monitoring_worker"), z.literal("restore_plans"), z.literal("upstream_request_budgets")]);
+const workerExclusionItems = [z.literal("auth_sessions"), z.literal("background_work_claims"), z.literal("backup_archives"), z.literal("backup_blob_chunks"), z.literal("backup_blobs"), z.literal("monitoring_worker"), z.literal("restore_plans"), z.literal("upstream_request_budgets")] as const;
+const workerExclusions = z.tuple(workerExclusionItems);
+const projectionExclusions = z.tuple([...workerExclusionItems, z.literal("usage_fact_projections"), z.literal("usage_projection_progress"), z.literal("weekly_observation_checkpoints"), z.literal("weekly_observation_projections")]);
 const tableCount = z.object({ name: z.enum(backupTables), rows: count }).strict();
 const matchingTables = (values: { name: string }[], names: readonly string[]) => values.length === names.length && values.every((table, i) => table.name === names[i]);
 export const backupManifest = z.object({
   format: z.enum([backupFileFormat, backupStreamFormat]), scope: scope.optional(),
   source_cutoff: timestamp, include_secrets: z.boolean(), schema_fingerprint: fingerprint,
-  rows: count, tables: z.array(tableCount).max(backupTables.length), excluded: z.union([exclusions, streamExclusions, workerExclusions]),
+  rows: count, tables: z.array(tableCount).max(backupTables.length), excluded: z.union([exclusions, streamExclusions, workerExclusions, projectionExclusions]),
 }).strict().refine(v => {
   if (v.tables.reduce((sum, table) => sum + BigInt(table.rows), 0n) !== BigInt(v.rows)) return false;
   if (v.format === backupStreamFormat) {

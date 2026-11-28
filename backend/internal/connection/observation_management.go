@@ -247,6 +247,13 @@ func (s *Service) ReviewObservation(ctx context.Context, token string, input Obs
 	if err = appendObservationChange(ctx, tx, a, actor, ObservationEvent{Action: action, ObservationID: &input.ObservationID, Reason: input.Reason}); err != nil {
 		return ObservationRecord{}, err
 	}
+	if _, err = tx.Exec(ctx, `UPDATE weekly_observation_projections SET excluded=$2 WHERE observation_id=$1`,
+		input.ObservationID, input.Excluded); err != nil {
+		return ObservationRecord{}, err
+	}
+	if err = invalidateWeeklyCheckpoint(ctx, tx, a.ID); err != nil {
+		return ObservationRecord{}, err
+	}
 	result, err := readObservation(ctx, tx, item.ID, a.ID, auth.Access{AllData: true})
 	if err != nil {
 		return ObservationRecord{}, err

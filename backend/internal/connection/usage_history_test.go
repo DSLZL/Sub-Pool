@@ -97,6 +97,68 @@ func TestUsageHistoryReusesCapturedFactsWithCalendarMonthsAndCurrentScopes(t *te
 	if view.NextAfter == nil || *view.NextAfter != ca.ID+".10" {
 		t.Fatal("numeric history cursor did not cross 9/10")
 	}
+	exec(t, pool, `DELETE FROM usage_projection_progress; DELETE FROM usage_fact_projections`)
+	legacyView, err := s.GetUsageHistory(ctx, admin, query)
+	if err != nil || !reflect.DeepEqual(view, legacyView) {
+		t.Fatalf("projected usage differs from legacy read: %v\nprojected=%+v\nlegacy=%+v", err, view, legacyView)
+	}
+	for range 8 {
+		worked, err := s.processReadProjections(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !worked {
+			break
+		}
+	}
+	var ready int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM usage_projection_progress WHERE complete`).Scan(&ready); err != nil || ready != 3 {
+		t.Fatal("old usage captures did not backfill", ready, err)
+	}
+	rebuilt, err := s.GetUsageHistory(ctx, admin, query)
+	if err != nil || !reflect.DeepEqual(view, rebuilt) {
+		t.Fatal("backfilled usage changed the history result", err)
+	}
+	t.Run("only matching cross-capture duplicates conflict", func(t *testing.T) {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		fact := view.Records[0].Fact
+		_, err = tx.Exec(ctx, `INSERT INTO usage_capture_facts(capture_id,upstream_id,fact)
+			SELECT $1,upstream_id,fact FROM usage_capture_facts WHERE capture_id=$2 AND upstream_id=$3`,
+			cb.ID, ca.ID, fact.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO usage_attributions(capture_id,upstream_id,participant_id,binding_id,participant_name,basis)
+			SELECT $1,upstream_id,participant_id,binding_id,participant_name,basis
+			FROM usage_attributions WHERE capture_id=$2 AND upstream_id=$3`, cb.ID, ca.ID, fact.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		firstID, _ := strconv.ParseInt(ca.ID, 10, 64)
+		secondID, _ := strconv.ParseInt(cb.ID, 10, 64)
+		if err := copyUsageProjection(ctx, tx, secondID, a.ID, []UsageFact{fact}); err != nil {
+			t.Fatal(err)
+		}
+		from, until := fact.CreatedAt, fact.CreatedAt.Add(time.Nanosecond)
+		window := UsageSelection{StartAt: from, EndAt: until}
+		windows := map[string][]UsageSelection{ca.ID: {window, window}, cb.ID: {window}}
+		input := AttributedUsageQuery{After: "0", Grain: "day"}
+		result := AttributedUsageView{StartAt: from, EndAt: until, QueryStartAt: &from, QueryEndAt: &until}
+		ids := []int64{firstID, secondID}
+		access := auth.Access{AllData: true}
+		if _, err := readAttributedUsageFacts(ctx, tx, access, input, ids, time.UTC, result, windows); !errors.Is(err, auth.ErrConflict) {
+			t.Fatal("selected duplicate did not conflict", err)
+		}
+		delete(windows, cb.ID)
+		got, err := readAttributedUsageFacts(ctx, tx, access, input, ids, time.UTC, result, windows)
+		if err != nil || got.Summary.RequestCount != "1" {
+			t.Fatal("multiple windows repeated a matching fact", got.Summary, err)
+		}
+	})
 	keySummary := func(value AttributedUsageView, account, participant, key string) AttributedUsageKeyGroup {
 		t.Helper()
 		for _, group := range value.KeyGroups {

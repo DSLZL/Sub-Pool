@@ -11,6 +11,31 @@ import (
 const sourceExpiryMigration = "migrations/038_source_block_expiry.sql"
 const backgroundMonitoringMigration = "migrations/041_background_monitoring.sql"
 const backgroundWorkersMigration = "migrations/042_background_workers.sql"
+const usageProjectionMigration = "migrations/043_usage_fact_projection.sql"
+const weeklyProjectionMigration = "migrations/044_weekly_observation_projection.sql"
+
+func schemaBeforeReadProjections(shape schema) (schema, error) {
+	previous := shape
+	previous.Migrations = maps.Clone(shape.Migrations)
+	delete(previous.Migrations, usageProjectionMigration)
+	delete(previous.Migrations, weeklyProjectionMigration)
+	previous.Tables = maps.Clone(shape.Tables)
+	for _, name := range readProjectionTables {
+		delete(previous.Tables, name)
+	}
+	return withCatalogFingerprint(previous)
+}
+
+func withCatalogFingerprint(shape schema) (schema, error) {
+	body, err := json.Marshal(slices.SortedFunc(maps.Values(shape.Tables), func(a, b tableSchema) int {
+		return strings.Compare(a.Name, b.Name)
+	}))
+	if err != nil {
+		return schema{}, err
+	}
+	shape.Fingerprint = hash(body)
+	return shape, nil
+}
 
 func schemaBeforeBackgroundWorkers(shape schema) (schema, error) {
 	previous := shape
@@ -19,14 +44,7 @@ func schemaBeforeBackgroundWorkers(shape schema) (schema, error) {
 	previous.Tables = maps.Clone(shape.Tables)
 	delete(previous.Tables, "background_work_claims")
 	delete(previous.Tables, "upstream_request_budgets")
-	body, err := json.Marshal(slices.SortedFunc(maps.Values(previous.Tables), func(a, b tableSchema) int {
-		return strings.Compare(a.Name, b.Name)
-	}))
-	if err != nil {
-		return schema{}, err
-	}
-	previous.Fingerprint = hash(body)
-	return previous, nil
+	return withCatalogFingerprint(previous)
 }
 
 func schemaBeforeBackgroundMonitoring(shape schema) (schema, error) {
@@ -93,8 +111,14 @@ func compatibleSnapshot(shape schema, data snapshot) (snapshot, error) {
 	if data.SchemaFingerprint == shape.Fingerprint && reflect.DeepEqual(data.Migrations, shape.Migrations) {
 		return data, nil
 	}
-	if _, present := shape.Migrations[backgroundWorkersMigration]; present {
-		previous, err := schemaBeforeBackgroundWorkers(shape)
+	var priorCatalog func(schema) (schema, error)
+	if _, present := shape.Migrations[weeklyProjectionMigration]; present {
+		priorCatalog = schemaBeforeReadProjections
+	} else if _, present := shape.Migrations[backgroundWorkersMigration]; present {
+		priorCatalog = schemaBeforeBackgroundWorkers
+	}
+	if priorCatalog != nil {
+		previous, err := priorCatalog(shape)
 		if err != nil {
 			return snapshot{}, err
 		}

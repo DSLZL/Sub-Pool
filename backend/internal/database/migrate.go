@@ -90,6 +90,7 @@ func apply(ctx context.Context, pool *pgxpool.Pool, source fs.FS) error {
 	}
 	sort.Strings(names)
 	known := make(map[string]string, len(names))
+	var upgrading, projectionUpgradeChecked bool
 	for _, name := range names {
 		body, err := fs.ReadFile(source, name)
 		if err != nil {
@@ -100,6 +101,7 @@ func apply(ctx context.Context, pool *pgxpool.Pool, source fs.FS) error {
 		var applied string
 		err = tx.QueryRow(ctx, `SELECT digest FROM schema_migrations WHERE name=$1`, name).Scan(&applied)
 		if err == nil {
+			upgrading = true
 			if applied != digest {
 				telemetry.Error(ctx, "migration_digest", ErrMigrationMismatch, slog.String("migration", name))
 				return fmt.Errorf("applied migration changed: %s", name)
@@ -108,6 +110,13 @@ func apply(ctx context.Context, pool *pgxpool.Pool, source fs.FS) error {
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
+		}
+		if upgrading && !projectionUpgradeChecked &&
+			(name == "migrations/043_usage_fact_projection.sql" || name == "migrations/044_weekly_observation_projection.sql") {
+			if err := checkProjectionUpgrade(ctx, tx); err != nil {
+				return err
+			}
+			projectionUpgradeChecked = true
 		}
 		if _, err = tx.Exec(ctx, string(body)); err != nil {
 			telemetry.Error(ctx, "migration_apply", err, slog.String("migration", name))
@@ -137,4 +146,23 @@ func apply(ctx context.Context, pool *pgxpool.Pool, source fs.FS) error {
 	}
 	rows.Close()
 	return tx.Commit(ctx)
+}
+
+func checkProjectionUpgrade(ctx context.Context, tx pgx.Tx) error {
+	// A running older process can still write raw rows after the migration.
+	var otherRuntime bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid
+		WHERE l.locktype='advisory' AND l.granted AND l.objsubid=1
+		AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
+		AND l.classid=($1::bigint>>32)::oid AND l.objid=($1::bigint & 4294967295)::oid
+		AND a.application_name IS DISTINCT FROM current_setting('application_name'))`, runtimeLock).Scan(&otherRuntime)
+	if err != nil {
+		return err
+	}
+	if otherRuntime {
+		telemetry.Log(ctx, slog.LevelError, "stop other Sub-Pool instances before installing the read projections")
+		return ErrRuntimeBusy
+	}
+	return nil
 }

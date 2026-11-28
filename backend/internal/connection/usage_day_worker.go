@@ -202,6 +202,9 @@ func saveUsageDayCapture(ctx context.Context, tx pgx.Tx, job *usageDayJob, accou
 		if err != nil {
 			return err
 		}
+		if err := markUsageProjectionComplete(ctx, tx, id); err != nil {
+			return err
+		}
 		job.workCapture = &id
 	}
 	id, err := strconv.ParseInt(*job.workCapture, 10, 64)
@@ -215,6 +218,9 @@ func saveUsageDayCapture(ctx context.Context, tx pgx.Tx, job *usageDayJob, accou
 				return []any{id, logID, batch.facts[i]}, err
 			}))
 		if err != nil {
+			return err
+		}
+		if err := copyUsageProjection(ctx, tx, id, account.ID, batch.facts); err != nil {
 			return err
 		}
 		if err := attributeUsage(ctx, tx, *job.workCapture, account.SourceID, batch.facts); err != nil {
