@@ -65,15 +65,41 @@ const usageSources = z.object({
     : value.pages_read > 0 && value.upstream_total !== null && (value.state === "exhausted"
       ? value.read.state === "available" && value.scanned_count === value.upstream_total
       : BigInt(value.scanned_count) === BigInt(value.pages_read) * 100n && BigInt(value.scanned_count) < BigInt(value.upstream_total))));
+const day = z.iso.date();
+const localSourceLimits = ["PUBLISHED_DAYS_ONLY", "BEFORE_BINDING_UNCOVERED", "UNCOLLECTED_DAYS_UNKNOWN", "WALLET_DEDUCTION_UNVERIFIED"] as const;
+const localUsageSources = z.object({
+  state: z.enum(["recorded", "insufficient", "unavailable"]),
+  accounts: z.array(z.object({ upstream_account_id: revision, managed_account_id: objectID }).strict()),
+  published_account_days: count, pending_account_days: count,
+  first_day: day.nullable(), last_day: day.nullable(),
+  limitations: z.array(z.enum([...localSourceLimits, "LOCAL_LOOKUP_UNAVAILABLE"])),
+}).strict().refine(value => {
+  const { state, accounts, first_day: first, last_day: last, published_account_days: published, pending_account_days: pending, limitations } = value;
+  if (!count.safeParse(published).success || accounts.some(row => !revision.safeParse(row.upstream_account_id).success)) return false;
+  const unavailable = state === "unavailable";
+  return (state === "recorded") === (accounts.length > 0)
+    && (published === "0" ? first === null && last === null : first !== null && last !== null && first <= last)
+    && (!unavailable || published === "0" && pending === "0")
+    && accounts.length <= BigInt(published)
+    && accounts.every((row, i) => {
+      const previous = accounts[i - 1];
+      return previous === undefined || BigInt(row.upstream_account_id) > BigInt(previous.upstream_account_id);
+    })
+    && localSourceLimits.every(reason => limitations.includes(reason))
+    && limitations.length === localSourceLimits.length + Number(unavailable)
+    && limitations.includes("LOCAL_LOOKUP_UNAVAILABLE") === unavailable;
+});
 export const walletRead = z.object({
   id: revision, participant_id: objectID, binding_id: revision, source_id: objectID, connection_revision: revision,
   attempted_at: timestamp, participant_revision: revision, upstream_user_id: revision, read_at: timestamp.nullable(),
   balance: field, frozen_balance: field.refine(value => value.value === null || !value.value.startsWith("-")),
   read: check.extend({ id: z.literal("users.read") }), field_authority: check.extend({ id: z.literal("users.balance.read") }),
-  unit: z.enum(["native_wallet", "simulated_wallet_usd"]), usage_sources: usageSources.optional(), simulation: simulation.optional(), simulation_scope: simulationScope.optional(),
+  unit: z.enum(["native_wallet", "simulated_wallet_usd"]), usage_sources: usageSources.optional(), local_usage_sources: localUsageSources.optional(),
+  simulation: simulation.optional(), simulation_scope: simulationScope.optional(),
 }).strict().refine(value => (value.read_at !== null) === (value.read.state === "available"))
   .refine(value => value.read_at === null || (usageNanos(value.read_at) ?? 0n) >= (usageNanos(value.attempted_at) ?? 1n))
   .refine(value => value.balance.value === null && value.frozen_balance.value === null || value.read.state === "available" && value.field_authority.state === "available")
+  .refine(value => value.local_usage_sources === undefined || value.unit === "native_wallet" && value.usage_sources === undefined)
   .refine(value => (value.unit === "simulated_wallet_usd") === (value.simulation !== undefined)
     && [value.balance, value.frozen_balance].every(field => field.state !== "reported" || field.reason === (value.simulation ? "SIMULATED_FIELD_REPORTED" : "NATIVE_FIELD_REPORTED"))
     && (value.simulation_scope === undefined || value.simulation !== undefined && value.simulation_scope.epoch === value.simulation.epoch
@@ -141,7 +167,7 @@ const view = summary.extend({
   .refine(value => value.visibility === "all_recorded_sources" ? value.needs_recalculation === (value.current_state === "recalculation_required")
     : value.needs_recalculation === null && value.latest_recommendation === null && value.current_state === "unavailable"
       && value.current_target === null && value.contributions.every(row => row.simulation_proof === undefined)
-      && [value.latest_read, value.last_confirmed_read].every(read => read?.usage_sources === undefined && read?.simulation_scope === undefined))
+      && [value.latest_read, value.last_confirmed_read].every(read => read?.usage_sources === undefined && read?.local_usage_sources === undefined && read?.simulation_scope === undefined))
   .refine(value => value.current_state === "scenario" ? value.latest_recommendation?.complete === true && value.current_target !== null && JSON.stringify(value.current_target) === JSON.stringify(value.latest_recommendation.target)
     && value.read_references_current && value.latest_recommendation.participant_revision === value.participant_revision
     && value.latest_recommendation.expires_at !== null && (usageNanos(value.checked_at) ?? 1n) < (usageNanos(value.latest_recommendation.expires_at) ?? 0n) : value.current_target === null)

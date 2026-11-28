@@ -29,6 +29,25 @@ function operation(n: number, participant = 1, admin = true) {
 }
 const history = (requests: ReturnType<typeof operation>[], next_after: string | null = null) => ({ participant_id: "", start_at: "", end_at: "", requests, next_after });
 
+test("wallet display shows published account days amid incomplete local coverage", () => {
+  const wallet = view();
+  const limitations = ["PUBLISHED_DAYS_ONLY", "BEFORE_BINDING_UNCOVERED", "UNCOLLECTED_DAYS_UNKNOWN", "WALLET_DEDUCTION_UNVERIFIED"];
+  const local = { state: "recorded", accounts: [{ upstream_account_id: "9223372036854775807", managed_account_id: id(8) }],
+    published_account_days: "2", pending_account_days: "1", first_day: "2026-11-05", last_day: "2026-11-06", limitations };
+  const withSources = (local_usage_sources: unknown) => walletRow(walletsOutputs.get.parse({
+    ...wallet, latest_read: { ...wallet.latest_read, local_usage_sources },
+  }), []);
+  const recorded = withSources(local);
+  assert.match(recorded.readNote, /本地已记录消费账号 #9223372036854775807/);
+  assert.match(recorded.readNote, /2 个账号日 · 2026-11-05 至 2026-11-06（UTC），已知待覆盖 1 个/);
+  assert.match(recorded.readNote, /绑定前及未采集日期的用量未知/);
+  const empty = { ...local, state: "insufficient", accounts: [], published_account_days: "0", first_day: null, last_day: null };
+  assert.match(withSources(empty).readNote, /本地消费来源资料不足/);
+  const failed = withSources({ ...empty, state: "unavailable", pending_account_days: "0", limitations: [...limitations, "LOCAL_LOOKUP_UNAVAILABLE"] });
+  assert.match(failed.readNote, /本地消费来源暂不可读/);
+  assert.equal(failed.balance, recorded.balance);
+});
+
 test("simulated operation display distinguishes independently confirmed proof, uncertainty and private summaries", () => {
   const marker = { protocol: "sub-pool-simulator-v1", environment: "simulated", epoch: id(900) };
   const before = { ...marker, user_id: "21", balance: "95", frozen_balance: "0", wallet_version: "7", ledger_revision: "17", closed_through: "2026-11-07T12:00:00Z",

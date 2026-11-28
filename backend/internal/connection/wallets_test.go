@@ -33,8 +33,7 @@ type walletFixture struct {
 	entered         chan struct{}
 	release         chan struct{}
 	block           atomic.Bool
-	usageRows       atomic.Value
-	usageHandler    atomic.Value
+	usageRequests   atomic.Int32
 }
 
 func newWalletFixture(t *testing.T, bearer bool) *walletFixture {
@@ -44,7 +43,6 @@ func newWalletFixture(t *testing.T, bearer bool) *walletFixture {
 	f.balance.Store("-17.000000000000000001")
 	f.frozen.Store("2.5")
 	f.authorityStatus.Store(http.StatusForbidden)
-	f.usageRows.Store(map[string][]map[string]any{})
 	f.authorityBody.Store(`{"items":[],"total":0,"page":1,"page_size":1,"pages":1,"total_recharged":0}`)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.calls.Add(1)
@@ -83,15 +81,9 @@ func newWalletFixture(t *testing.T, bearer bool) *walletFixture {
 			row["balance"], row["frozen_balance"] = json.RawMessage(f.balance.Load().(string)), json.RawMessage(f.frozen.Load().(string))
 			respond(w, row)
 		case r.URL.Path == "/api/v1/admin/usage":
-			if handler := f.usageHandler.Load(); handler != nil {
-				handler.(http.HandlerFunc)(w, r)
-				return
-			}
-			items := f.usageRows.Load().(map[string][]map[string]any)[r.URL.Query().Get("account_id")]
-			if items == nil {
-				items = []map[string]any{}
-			}
-			respond(w, map[string]any{"items": items, "total": len(items), "page": 1, "page_size": 100})
+			f.usageRequests.Add(1)
+			t.Error("wallet refresh requested upstream usage")
+			http.NotFound(w, r)
 		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/accounts/"):
 			id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/accounts/"))
 			respond(w, fullManagedAccount(id, "wallet-root-"+strconv.Itoa(id)))
@@ -261,7 +253,8 @@ func TestWalletOpaqueKeyRequiresIndependentBalanceAuthority(t *testing.T) {
 	f.balance.Store("0")
 	before := f.calls.Load()
 	first, err := f.s.RefreshWallet(ctx, f.token, walletExpected(f.p, f.c, "0"))
-	if err != nil || first.FieldAuthority.State != "available" || first.Balance.Value == nil || *first.Balance.Value != "0" || first.FrozenBalance.Value == nil || *first.FrozenBalance.Value != "2.5" || f.calls.Load()-before != 3 {
+	if err != nil || first.FieldAuthority.State != "available" || first.Balance.Value == nil || *first.Balance.Value != "0" ||
+		first.FrozenBalance.Value == nil || *first.FrozenBalance.Value != "2.5" || f.calls.Load()-before != 2 || f.usageRequests.Load() != 0 {
 		t.Fatal("qualified key lost exact independent fields or used another authority", first, err)
 	}
 	head := first.ID

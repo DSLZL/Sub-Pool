@@ -33,6 +33,11 @@ func TestSub2APIFixtureConnectionAndUsage(t *testing.T) {
 			versionReads.Add(1)
 		case "/api/v1/admin/usage":
 			usageReads.Add(1)
+			q := r.URL.Query()
+			if q.Get("page_size") == "1000" && (q.Get("page") != "1" || q.Get("timezone") != "UTC" ||
+				q.Get("start_date") == "" || q.Get("start_date") != q.Get("end_date")) {
+				t.Error("capacity probe lost its bounded UTC date range")
+			}
 		}
 		fixture.ServeHTTP(w, r)
 	}))
@@ -43,10 +48,10 @@ func TestSub2APIFixtureConnectionAndUsage(t *testing.T) {
 	}
 	d, err := s.Test(ctx, token, TestInput{Revision: c.Revision, BaseURL: upstream.URL})
 	if err != nil || !d.Saved || d.SourceID == nil || *d.SourceID != *c.SourceID ||
-		d.Version == nil || *d.Version != "0.2.23" || d.RunMode == nil || *d.RunMode != "standard" {
+		d.Version == nil || *d.Version != "0.2.23" || d.RunMode == nil || *d.RunMode != "standard" || d.UsagePageSize != 1000 {
 		t.Fatalf("fixture diagnostic failed: %+v %v", d, err)
 	}
-	if versionReads.Load() != 1 || usageReads.Load() != 2 {
+	if versionReads.Load() != 1 || usageReads.Load() != 3 {
 		t.Fatalf("unexpected diagnostic request counts: version %d, usage %d", versionReads.Load(), usageReads.Load())
 	}
 	states := make(map[string]string)

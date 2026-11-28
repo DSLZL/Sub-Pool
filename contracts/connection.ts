@@ -41,11 +41,14 @@ export const capabilityCheck = z.object({
 export const diagnostic = z.object({
   checked_at: timestamp, revision, source_id: objectID.nullable(), saved: z.boolean(),
   version: z.string().min(1).max(128).nullable(), version_since: timestamp.optional(), run_mode: z.enum(["standard", "simple"]).nullable(),
+  usage_page_size: z.literal([100, 500, 1000]).optional(),
   checks: z.array(capabilityCheck).length(12).refine(checks => new Set(checks.map(check => check.id)).size === 12),
 }).strict().refine(value => (value.version !== null) === (value.checks.find(check => check.id === "version.read")?.state === "available")
   && (value.run_mode !== null) === (value.checks.find(check => check.id === "run_mode")?.state === "available")
   && (!value.saved || value.source_id !== null)
   && (!value.version_since || value.version !== null)
+  && (value.usage_page_size === undefined || value.version === "0.2.23"
+    && value.checks.some(check => check.id === "usage.read" && (check.state === "available" || check.reason === "NO_VISIBLE_RESOURCE")))
   && value.checks.every(check => {
     if (check.reason === "VERIFIED_WRITE") return value.saved && value.version_since !== undefined && value.run_mode === "standard";
     if (check.id === "quota.read" && check.state === "available") return value.saved && check.reason === "VERIFIED_PASSIVE_QUOTA";

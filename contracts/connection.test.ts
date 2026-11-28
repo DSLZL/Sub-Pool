@@ -53,6 +53,14 @@ test("version qualification and readable mode have independent diagnostics", () 
   assert.ok(diagnostic.safeParse(preview).success);
   assert.ok(diagnostic.safeParse({ ...preview, version: "0.2.23",
     checks: [{ ...version, reason: "VERIFIED_READ" }, jwtMode, ...other] }).success);
+  const qualified = { ...preview, version: "0.2.23",
+    checks: [{ ...version, reason: "VERIFIED_READ" }, jwtMode, ...other.map(check => check.id === "usage.read"
+      ? { ...check, reason: "NO_VISIBLE_RESOURCE", http_status: 200, latency_ms: 1 } : check)] };
+  for (const usage_page_size of [100, 500, 1_000]) {
+    assert.ok(diagnostic.safeParse({ ...qualified, usage_page_size }).success);
+  }
+  assert.equal(diagnostic.safeParse({ ...qualified, usage_page_size: 1_001 }).success, false);
+  assert.equal(diagnostic.safeParse({ ...preview, usage_page_size: 1_000 }).success, false);
   assert.ok(diagnostic.safeParse({ ...preview, run_mode: null, checks: [version,
     { ...jwtMode, state: "unverified", reason: "MODE_REQUIRES_JWT", http_status: null, latency_ms: null }, ...other] }).success);
   assert.equal(diagnostic.safeParse({ ...preview, version: null }).success, false);

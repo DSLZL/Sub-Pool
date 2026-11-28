@@ -128,14 +128,21 @@ export function walletRow(view: WalletView, operations: WalletApplication[], tim
   let sourceNote = "";
   if (view.visibility === "all_recorded_sources") {
     const sources = latest?.usage_sources;
+    const local = latest?.local_usage_sources;
     if (latest?.simulation_scope) sourceNote = ` 模拟来源 ${latest.simulation_scope.source_account_ids.length} · ${latest.simulation_scope.scope_complete && latest.simulation_scope.ledger_closed ? "账本完整" : "账本待核对"}。`;
+    else if (local?.state === "unavailable") sourceNote = " 本地消费来源暂不可读。";
+    else if (local) {
+      const range = local.first_day === local.last_day ? local.first_day : `${local.first_day} 至 ${local.last_day}`;
+      const coverage = range ? ` · ${range}（UTC）` : "";
+      const accounts = local.accounts.map(account => `#${account.upstream_account_id}`).join("、");
+      sourceNote = ` ${accounts ? `本地已记录消费账号 ${accounts}` : "本地消费来源资料不足"}。已发布 ${local.published_account_days} 个账号日${coverage}，已知待覆盖 ${local.pending_account_days} 个。绑定前及未采集日期的用量未知。`;
+    }
     else if (!sources) sourceNote = "暂无来源。";
     else if (sources.state === "failed") sourceNote = "来源不可读。";
     else {
       const managed = sources.accounts.filter(row => row.managed_account_id !== null).length;
       sourceNote = `${sources.state === "exhausted" ? "已查来源" : "部分来源"} ${sources.accounts.length} · 纳管 ${managed} · 未纳管 ${sources.accounts.length - managed}。`;
     }
-    if (!latest?.simulation) sourceNote += "";
   }
   return {
     id: view.participant_id, name: view.name, upstreamUserId: view.upstream_user_id, enabled: view.enabled,

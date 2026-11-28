@@ -366,7 +366,7 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
       await expect(hint).toHaveClass(/\bfixed\b/);
 
       const touch = await browser.newContext({
-        storageState: await page.context().storageState(), viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true,
+        storageState: await page.context().storageState(), viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, timezoneId: "UTC",
       });
       try {
         const phone = await touch.newPage();
@@ -434,6 +434,7 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
       await button(page, "刷新钱包读数").click();
       await expect(wallet.getByRole("cell", { name: /^100(?:\.00?)?$/ })).toBeVisible();
       await expect(wallet.getByRole("cell", { name: /^0(?:\.0+)?$/ })).toBeVisible();
+      await expect(wallet.locator("time")).toHaveAttribute("title", /本地消费来源资料不足/);
 
       await open("/console/connection");
       await expect(button(page, "测试连接")).toBeEnabled();

@@ -371,8 +371,8 @@ func TestUsageDaysRecheckChangedFactsAndScheduleOpenDay(t *testing.T) {
 	if day := status(openInput); day.State != "partial" || day.Records != "105" {
 		t.Fatalf("open day did not append: %+v", day)
 	}
-	if calls = openCalls.Load() - calls; calls > 5 {
-		t.Fatalf("open day did not reuse its checkpoint: %d requests", calls)
+	if calls = openCalls.Load() - calls; calls != 4 {
+		t.Fatalf("open day should share its tail and data request and recheck both boundaries: %d requests", calls)
 	}
 	var priorCapture string
 	if err = pool.QueryRow(ctx, `SELECT work_capture_id::text FROM usage_day_jobs WHERE account_id=$1 AND day=$2`, a.ID, today).Scan(&priorCapture); err != nil {

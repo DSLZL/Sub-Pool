@@ -11,10 +11,14 @@ import (
 	"time"
 )
 
-const usageDayPagesPerBatch = 8
+const (
+	usageDayPagesPerBatch = 8
+	usageDayRowsPerBatch  = 1000
+)
 
 type usageDayCheckpoint struct {
 	Version    int              `json:"version,omitempty"`
+	PageSize   int              `json:"page_size,omitempty"`
 	Anchored   bool             `json:"anchored"`
 	Anchor     int64            `json:"anchor"`
 	Total      int64            `json:"total"`
@@ -64,7 +68,32 @@ func (b *usageDayBatch) changed(now time.Time) {
 }
 
 func (p usageDayCheckpoint) restart() usageDayCheckpoint {
-	return usageDayCheckpoint{Version: 1, Weekly: p.Weekly, WeeklyOnly: p.WeeklyOnly}
+	return (usageDayCheckpoint{Weekly: p.Weekly, WeeklyOnly: p.WeeklyOnly}).withPageSize(p.pageSize())
+}
+
+func (p usageDayCheckpoint) pageSize() int {
+	if p.Version == 2 && (p.PageSize == 500 || p.PageSize == 1000) {
+		return p.PageSize
+	}
+	return usagePageSize
+}
+
+func (p usageDayCheckpoint) withPageSize(size int) usageDayCheckpoint {
+	p.Version, p.PageSize = 1, 0
+	if size == 500 || size == 1000 {
+		p.Version, p.PageSize = 2, size
+	}
+	return p
+}
+
+func (c storedConfig) usageDayPageSize() int {
+	d := c.Diagnostic
+	if d != nil && !c.reverificationRequired && d.Saved && d.Revision == c.Revision &&
+		c.SourceID != nil && d.SourceID != nil && *d.SourceID == *c.SourceID && d.Version != nil && *d.Version == "0.2.23" &&
+		(d.UsagePageSize == 500 || d.UsagePageSize == 1000) {
+		return d.UsagePageSize
+	}
+	return usagePageSize
 }
 
 type usageDayPage struct {
@@ -84,7 +113,7 @@ func (s *Service) usageDayPage(ctx context.Context, c storedConfig, kind, secret
 	if check.State != "available" {
 		return result, check
 	}
-	data, ok := parsePage(body, page, size)
+	data, ok := parsePageShape(body, page, size)
 	if !ok {
 		return result, invalid(check)
 	}
@@ -102,6 +131,10 @@ func (s *Service) usageDayPage(ctx context.Context, c storedConfig, kind, secret
 			return usageDayPage{}, check
 		}
 		result.facts, result.ids = append(result.facts, fact), append(result.ids, id)
+	}
+	if *data.PageSize != size {
+		check.pageSizeMismatch = unambiguousPageControls(body)
+		return usageDayPage{}, invalid(check)
 	}
 	result.total = *data.Total
 	return result, check
@@ -128,20 +161,33 @@ func (s *Service) scanUsageDayBatch(ctx context.Context, j usageDayJob, c stored
 	revisit := slices.ContainsFunc(ranges, func(r usageDayRange) bool {
 		return !usageDayRangesCover(p.Scope, r.intersect(p.Omitted))
 	})
-	if rebind || p.Anchored && (p.Version != 1 || revisit) {
+	switch {
+	case rebind:
+		*p, b.reset = p.restart().withPageSize(c.usageDayPageSize()), true
+	case p.Anchored && (revisit || p.Version != 1 && p.pageSize() == usagePageSize):
 		*p, b.reset = p.restart(), true
+	case p.Version == 0 && !p.Anchored:
+		*p = p.withPageSize(c.usageDayPageSize())
 	}
-	p.Version = 1
+	size := p.pageSize()
 	p.Scope = ranges
 	day := j.day.Format(weeklyDate)
-	fetch := func(page, size int, order string) (usageDayPage, bool) {
-		rows, check := s.usageDayPage(ctx, c, kind, secret, a.UpstreamID, day, page, size, order)
+	fetch := func(page, pageSize int, order string) (usageDayPage, bool) {
+		rows, check := s.usageDayPage(ctx, c, kind, secret, a.UpstreamID, day, page, pageSize, order)
 		b.read = check
 		if check.State == "available" {
 			return rows, true
 		}
 		if check.Reason == "PAGINATION_CHANGED" {
 			b.changed(now)
+		} else if size > usagePageSize && pageSize == size && (check.bodyTooLarge || check.pageSizeMismatch) {
+			next := usagePageSize
+			if size == 1000 {
+				next = 500
+			}
+			*p, b.facts, b.reset = p.restart().withPageSize(next), nil, true
+			b.wait(check, now)
+			b.retryAt = now
 		} else {
 			b.wait(check, now)
 		}
@@ -166,9 +212,17 @@ func (s *Service) scanUsageDayBatch(ctx context.Context, j usageDayJob, c stored
 		}
 		p.Anchored, p.Anchor, p.Total, p.PinnedAt = true, anchor, head.total, now
 	}
+	var repaired usageDayPage
+	var repairPage int
+	workPage := func(page int) (usageDayPage, bool) {
+		if page == repairPage {
+			return repaired, true
+		}
+		return fetch(page, size, "asc")
+	}
 	if len(p.Repair) > 0 && j.checkpoint.Seen == j.checkpoint.Total {
 		target := p.Repair[p.NextRepair%len(p.Repair)]
-		checked, ok := fetch(target.Page, usagePageSize, "asc")
+		checked, ok := fetch(target.Page, size, "asc")
 		if !ok {
 			return b, nil
 		}
@@ -185,11 +239,14 @@ func (s *Service) scanUsageDayBatch(ctx context.Context, j usageDayJob, c stored
 			return b, nil
 		}
 		p.NextRepair = (p.NextRepair + 1) % len(p.Repair)
+		repaired, repairPage = checked, target.Page
 	}
-	if p.Seen > 0 {
-		page := int((p.Seen-1)/usagePageSize) + 1
-		count := int((p.Seen-1)%usagePageSize) + 1
-		previous, ok := fetch(page, usagePageSize, "asc")
+	// A partial next page verifies its already consumed prefix in the data loop.
+	width := int64(size)
+	if p.Seen > 0 && (p.Seen == p.Total || p.Seen%width == 0) {
+		page := int((p.Seen-1)/width) + 1
+		count := int((p.Seen-1)%width) + 1
+		previous, ok := workPage(page)
 		if !ok {
 			return b, nil
 		}
@@ -206,16 +263,16 @@ func (s *Service) scanUsageDayBatch(ctx context.Context, j usageDayJob, c stored
 			return b, nil
 		}
 	}
-	for pages := 0; pages < usageDayPagesPerBatch && ctx.Err() == nil; pages++ {
-		page, skip := int(p.Seen/usagePageSize)+1, int(p.Seen%usagePageSize)
+	for pages := 0; pages < min(usageDayPagesPerBatch, usageDayRowsPerBatch/size) && ctx.Err() == nil; pages++ {
+		page, skip := int(p.Seen/width)+1, int(p.Seen%width)
 		if p.Seen == p.Total && p.FirstPage != "" {
 			break
 		}
-		out, ok := fetch(page, usagePageSize, "asc")
+		out, ok := workPage(page)
 		if !ok {
 			return b, nil
 		}
-		take := int(min(p.Total-p.Seen, int64(usagePageSize-skip)))
+		take := int(min(p.Total-p.Seen, int64(size-skip)))
 		if out.total < p.Total || len(out.ids) < skip+take {
 			b.changed(now)
 			return b, nil
@@ -283,11 +340,11 @@ func (s *Service) scanUsageDayBatch(ctx context.Context, j usageDayJob, c stored
 	if p.Seen != p.Total || p.FirstPage == "" || ctx.Err() != nil {
 		return b, nil
 	}
-	first, ok := fetch(1, usagePageSize, "asc")
+	first, ok := fetch(1, size, "asc")
 	if !ok {
 		return b, nil
 	}
-	count := int(min(p.Total, usagePageSize))
+	count := int(min(p.Total, width))
 	if len(first.facts) < count || first.total < p.Total {
 		b.changed(now)
 		return b, nil
@@ -300,10 +357,10 @@ func (s *Service) scanUsageDayBatch(ctx context.Context, j usageDayJob, c stored
 		b.changed(now)
 		return b, nil
 	}
-	if p.Total > usagePageSize {
-		page := int((p.Total-1)/usagePageSize) + 1
-		count := int((p.Total-1)%usagePageSize) + 1
-		last, ok := fetch(page, usagePageSize, "asc")
+	if p.Total > width {
+		page := int((p.Total-1)/width) + 1
+		count := int((p.Total-1)%width) + 1
+		last, ok := fetch(page, size, "asc")
 		if !ok {
 			return b, nil
 		}

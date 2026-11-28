@@ -35,6 +35,8 @@ type Check struct {
 	retryableNetwork bool
 	admissionDenied  bool
 	attempted        bool
+	bodyTooLarge     bool
+	pageSizeMismatch bool
 }
 
 type CapabilityEvidence struct {
@@ -44,14 +46,15 @@ type CapabilityEvidence struct {
 }
 
 type Diagnostic struct {
-	CheckedAt    time.Time  `json:"checked_at"`
-	Revision     string     `json:"revision"`
-	SourceID     *string    `json:"source_id"`
-	Saved        bool       `json:"saved"`
-	Version      *string    `json:"version"`
-	VersionSince *time.Time `json:"version_since,omitempty"`
-	RunMode      *string    `json:"run_mode"`
-	Checks       []Check    `json:"checks"`
+	CheckedAt     time.Time  `json:"checked_at"`
+	Revision      string     `json:"revision"`
+	SourceID      *string    `json:"source_id"`
+	Saved         bool       `json:"saved"`
+	Version       *string    `json:"version"`
+	VersionSince  *time.Time `json:"version_since,omitempty"`
+	RunMode       *string    `json:"run_mode"`
+	Checks        []Check    `json:"checks"`
+	UsagePageSize int        `json:"usage_page_size,omitempty"`
 }
 
 type upstreamClient struct {
@@ -61,6 +64,8 @@ type upstreamClient struct {
 }
 
 var errRedirect = errors.New("upstream redirect refused")
+
+const upstreamJSONLimit = 2 << 20
 
 const (
 	DefaultUpstreamReadTimeout    = 15 * time.Second
@@ -314,8 +319,9 @@ func (u *upstreamClient) requestWithKey(ctx context.Context, method, base, path,
 		}
 		return nil, check
 	}
-	body, ok := readUpstreamJSON(res)
+	body, ok, tooLarge := readUpstreamJSON(res)
 	if !ok {
+		check.bodyTooLarge = tooLarge
 		return nil, invalid(check)
 	}
 	check.State, check.Reason = "available", "VERIFIED_READ"
@@ -339,17 +345,18 @@ func (u *upstreamClient) requestWithKey(ctx context.Context, method, base, path,
 	return response["data"], check
 }
 
-func readUpstreamJSON(res *http.Response) ([]byte, bool) {
+func readUpstreamJSON(res *http.Response) ([]byte, bool, bool) {
 	typ, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	if err != nil || typ != "application/json" {
-		return nil, false
+		return nil, false, false
 	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, (2<<20)+1))
-	return body, err == nil && len(body) <= 2<<20
+	body, err := io.ReadAll(io.LimitReader(res.Body, upstreamJSONLimit+1))
+	tooLarge := len(body) > upstreamJSONLimit
+	return body, err == nil && !tooLarge, tooLarge
 }
 
 func nativeSimpleModeResponse(res *http.Response) bool {
-	body, ok := readUpstreamJSON(res)
+	body, ok, _ := readUpstreamJSON(res)
 	if !ok || !utf8.Valid(body) || !json.Valid(body) {
 		return false
 	}
@@ -368,14 +375,38 @@ type pageData struct {
 }
 
 func parsePage(body json.RawMessage, page, size int) (pageData, bool) {
+	result, valid := parsePageShape(body, page, size)
+	return result, valid && *result.PageSize == size
+}
+
+func parsePageShape(body json.RawMessage, page, maxSize int) (pageData, bool) {
 	var result pageData
 	err := decode(body, &result)
-	valid := err == nil && result.Items != nil && result.Total != nil && *result.Total >= 0 && result.Page != nil && *result.Page == page && result.PageSize != nil && *result.PageSize == size && len(result.Items) <= size && int64(len(result.Items)) <= *result.Total
-	if valid {
-		remaining := *result.Total - int64(page-1)*int64(size)
-		valid = int64(len(result.Items)) == max(0, min(int64(size), remaining))
+	if err != nil || result.Items == nil || result.Total == nil || *result.Total < 0 ||
+		result.Page == nil || *result.Page != page || result.PageSize == nil || *result.PageSize < 1 || *result.PageSize > maxSize {
+		return result, false
 	}
-	return result, valid
+	size := int64(*result.PageSize)
+	remaining := *result.Total - int64(page-1)*size
+	return result, int64(len(result.Items)) == max(0, min(size, remaining))
+}
+
+func unambiguousPageControls(body json.RawMessage) bool {
+	fields, ok := usageObject(body)
+	if !ok {
+		return false
+	}
+	for _, name := range []string{"items", "total", "page", "page_size"} {
+		if fields[name] == nil {
+			return false
+		}
+		for key := range fields {
+			if key != name && strings.EqualFold(key, name) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 type TestInput struct {
@@ -522,6 +553,7 @@ func (u *upstreamClient) diagnose(ctx context.Context, base, kind, secret string
 		}(i)
 	}
 	wg.Wait()
+	var usageItemBytes int
 	for i := range paths {
 		if result.Checks[i].State != "available" {
 			continue
@@ -562,6 +594,8 @@ func (u *upstreamClient) diagnose(ctx context.Context, base, kind, secret string
 				}
 				if decode(page.Items[0], &usage) != nil || usage.ID <= 0 || usage.CreatedAt.IsZero() || !validNumber(usage.TotalCost) || !validNumber(usage.ActualCost) {
 					result.Checks[i] = invalid(result.Checks[i])
+				} else {
+					usageItemBytes = len(page.Items[0])
 				}
 			} else if i == 4 {
 				var user struct {
@@ -588,7 +622,35 @@ func (u *upstreamClient) diagnose(ctx context.Context, base, kind, secret string
 		unknown("quota.read", "ACCOUNT_CHECK_REQUIRED"), unknown("wallet.write", "WRITE_NOT_PROBED"),
 		unknown("scheduling.write", "WRITE_NOT_PROBED"), unknown("pricing.write", "WRITE_NOT_PROBED"), pricingCheck)
 	result.projectVersionCompatibility()
+	if result.Version != nil && *result.Version == "0.2.23" &&
+		(result.Checks[3].State == "available" || result.Checks[3].Reason == "NO_VISIBLE_RESOURCE") {
+		result.UsagePageSize = u.probeUsagePageSize(ctx, base, kind, secret, usageItemBytes)
+	}
 	return result
+}
+
+func (u *upstreamClient) probeUsagePageSize(ctx context.Context, base, kind, secret string, itemBytes int) int {
+	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
+	// Leave headroom for rows with more populated fields than the diagnostic sample.
+	const itemBudget = upstreamJSONLimit * 9 / 10
+	size := 500
+	switch {
+	case itemBytes > 0 && itemBytes+1 <= itemBudget/1000:
+		size = 1000
+	case itemBytes+1 > itemBudget/500:
+		size = usagePageSize
+	}
+	day := time.Now().UTC().AddDate(0, 0, 1).Format(weeklyDate)
+	path := "/api/v1/admin/usage?page=1&page_size=" + strconv.Itoa(size) + "&timezone=UTC&sort_by=id&sort_order=asc&start_date=" + day + "&end_date=" + day
+	body, check := u.get(ctx, base, path, kind, secret, "usage.read", true)
+	if check.State == "available" {
+		page, valid := parsePageShape(body, 1, size)
+		if valid && (*page.PageSize == 1000 || *page.PageSize == 500 || *page.PageSize == 100) && unambiguousPageControls(body) {
+			return *page.PageSize
+		}
+	}
+	return 0
 }
 
 func (u *upstreamClient) readRunMode(ctx context.Context, base, kind, secret string) (*string, Check) {

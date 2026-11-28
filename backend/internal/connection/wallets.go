@@ -12,17 +12,18 @@ import (
 )
 
 type WalletReadSnapshot struct {
-	ParticipantRevision string                 `json:"participant_revision"`
-	UpstreamUserID      string                 `json:"upstream_user_id"`
-	ReadAt              *time.Time             `json:"read_at"`
-	Balance             WalletField            `json:"balance"`
-	FrozenBalance       WalletField            `json:"frozen_balance"`
-	Read                Check                  `json:"read"`
-	FieldAuthority      Check                  `json:"field_authority"`
-	Unit                string                 `json:"unit"`
-	UsageSources        *WalletUsageSources    `json:"usage_sources,omitempty"`
-	Simulation          *SimulationProvenance  `json:"simulation,omitempty"`
-	SimulationScope     *simulationWalletScope `json:"simulation_scope,omitempty"`
+	ParticipantRevision string                   `json:"participant_revision"`
+	UpstreamUserID      string                   `json:"upstream_user_id"`
+	ReadAt              *time.Time               `json:"read_at"`
+	Balance             WalletField              `json:"balance"`
+	FrozenBalance       WalletField              `json:"frozen_balance"`
+	Read                Check                    `json:"read"`
+	FieldAuthority      Check                    `json:"field_authority"`
+	Unit                string                   `json:"unit"`
+	UsageSources        *WalletUsageSources      `json:"usage_sources,omitempty"`
+	LocalUsageSources   *WalletLocalUsageSources `json:"local_usage_sources,omitempty"`
+	Simulation          *SimulationProvenance    `json:"simulation,omitempty"`
+	SimulationScope     *simulationWalletScope   `json:"simulation_scope,omitempty"`
 }
 
 type WalletRead struct {
@@ -154,11 +155,8 @@ func (s *Service) RefreshWallet(ctx context.Context, token string, in WalletExpe
 		return WalletRead{}, err
 	}
 	qualified := s.readNativeWalletProfile(network, c, p, kind, secret, &out)
-	usage, accounts, err := s.walletUsageSources(ctx, network, token, in, c, p, kind, secret)
 	cancel()
-	if err != nil {
-		return WalletRead{}, err
-	}
+	out.LocalUsageSources = s.walletLocalUsageSources(ctx, c, p)
 	tx, actor, err := s.begin(ctx, token, true)
 	if err != nil {
 		return WalletRead{}, err
@@ -167,10 +165,6 @@ func (s *Service) RefreshWallet(ctx context.Context, token string, in WalletExpe
 	if _, _, err = s.walletRefreshBasis(ctx, tx, in); err != nil {
 		return WalletRead{}, err
 	}
-	if err = resolveWalletUsageAccounts(ctx, tx, p.Binding.SourceID, usage, accounts); err != nil {
-		return WalletRead{}, err
-	}
-	out.UsageSources = usage
 	body, err := json.Marshal(out.WalletReadSnapshot)
 	if err == nil {
 		err = tx.QueryRow(ctx, `INSERT INTO wallet_reads(participant_id,binding_id,source_id,connection_revision,attempted_at,snapshot) VALUES($1,$2,$3,$4,$5,$6) RETURNING id::text`, p.ID, p.Binding.ID, p.Binding.SourceID, c.Revision, out.AttemptedAt, body).Scan(&out.ID)

@@ -180,6 +180,7 @@ func discardUsageWork(ctx context.Context, tx pgx.Tx, job usageDayJob) error {
 func saveUsageDayCapture(ctx context.Context, tx pgx.Tx, job *usageDayJob, account storedAccount, config storedConfig,
 	batch usageDayBatch, started, now time.Time) error {
 	checkpoint := batch.checkpoint
+	pageSize := int64(checkpoint.pageSize())
 	total := strconv.FormatInt(checkpoint.Total, 10)
 	count := strconv.FormatInt(checkpoint.Stored, 10)
 	state := "partial"
@@ -191,7 +192,7 @@ func saveUsageDayCapture(ctx context.Context, tx pgx.Tx, job *usageDayJob, accou
 		AccountRevision: account.Revision, UpstreamAccountID: account.UpstreamID, CollectionDay: job.day.Format(weeklyDate), StartAt: job.day,
 		EndAt: job.day.AddDate(0, 0, 1), StartedAt: started, CapturedAt: now, SourceCurrent: true,
 		ConnectionCurrent: true, State: state, Read: batch.read, TimestampBasis: "native_created_at", Currency: "USD",
-		ScannedCount: strconv.FormatInt(checkpoint.Seen, 10), ObservedCount: count, UpstreamDayTotal: &total, PagesRead: int(max(1, (checkpoint.Seen+usagePageSize-1)/usagePageSize)),
+		ScannedCount: strconv.FormatInt(checkpoint.Seen, 10), ObservedCount: count, UpstreamDayTotal: &total, PagesRead: int(max(1, (checkpoint.Seen+pageSize-1)/pageSize)),
 		Limitations: []string{"RETENTION_UNVERIFIED", "OFFSET_SNAPSHOT_UNVERIFIED", "HISTORICAL_BILLING_PATH_UNKNOWN", "PARTICIPANT_MAPPING_UNAVAILABLE", "REQUEST_START_TIME_UNAVAILABLE"},
 	}
 	if job.workCapture == nil {

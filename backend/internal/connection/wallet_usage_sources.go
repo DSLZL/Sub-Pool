@@ -2,14 +2,7 @@ package connection
 
 import (
 	"context"
-	"encoding/json"
-	"net/url"
-	"sort"
-	"strconv"
-	"strings"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 type WalletUsageSource struct {
@@ -30,124 +23,61 @@ type WalletUsageSources struct {
 	Limitations   []string            `json:"limitations"`
 }
 
-func walletUsagePage(body json.RawMessage, page int, user string, lastID int64) (pageData, []string, int64, bool) {
-	fields, valid := usageObject(body)
-	for _, name := range []string{"items", "total", "page", "page_size"} {
-		if fields[name] == nil {
-			valid = false
-		}
-		for key := range fields {
-			if key != name && strings.EqualFold(key, name) {
-				valid = false
-			}
-		}
-	}
-	data, ok := parsePage(body, page, usagePageSize)
-	if !valid || !ok {
-		return pageData{}, nil, lastID, false
-	}
-	accounts := make([]string, 0, len(data.Items))
-	for _, item := range data.Items {
-		row, ok := usageObject(item)
-		id, idOK := usageID(row["id"], true)
-		userID, userOK := usageID(row["user_id"], true)
-		account, accountOK := usageID(row["account_id"], true)
-		if !ok || !idOK || !userOK || !accountOK || *userID != user {
-			return pageData{}, nil, lastID, false
-		}
-		next, _ := strconv.ParseInt(*id, 10, 64)
-		if next <= lastID {
-			return pageData{}, nil, lastID, false
-		}
-		lastID = next
-		accounts = append(accounts, *account)
-	}
-	return data, accounts, lastID, true
+type WalletLocalUsageSources struct {
+	State                string              `json:"state"`
+	Accounts             []WalletUsageSource `json:"accounts"`
+	PublishedAccountDays string              `json:"published_account_days"`
+	PendingAccountDays   string              `json:"pending_account_days"`
+	FirstDay             *string             `json:"first_day"`
+	LastDay              *string             `json:"last_day"`
+	Limitations          []string            `json:"limitations"`
 }
 
-func (s *Service) walletUsageSources(ctx, network context.Context, token string, expected WalletExpected, c storedConfig, p Participant, kind, secret string) (*WalletUsageSources, []int64, error) {
-	out := &WalletUsageSources{StartedAt: time.Now().UTC(), State: "failed", ScannedCount: "0", Accounts: []WalletUsageSource{}, Limitations: []string{
-		"RETENTION_UNVERIFIED", "OFFSET_SNAPSHOT_UNVERIFIED", "WALLET_DEDUCTION_UNVERIFIED", "FULL_WALLET_OWNERSHIP_UNVERIFIED",
-	}}
-	query := url.Values{"user_id": {p.Binding.UpstreamUserID}, "page_size": {strconv.Itoa(usagePageSize)}, "exact_total": {"true"}, "sort_by": {"id"}, "sort_order": {"asc"}}
-	seen, scanned, lastID := map[string]bool{}, 0, int64(0)
-	for page := 1; page <= usageMaxPages; page++ {
-		if err := s.checkWalletReadAccess(ctx, token, expected); err != nil {
-			return nil, nil, err
-		}
-		query.Set("page", strconv.Itoa(page))
-		body, check := s.upstream.get(network, c.BaseURL, "/api/v1/admin/usage?"+query.Encode(), kind, secret, "usage.read", true)
-		out.Read = check
-		if check.State != "available" {
-			break
-		}
-		data, accounts, nextID, valid := walletUsagePage(body, page, p.Binding.UpstreamUserID, lastID)
-		if !valid {
-			out.Read = invalid(check)
-			break
-		}
-		total := strconv.FormatInt(*data.Total, 10)
-		if out.UpstreamTotal != nil && *out.UpstreamTotal != total {
-			out.Read.State, out.Read.Reason = "failed", "PAGINATION_CHANGED"
-			break
-		}
-		for _, account := range accounts {
-			seen[account] = true
-		}
-		out.UpstreamTotal = &total
-		out.PagesRead++
-		scanned += len(accounts)
-		lastID = nextID
-		if int64(scanned) == *data.Total {
-			out.State = "exhausted"
-			break
-		}
-		out.State = "partial"
-		if page == usageMaxPages {
-			out.Limitations = append(out.Limitations, "SCAN_LIMIT")
-		}
-	}
-	out.CapturedAt, out.ScannedCount = time.Now().UTC(), strconv.Itoa(scanned)
-	if out.Read.State != "available" {
-		out.Limitations = append(out.Limitations, out.Read.Reason)
-	}
-	ids := make([]int64, 0, len(seen))
-	for id := range seen {
-		n, _ := strconv.ParseInt(id, 10, 64)
-		ids = append(ids, n)
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	return out, ids, nil
-}
+const walletLocalUsageSQL = `WITH days AS MATERIALIZED (
+	SELECT j.day,a.id AS account_id,a.upstream_id,u.id AS capture_id
+	FROM usage_day_jobs j
+	JOIN managed_accounts a ON a.id=j.account_id AND a.source_id=j.source_id
+	LEFT JOIN usage_captures u ON u.id=j.published_capture_id AND NOT u.staging
+		AND u.account_id=j.account_id AND u.collection_day=j.day
+		AND u.snapshot->>'state'='exhausted'
+		AND u.snapshot->>'source_id'=j.source_id
+		AND u.snapshot->>'connection_revision'=j.connection_revision::text
+		AND u.snapshot->>'upstream_account_id'=a.upstream_id::text
+		AND j.connection_revision=$2 AND j.fingerprint=a.resource_fingerprint AND octet_length(j.fingerprint)>0
+		AND a.identity_state='verified'
+	WHERE j.source_id=$1 AND j.day >= ($3::timestamptz AT TIME ZONE 'UTC')::date
+)
+SELECT count(capture_id)::text,(count(*)-count(capture_id))::text,
+	to_char(min(day) FILTER (WHERE capture_id IS NOT NULL),'YYYY-MM-DD'),
+	to_char(max(day) FILTER (WHERE capture_id IS NOT NULL),'YYYY-MM-DD'),
+	COALESCE((
+		SELECT jsonb_agg(jsonb_build_object('managed_account_id',account_id,'upstream_account_id',upstream_id::text) ORDER BY upstream_id)
+		FROM (
+			SELECT DISTINCT d.account_id,d.upstream_id FROM days d WHERE EXISTS (
+				SELECT 1 FROM usage_attributions t WHERE t.capture_id=d.capture_id
+					AND t.participant_id=$4 AND t.binding_id=$5 AND t.basis='local_binding_at_log_time'
+			)
+		) accounts
+	),'[]'::jsonb)
+FROM days`
 
-func resolveWalletUsageAccounts(ctx context.Context, tx pgx.Tx, sourceID string, out *WalletUsageSources, ids []int64) error {
-	managed := map[string]string{}
-	if len(ids) != 0 {
-		// Record membership at this observation; never acquire account locks after the participant lock.
-		rows, err := tx.Query(ctx, `SELECT id,upstream_id::text FROM managed_accounts WHERE source_id=$1 AND upstream_id=ANY($2::bigint[])`, sourceID, ids)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var id, upstream string
-			if err = rows.Scan(&id, &upstream); err != nil {
-				rows.Close()
-				return err
-			}
-			managed[upstream] = id
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return err
+func (s *Service) walletLocalUsageSources(ctx context.Context, c storedConfig, p Participant) *WalletLocalUsageSources {
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	out := WalletLocalUsageSources{
+		State: "insufficient", Accounts: []WalletUsageSource{},
+		Limitations: []string{"PUBLISHED_DAYS_ONLY", "BEFORE_BINDING_UNCOVERED", "UNCOLLECTED_DAYS_UNKNOWN", "WALLET_DEDUCTION_UNVERIFIED"},
+	}
+	err := s.pool.QueryRow(ctx, walletLocalUsageSQL, p.Binding.SourceID, c.Revision, p.Binding.StartedAt, p.ID, p.Binding.ID).
+		Scan(&out.PublishedAccountDays, &out.PendingAccountDays, &out.FirstDay, &out.LastDay, &out.Accounts)
+	if err != nil {
+		return &WalletLocalUsageSources{
+			State: "unavailable", Accounts: []WalletUsageSource{}, PublishedAccountDays: "0", PendingAccountDays: "0",
+			Limitations: append(out.Limitations, "LOCAL_LOOKUP_UNAVAILABLE"),
 		}
 	}
-	for _, id := range ids {
-		source := WalletUsageSource{UpstreamAccountID: strconv.FormatInt(id, 10)}
-		if managedID, ok := managed[source.UpstreamAccountID]; ok {
-			source.ManagedAccountID = &managedID
-		}
-		out.Accounts = append(out.Accounts, source)
+	if len(out.Accounts) != 0 {
+		out.State = "recorded"
 	}
-	return nil
+	return &out
 }

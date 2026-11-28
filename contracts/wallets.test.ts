@@ -19,6 +19,24 @@ const recommendation = {
 };
 const view = { participant_id: id, name: "Member", participant_revision: "1", binding_id: "1", source_id: other, upstream_user_id: receipt.upstream_user_id, enabled: true, source_current: true, connection_revision: "2", checked_at: "2026-11-07T13:00:00Z", latest_read: receipt, last_confirmed_read: receipt, read_references_current: true, latest_recommendation: null, contributions: [contribution], visibility: "authorized_sources", current_state: "unavailable", needs_recalculation: null, current_target: null, applicable: false, difference: null, last_application: null, application_state: "not_implemented" };
 
+test("wallet receipts validate local publication coverage and restrict it to administrators", () => {
+  const local = {
+    state: "recorded", accounts: [{ upstream_account_id: "9007199254740993", managed_account_id: id }],
+    published_account_days: "2", pending_account_days: "1", first_day: "2026-11-05", last_day: "2026-11-06",
+    limitations: ["PUBLISHED_DAYS_ONLY", "BEFORE_BINDING_UNCOVERED", "UNCOLLECTED_DAYS_UNKNOWN", "WALLET_DEDUCTION_UNVERIFIED"],
+  };
+  const latest_read = { ...receipt, local_usage_sources: local };
+  assert.ok(walletRead.safeParse(latest_read).success);
+  assert.ok(walletsOutputs.get.safeParse({ ...view, latest_read, visibility: "all_recorded_sources", needs_recalculation: false }).success);
+  assert.equal(walletsOutputs.get.safeParse({ ...view, latest_read }).success, false);
+  assert.equal(walletsOutputs.get.safeParse({ ...view, last_confirmed_read: latest_read }).success, false);
+  for (const changed of [
+    { ...local, published_account_days: "0" }, { ...local, first_day: "2026-11-09" }, { ...local, accounts: [] },
+    { ...local, state: "unavailable" }, { ...local, limitations: local.limitations.slice(1) },
+    { ...local, accounts: [...local.accounts, ...local.accounts] },
+  ]) assert.equal(walletRead.safeParse({ ...receipt, local_usage_sources: changed }).success, false);
+});
+
 test("wallets preserve native separate fields and forbid qualified amounts or hidden global projections", () => {
   assert.equal(walletRead.parse(receipt).balance.value, "-17.000000000000000001");
   for (const altered of [

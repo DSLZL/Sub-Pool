@@ -102,6 +102,7 @@ func (s *Service) GetWallet(ctx context.Context, token, id string) (WalletView, 
 		for _, read := range []*WalletRead{out.LatestRead, out.LastConfirmedRead} {
 			if read != nil {
 				read.UsageSources = nil
+				read.LocalUsageSources = nil
 				read.SimulationScope = nil
 			}
 		}
