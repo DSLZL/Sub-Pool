@@ -1,5 +1,14 @@
 name: Build and publish
 
+# 结构说明
+# - Go 只在 Linux 上编译一次，用交叉编译产出 6 个平台的二进制（CGO_ENABLED=0）。
+# - 前端只构建一次。Next standalone 是纯 JS，6 个平台和容器共用同一份产物。
+# - 各操作系统的 runner 只下载打好的包做冒烟测试，不再安装 Go/Bun，也不再编译。
+# - 容器镜像使用 Dockerfile 的 release 目标，直接装入已打好的 Linux 包，不在镜像里重新构建。
+# - Go 缓存的 key 由 go.sum 和全部 .go 文件的哈希组成，并带逐级 restore-keys：
+#   源码一变也能命中上一次的编译缓存，只增量编译改动的包。
+#   缓存只在 main/tag 推送时保存；PR 读取 main 的缓存，不写入，避免互相挤占。
+
 on:
   push:
     branches: [main]
@@ -16,12 +25,15 @@ concurrency:
 
 env:
   NEXT_TELEMETRY_DISABLED: '1'
+  # 只在 main 和 tag 推送时写缓存
+  SAVE_CACHE: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
 
 jobs:
-  checks:
-    name: Product checks
+  # ---------------------------------------------------------------- Go：测试
+  go-test:
+    name: Go vet and integration tests
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:18-bookworm
@@ -39,42 +51,344 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: backend/go.mod
-          cache: true
-          cache-dependency-path: backend/go.sum
+          cache: false
+      - name: Go cache locations
+        run: |
+          echo "GOCACHE=$RUNNER_TEMP/go-build" >> "$GITHUB_ENV"
+          echo "GOMODCACHE=$RUNNER_TEMP/go-mod" >> "$GITHUB_ENV"
+      - name: Restore Go cache
+        id: go-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/go-build
+            ${{ runner.temp }}/go-mod
+          key: go-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-${{ hashFiles('backend/**/*.go', 'backend/**/*.sql') }}
+          restore-keys: |
+            go-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-
+            go-test-${{ runner.os }}-${{ runner.arch }}-
+      - name: Download modules
+        working-directory: backend
+        run: go mod download
+      - name: Vet
+        working-directory: backend
+        run: go vet ./...
+      - name: Integration tests
+        working-directory: backend
+        env:
+          SUB_POOL_TEST_DATABASE_URL: postgres://sub_pool:isolated-ci-only@127.0.0.1:5432/subpool_test_ci?sslmode=disable
+        run: |
+          docker exec "${{ job.services.postgres.id }}" psql -X -U sub_pool -d subpool_test_ci -c "SELECT current_setting('jit') AS jit, pg_jit_available() AS jit_available;"
+          # PR 上允许复用未改动包的测试结果；main 和 tag 强制全量重跑。
+          if [ "$SAVE_CACHE" = "true" ]; then count="-count=1"; else count=""; fi
+          go test -p 1 $count ./...
+      - name: Save Go cache
+        if: always() && env.SAVE_CACHE == 'true' && steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/go-build
+            ${{ runner.temp }}/go-mod
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}
+
+  # ---------------------------------------------------------------- Go：交叉编译 6 个平台
+  go-build:
+    name: Go cross-compile
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: backend/go.mod
+          cache: false
+      - name: Go cache locations
+        run: |
+          echo "GOCACHE=$RUNNER_TEMP/go-build" >> "$GITHUB_ENV"
+          echo "GOMODCACHE=$RUNNER_TEMP/go-mod" >> "$GITHUB_ENV"
+      - name: Restore Go cache
+        id: go-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/go-build
+            ${{ runner.temp }}/go-mod
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-${{ hashFiles('backend/**/*.go', 'backend/**/*.sql') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-
+            go-build-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build all targets
+        working-directory: backend
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go mod download
+          pids=()
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os="${target%/*}"; arch="${target#*/}"
+            ext=""; [ "$os" = windows ] && ext=".exe"
+            out="../dist/bin/$os-$arch"
+            mkdir -p "$out"
+            GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$out/sub-pool$ext" ./cmd/sub-pool &
+            pids+=("$!")
+          done
+          failed=0
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          [ "$failed" = 0 ]
+          ls -lR ../dist/bin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-binaries
+          path: dist/bin
+          if-no-files-found: error
+          retention-days: 1
+      - name: Save Go cache
+        if: env.SAVE_CACHE == 'true' && steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/go-build
+            ${{ runner.temp }}/go-mod
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}
+
+  # ---------------------------------------------------------------- 前端：类型检查与单测
+  web-checks:
+    name: Frontend and contract checks
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '26'
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: '1.4.4'
-      - name: Backend integration tests and vet
-        working-directory: backend
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ runner.arch }}-
+      - run: bun install --frozen-lockfile --linker hoisted
+      - run: bun run --cwd contracts typecheck
+      - run: bun run --cwd web typecheck
+      - run: bun run --cwd contracts test
+      - run: bun run --cwd web test
+      - run: node --test scripts/start.test.mjs
+
+  # ---------------------------------------------------------------- 前端：只构建一次
+  web-build:
+    name: Frontend build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.4'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore Next build cache
+        id: next-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: web/.next/cache
+          key: next-${{ runner.os }}-${{ hashFiles('bun.lock') }}-${{ hashFiles('web/**/*.ts', 'web/**/*.tsx', 'web/**/*.css', 'web/next.config.mjs', 'contracts/*.ts') }}
+          restore-keys: |
+            next-${{ runner.os }}-${{ hashFiles('bun.lock') }}-
+            next-${{ runner.os }}-
+      # Hoisting keeps dependency resolution intact when archive symlinks are dereferenced.
+      - run: bun install --frozen-lockfile --linker hoisted
+      - run: bun run --cwd web build
+      - name: Archive platform-neutral standalone output
+        run: |
+          # 未使用 next/image；删除按当前 Linux 平台装入的 sharp 原生库，避免跨平台包里带错架构的二进制。
+          rm -rf web/.next/standalone/node_modules/sharp web/.next/standalone/node_modules/@img
+          # -h 与原流程的 cp -RL 一致：解引用符号链接
+          tar -C web/.next -czhf web-build.tar.gz standalone static
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-build
+          path: web-build.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: Save Next build cache
+        if: env.SAVE_CACHE == 'true' && steps.next-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: web/.next/cache
+          key: ${{ steps.next-cache.outputs.cache-primary-key }}
+
+  # ---------------------------------------------------------------- 浏览器端到端
+  e2e:
+    name: Browser end-to-end tests
+    needs: [web-build]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:18-bookworm
         env:
-          SUB_POOL_TEST_DATABASE_URL: postgres://sub_pool:isolated-ci-only@127.0.0.1:5432/subpool_test_ci?sslmode=disable
+          POSTGRES_DB: subpool_test_ci
+          POSTGRES_USER: sub_pool
+          POSTGRES_PASSWORD: isolated-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sub_pool -d subpool_test_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: backend/go.mod
+          cache: false
+      - name: Go cache locations
         run: |
-          docker exec "${{ job.services.postgres.id }}" psql -X -U sub_pool -d subpool_test_ci -c "SELECT current_setting('jit') AS jit, pg_jit_available() AS jit_available;"
-          go test -p 1 ./...
-          go vet ./...
-      - name: Frontend, contracts and startup checks
+          echo "GOCACHE=$RUNNER_TEMP/go-build" >> "$GITHUB_ENV"
+          echo "GOMODCACHE=$RUNNER_TEMP/go-mod" >> "$GITHUB_ENV"
+      # 只读复用 go-build 的缓存：e2e 自己编译 sub-pool 和 fakesub2api 时基本全部命中
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/go-build
+            ${{ runner.temp }}/go-mod
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-${{ hashFiles('backend/**/*.go', 'backend/**/*.sql') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-
+            go-build-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.4'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
+      - run: bun install --frozen-lockfile --linker hoisted
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-build
+      - name: Unpack frontend build
         run: |
-          bun install --frozen-lockfile --linker hoisted
-          bun run --cwd contracts typecheck
-          bun run --cwd web typecheck
-          bun run --cwd contracts test
-          bun run --cwd web test
-          node --test scripts/start.test.mjs
-      - name: Browser end-to-end smoke tests
+          mkdir -p web/.next
+          tar -C web/.next -xzf web-build.tar.gz
+      - name: Run Playwright
         env:
           SUB_POOL_E2E_DATABASE_URL: postgres://sub_pool:isolated-ci-only@127.0.0.1:5432/subpool_test_ci?sslmode=disable
           SUB_POOL_E2E_PERFORMANCE: '1'
         run: |
           node node_modules/@playwright/test/cli.js install --with-deps --only-shell chromium
-          bun run --cwd web build
           bun run test:e2e
 
-  native:
-    name: ${{ matrix.os }}-${{ matrix.arch }}
-    timeout-minutes: 25
+  # ---------------------------------------------------------------- 打包 6 个平台
+  package:
+    name: Package releases
+    needs: [go-build, web-build]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: go-binaries
+          path: dist/bin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-build
+      - name: Assemble packages
+        run: |
+          mkdir -p build/web
+          tar -C build/web -xzf web-build.tar.gz
+          for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64 windows-arm64; do
+            package="sub-pool-$target"
+            dir="dist/$package"
+            mkdir -p "$dir/frontend"
+            cp -R build/web/standalone/. "$dir/frontend/"
+            mkdir -p "$dir/frontend/web/.next"
+            cp -R build/web/static "$dir/frontend/web/.next/static"
+            cp dist/bin/$target/sub-pool* "$dir/"
+            chmod +x "$dir"/sub-pool* || true
+            cp start.mjs README.md .env.example "$dir/"
+            printf 'commit=%s\ntarget=%s\n' "$GITHUB_SHA" "$target" > "$dir/BUILD-INFO.txt"
+            tar -czf "dist/$package.tar.gz" -C dist "$package"
+            (cd dist && sha256sum "$package.tar.gz" > "$package.tar.gz.sha256")
+          done
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sub-pool-linux-amd64
+          path: |
+            dist/sub-pool-linux-amd64.tar.gz
+            dist/sub-pool-linux-amd64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sub-pool-linux-arm64
+          path: |
+            dist/sub-pool-linux-arm64.tar.gz
+            dist/sub-pool-linux-arm64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sub-pool-darwin-amd64
+          path: |
+            dist/sub-pool-darwin-amd64.tar.gz
+            dist/sub-pool-darwin-amd64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sub-pool-darwin-arm64
+          path: |
+            dist/sub-pool-darwin-arm64.tar.gz
+            dist/sub-pool-darwin-arm64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sub-pool-windows-amd64
+          path: |
+            dist/sub-pool-windows-amd64.tar.gz
+            dist/sub-pool-windows-amd64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sub-pool-windows-arm64
+          path: |
+            dist/sub-pool-windows-arm64.tar.gz
+            dist/sub-pool-windows-arm64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+  # ---------------------------------------------------------------- 各平台冒烟：只下载、解压、运行
+  smoke:
+    name: Smoke ${{ matrix.os }}-${{ matrix.arch }}
+    needs: [package]
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -89,47 +403,23 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      PACKAGE: sub-pool-${{ matrix.os }}-${{ matrix.arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: backend/go.mod
-          cache: true
-          cache-dependency-path: backend/go.sum
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '26'
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          bun-version: '1.4.4'
-      - name: Build native backend and frontend
-        env:
-          TARGET_OS: ${{ matrix.os }}
-          TARGET_ARCH: ${{ matrix.arch }}
-          CGO_ENABLED: '0'
+          name: sub-pool-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist
+      - name: Verify checksum and unpack
         run: |
-          test "$(go env GOOS)" = "$TARGET_OS"
-          test "$(go env GOARCH)" = "$TARGET_ARCH"
-          package="sub-pool-$TARGET_OS-$TARGET_ARCH"
-          mkdir -p "dist/$package"
-          extension=""
-          if [ "$TARGET_OS" = windows ]; then extension=".exe"; fi
-          (cd backend && go build -trimpath -ldflags="-s -w" -o "../dist/$package/sub-pool$extension" ./cmd/sub-pool)
-          # Hoisting keeps dependency resolution intact when archive symlinks are dereferenced.
-          bun install --frozen-lockfile --linker hoisted
-          bun run --cwd web build
-      - name: Package relocatable standalone application
-        env:
-          PACKAGE: sub-pool-${{ matrix.os }}-${{ matrix.arch }}
-        run: |
-          mkdir -p "dist/$PACKAGE/frontend"
-          cp -RL web/.next/standalone/. "dist/$PACKAGE/frontend/"
-          cp -R web/.next/static "dist/$PACKAGE/frontend/web/.next/static"
-          cp start.mjs README.md .env.example "dist/$PACKAGE/"
-          printf 'commit=%s\ngo=%s\nnode=%s\nbun=%s\n' "$GITHUB_SHA" "$(go version)" "$(node --version)" "$(bun --version)" > "dist/$PACKAGE/BUILD-INFO.txt"
+          cd dist
+          node -e "const c=require('crypto'),f=require('fs');const [h,n]=f.readFileSync(process.argv[1]+'.sha256','utf8').trim().split(/\s+/);if(c.createHash('sha256').update(f.readFileSync(n)).digest('hex')!==h)process.exit(1)" "$PACKAGE.tar.gz"
+          tar -xzf "$PACKAGE.tar.gz"
       - name: Smoke-test packaged executable and static assets
-        env:
-          PACKAGE: sub-pool-${{ matrix.os }}-${{ matrix.arch }}
         run: |
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict';
@@ -177,32 +467,13 @@ jobs:
           JS
       - name: Startup lifecycle checks
         run: node --test scripts/start.test.mjs
-      - name: Archive and checksum
-        env:
-          PACKAGE: sub-pool-${{ matrix.os }}-${{ matrix.arch }}
-        run: |
-          tar -czf "dist/$PACKAGE.tar.gz" -C dist "$PACKAGE"
-          node --input-type=module - "$PACKAGE" <<'JS'
-          import { readFileSync, writeFileSync } from 'node:fs';
-          import { createHash } from 'node:crypto';
-          const file = process.argv[2] + '.tar.gz';
-          const hash = createHash('sha256').update(readFileSync('dist/' + file)).digest('hex');
-          writeFileSync('dist/' + file + '.sha256', hash + '  ' + file + '\n');
-          JS
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: sub-pool-${{ matrix.os }}-${{ matrix.arch }}
-          path: |
-            dist/*.tar.gz
-            dist/*.sha256
-          if-no-files-found: error
-          retention-days: 30
-          compression-level: 0
 
+  # ---------------------------------------------------------------- 容器：装入已打好的 Linux 包
   container:
     name: Container linux-${{ matrix.arch }}
+    needs: [package]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -214,6 +485,12 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sub-pool-linux-${{ matrix.arch }}
+          path: dist
+      - name: Unpack Linux package
+        run: tar -C dist -xzf dist/sub-pool-linux-${{ matrix.arch }}.tar.gz
       - name: Image name
         id: image
         shell: bash
@@ -227,17 +504,23 @@ jobs:
           echo "::add-mask::$SUB_POOL_SECRET_KEY"
           printf '%s\n' "SUB_POOL_DATABASE_URL=$SUB_POOL_DATABASE_URL" "SUB_POOL_SECRET_KEY=$SUB_POOL_SECRET_KEY" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # 使用仓库 Dockerfile 的 release 目标：只装入已打好的 Linux 包，不在镜像里重新编译。
+      # 本地 docker build . 仍走默认的 runtime 目标，行为不变。
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          file: Dockerfile
+          target: release
+          build-contexts: |
+            package=dist/sub-pool-linux-${{ matrix.arch }}
           platforms: linux/${{ matrix.arch }}
           load: true
           tags: ${{ steps.image.outputs.name }}:ci-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha,scope=sub-pool-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=sub-pool-${{ matrix.arch }}
+          cache-from: type=gha,scope=sub-pool-release-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=sub-pool-release-${{ matrix.arch }}
           provenance: false
       - name: Compose automatic administrator, login and persistence
         env:
@@ -352,9 +635,10 @@ jobs:
           docker tag "$IMAGE:ci-$ARCH" "$IMAGE:sha-$GITHUB_SHA-$ARCH"
           docker push "$IMAGE:sha-$GITHUB_SHA-$ARCH"
 
+  # ---------------------------------------------------------------- 发布多架构清单
   publish:
     name: Publish multiarch manifest
-    needs: [checks, native, container]
+    needs: [go-test, web-checks, e2e, smoke, container]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
