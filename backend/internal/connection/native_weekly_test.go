@@ -20,6 +20,14 @@ import (
 	"sub-pool/backend/internal/estimation"
 )
 
+func TestNativeWeeklyShareRoundsAfterApplyingShare(t *testing.T) {
+	capacity, _ := estimation.Decimal("0.0099")
+	share := projectedWeeklyShare(capacity, capacity, shareTotal/2)
+	if share.SharePercent != "50" || share.Capacity.Numerator != "0" || share.Remaining.Numerator != "0" {
+		t.Fatalf("share was computed from the rounded total: %+v", share)
+	}
+}
+
 func TestNativeWeeklyUsesSharedPeriodAndClearsReset(t *testing.T) {
 	at := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
 	reset := at.Add(time.Hour)

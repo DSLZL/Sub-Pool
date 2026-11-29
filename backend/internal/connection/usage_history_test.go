@@ -425,6 +425,9 @@ func TestUsageHistoryMidnightRollbackRetainsScopedFactsAndDisjointPeriods(t *tes
 	for i, at := range stamps {
 		row := usageRow(int64(i+1), at)
 		row["total_cost"] = json.Number("0.000000000000000001")
+		if i == 0 || i == 1 || i == 5 {
+			row["total_cost"] = json.Number("0.004")
+		}
 		if i == 2 {
 			row["user_id"], row["total_cost"] = 22, 0
 		}
@@ -448,9 +451,20 @@ func TestUsageHistoryMidnightRollbackRetainsScopedFactsAndDisjointPeriods(t *tes
 	query := AttributedUsageQuery{CaptureIDs: []string{capture.ID}, StartAt: start, EndAt: end, Grain: "day", After: "0", Limit: 100}
 	calls := native.calls.Load()
 	view, err := s.GetUsageHistory(ctx, token, query)
-	if err != nil || len(view.Buckets) != 4 || view.Summary.RequestCount != "6" || *view.Summary.Metrics["total_cost"] != "0.000000000000000005" || view.Summary.Metrics["actual_cost"] != nil || view.Complete || view.SettlementEligible {
+	if err != nil || len(view.Buckets) != 4 || view.Summary.RequestCount != "6" || *view.Summary.Metrics["total_cost"] != "0.01" || view.Summary.Metrics["actual_cost"] != nil || view.Complete || view.SettlementEligible {
 		t.Fatal("calendar rollback lost records or invented complete money", view, err)
 	}
+	if len(view.Records) != 6 || *view.Records[0].Fact.Metrics["total_cost"] != "0.004" ||
+		*view.Buckets[0].Metrics["total_cost"] != "0.004" || *view.Buckets[1].Metrics["total_cost"] != "0.004" {
+		t.Fatal("usage rows and disjoint time spans lost their source precision")
+	}
+	exec(t, db, `UPDATE usage_projection_progress SET complete=false WHERE capture_id=$1`, capture.ID)
+	fallback, err := s.GetUsageHistory(ctx, token, query)
+	if err != nil || fallback.Summary.Metrics["total_cost"] == nil || *fallback.Summary.Metrics["total_cost"] != "0.01" ||
+		fallback.Summary.Metrics["actual_cost"] != nil {
+		t.Fatal("legacy usage fallback disagreed with SQL totals", err)
+	}
+	exec(t, db, `UPDATE usage_projection_progress SET complete=true WHERE capture_id=$1`, capture.ID)
 	for i, bounds := range [][3]string{{start, stamps[1], "1"}, {stamps[1], stamps[3], "2"}, {stamps[3], stamps[5], "2"}, {stamps[5], end, "1"}} {
 		bucket := view.Buckets[i]
 		if bucket.StartAt.Format(time.RFC3339Nano) != bounds[0] || bucket.EndAt.Format(time.RFC3339Nano) != bounds[1] || bucket.RequestCount != bounds[2] {

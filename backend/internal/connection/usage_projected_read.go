@@ -20,9 +20,26 @@ func readAttributedUsageFacts(ctx context.Context, tx pgx.Tx, access auth.Access
 		return AttributedUsageView{}, err
 	}
 	if !complete {
-		return readAttributedUsageFactsLegacy(ctx, tx, access, input, ids, location, result, windows)
+		result, err = readAttributedUsageFactsLegacy(ctx, tx, access, input, ids, location, result, windows)
+	} else {
+		result, err = readProjectedUsage(ctx, tx, access, input, ids, location, result, windows)
 	}
-	return readProjectedUsage(ctx, tx, access, input, ids, location, result, windows)
+	if err == nil {
+		result.Summary.roundMoney()
+		result.Assigned.roundMoney()
+		result.Unassigned.roundMoney()
+		for i := range result.Groups {
+			result.Groups[i].roundMoney()
+		}
+		for i := range result.KeyGroups {
+			result.KeyGroups[i].roundMoney()
+		}
+		// A civil day can span disjoint buckets. Charts sum those spans before rounding.
+		for i := range result.participantUsage {
+			result.participantUsage[i].Summary.roundMoney()
+		}
+	}
+	return result, err
 }
 
 type projectedUsageSummary struct {

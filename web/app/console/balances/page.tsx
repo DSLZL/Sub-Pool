@@ -35,6 +35,7 @@ import { walletTimeRange, walletTimeMatches, type WalletRow, type WalletOperatio
 import { estimateAmountText } from "@/lib/estimates-data";
 import { canReconcileWallet } from "@/lib/wallet-actions";
 import { nativeWalletDelta } from "@sub-pool/contracts/wallet-applications";
+import { hasCentPrecision, moneyText } from "@/lib/money";
 import { WeeklyWalletDialog } from "../pools/weekly-wallet";
 
 export default function BalancesPage() {
@@ -54,6 +55,8 @@ export default function BalancesPage() {
   const applyTarget = data.applyTarget;
   const [ack, setAck] = useState(false);
   const [delta, setDelta] = useState("");
+  const deltaTooPrecise = !hasCentPrecision(delta.trim());
+  const validDelta = !deltaTooPrecise && nativeWalletDelta.safeParse(delta.trim()).success;
   const applying = data.busy;
   const [weeklyMember, setWeeklyMember] = useState<{ id: string; name: string; mode: "recommendation" | "settings" } | null>(null);
   const openWeekly = (row: WalletRow, mode: "recommendation" | "settings") => {
@@ -121,8 +124,8 @@ export default function BalancesPage() {
             onRow={setSel}
             cols={[
               { key: "n", label: uiCopy.participant, render: (p) => <div><div className="font-medium">{p.name}</div><Mono>{p.upstreamUserId}</Mono></div> },
-              { key: "b", label: "钱包余额", align: "right", render: (p) => <Val v={p.balance} /> },
-              { key: "f", label: "冻结", align: "right", render: (p) => <span className="text-muted"><Val v={p.frozen} /></span> },
+              { key: "b", label: "钱包余额", align: "right", render: (p) => <Val v={moneyText(p.balance)} /> },
+              { key: "f", label: "冻结", align: "right", render: (p) => <span className="text-muted"><Val v={moneyText(p.frozen)} /></span> },
               { key: "r", label: "读取时间", render: (p) => <Timestamp short className="num text-[12px] text-muted" value={p.balanceReadAt} note={p.readNote} /> },
               { key: "rec", label: uiCopy.weeklyRecommendation, align: "right", render: (p) => isAdmin
                 ? <Button size="sm" onClick={event => { event.stopPropagation(); openWeekly(p, "recommendation"); }}>{uiCopy.weeklyRecommendation}</Button>
@@ -294,7 +297,7 @@ export default function BalancesPage() {
             <Button onClick={() => data.closeDetail()} disabled={applying}>
               取消
             </Button>
-            <Button variant="primary" disabled={!ack || applying || !applyTarget || !canApply(applyTarget) || !nativeWalletDelta.safeParse(delta.trim()).success} onClick={doApply}>
+            <Button variant="primary" disabled={!ack || applying || !applyTarget || !canApply(applyTarget) || !validDelta} onClick={doApply}>
               {applying ? "写入并读回中…" : "确认调整"}
             </Button>
           </>
@@ -306,14 +309,16 @@ export default function BalancesPage() {
               items={[
                 [uiCopy.participant, applyTarget.name],
                 [`${glossary.sub2api} 用户`, <Mono key="u">{applyTarget.upstreamUserId}</Mono>],
-                ["当前余额", <Val key="b" v={applyTarget.balance} />],
-                ["冻结余额", <Val key="f" v={applyTarget.frozen} />],
+                ["当前余额", <Val key="b" v={moneyText(applyTarget.balance)} />],
+                ["冻结余额", <Val key="f" v={moneyText(applyTarget.frozen)} />],
               ]}
             />
-            <Field label="增减额" hint="正数增加，负数扣减。">
-              <Input inputMode="decimal" value={delta} maxLength={22} disabled={applying}
+            <Field label="增减额" hint="正数增加，负数扣减，最多两位小数。">
+              <Input inputMode="decimal" value={delta} maxLength={22} disabled={applying} aria-invalid={deltaTooPrecise}
                 onChange={event => { setDelta(event.target.value); setAck(false); }} />
             </Field>
+            {deltaTooPrecise && <p role="alert" className="text-sm text-danger">请将增减额改为最多两位小数。</p>}
+            {validDelta && <p className="text-sm">本次调整 <Val v={moneyText(delta.trim())} /></p>}
             <Callout tone="warn">{data.actionError ?? `调整该用户钱包，返利按 ${glossary.sub2api} 设置。待核对时查${glossary.adjustmentRecords}。`}</Callout>
             <Checkbox checked={ack} onChange={setAck} disabled={!canApply(applyTarget)} label="确认金额及用户" />
           </div>

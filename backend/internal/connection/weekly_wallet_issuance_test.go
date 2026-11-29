@@ -58,12 +58,15 @@ func TestWeeklyIssuanceUsesConfirmedCreditAndCarriesExcessOnce(t *testing.T) {
 
 func TestWeeklyIssuancePrecisionLeavesTheTail(t *testing.T) {
 	plan := weeklyIssuancePlan{Contributions: []weeklyIssuanceContribution{
-		{weeklyWalletCycle: weeklyWalletCycle{weeklyWalletAccountKey: weeklyWalletAccountKey{"pool", "a"}}, Gross: "0.000000019"},
-		{weeklyWalletCycle: weeklyWalletCycle{weeklyWalletAccountKey: weeklyWalletAccountKey{"pool", "b"}}, Gross: "999999999999.12345678"},
+		{weeklyWalletCycle: weeklyWalletCycle{weeklyWalletAccountKey: weeklyWalletAccountKey{"pool", "a"}}, Gross: "0.009"},
+		{weeklyWalletCycle: weeklyWalletCycle{weeklyWalletAccountKey: weeklyWalletAccountKey{"pool", "b"}}, Gross: "0.009"},
+		{weeklyWalletCycle: weeklyWalletCycle{weeklyWalletAccountKey: weeklyWalletAccountKey{"pool", "c"}}, Gross: "68.33333333"},
+		{weeklyWalletCycle: weeklyWalletCycle{weeklyWalletAccountKey: weeklyWalletAccountKey{"pool", "d"}}, Gross: "1000000000000.001"},
 	}}
 	issues := (weeklyIssuanceBook{}).apply(&plan)
-	if plan.Amount != "0.00000001" || len(plan.Contributions) != 1 || plan.Contributions[0].Tail != "0.000000009" ||
-		len(issues) != 1 || issues[0].AccountID != "b" {
-		t.Fatalf("incorrect native precision boundary: %+v %v", plan, issues)
+	if plan.Amount != "68.33" || len(plan.Contributions) != 3 || plan.Contributions[0].Amount != "0" ||
+		plan.Contributions[0].Tail != "0.009" || plan.Contributions[1].Amount != "0" || plan.Contributions[2].Tail != "0.00333333" ||
+		len(issues) != 1 || issues[0].AccountID != "d" {
+		t.Fatalf("incorrect issuance precision boundary: %+v %v", plan, issues)
 	}
 }

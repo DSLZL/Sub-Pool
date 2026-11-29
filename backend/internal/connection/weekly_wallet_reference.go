@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"sub-pool/backend/internal/estimation"
 )
 
 const weeklyWalletReferenceLimit = 500
@@ -60,6 +62,7 @@ func (s *Service) readWeeklyWalletReference(ctx context.Context, tx pgx.Tx, c st
 			}
 			duplicate := seen[id]
 			seen[id] = true
+			var capacity *big.Rat
 			if !memberCurrent || duplicate {
 				row.Reason = "condition_changed"
 			} else if slices.Contains(p.ReadyAccounts, id) {
@@ -67,14 +70,20 @@ func (s *Service) readWeeklyWalletReference(ctx context.Context, tx pgx.Tx, c st
 				if err != nil {
 					return nil, err
 				}
-				if err = readWeeklyWalletReferenceAccount(ctx, tx, c, policy, account, units, now, &row); err != nil {
+				percent := sharePercent(units)
+				row.SharePercent = &percent
+				capacity, err = readWeeklyWalletReferenceAccount(ctx, tx, c, policy, account, now, &row)
+				if err != nil {
 					return nil, err
 				}
 			}
-			if row.Amount == nil {
+			if capacity == nil {
 				complete = false
 			} else {
-				total.Add(total, weeklyWalletAmount(*row.Amount))
+				share := capacity.Mul(capacity, big.NewRat(units, shareTotal))
+				total.Add(total, share)
+				amount := usageDecimal(estimation.RoundMoney(share))
+				row.Amount = &amount
 			}
 			out.Accounts = append(out.Accounts, row)
 		}
@@ -83,18 +92,17 @@ func (s *Service) readWeeklyWalletReference(ctx context.Context, tx pgx.Tx, c st
 		return nil, nil
 	}
 	if complete {
-		amount := usageDecimal(total)
+		amount := usageDecimal(estimation.RoundMoney(total))
 		out.Amount = &amount
 	}
 	return out, nil
 }
 
-func readWeeklyWalletReferenceAccount(ctx context.Context, tx pgx.Tx, c storedConfig, policy MonitoringConfig, account storedAccount, units int64, now time.Time, row *weeklyWalletReferenceAccount) error {
-	share := sharePercent(units)
-	row.Name, row.SharePercent = account.Name, &share
+func readWeeklyWalletReferenceAccount(ctx context.Context, tx pgx.Tx, c storedConfig, policy MonitoringConfig, account storedAccount, now time.Time, row *weeklyWalletReferenceAccount) (*big.Rat, error) {
+	row.Name = account.Name
 	view, plan, err := readNativeWeeklyPlan(ctx, tx, account, c, policy, now)
 	if err != nil || view == nil {
-		return err
+		return nil, err
 	}
 	switch view.State {
 	case "source_stale", "condition_changed":
@@ -105,55 +113,53 @@ func readWeeklyWalletReferenceAccount(ctx context.Context, tx pgx.Tx, c storedCo
 		row.Reason = "waiting_estimate"
 	}
 	if len(plan.Points) == 0 {
-		return nil
+		return nil, nil
 	}
 	settlement, err := readNativeWeeklyResult(ctx, tx, account, c, plan, false, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if settlement != nil {
 		capacity, _ := settlement.Work.WalletCapacity.Rational()
-		amount := usageDecimal(weeklyWalletFloor(capacity.Mul(capacity, big.NewRat(units, shareTotal))))
 		point := &settlement.Result.Observation
-		row.Amount, row.BasisAt, row.UsedPercent = &amount, &point.At, &point.UsedPercent
+		row.BasisAt, row.UsedPercent = &point.At, &point.UsedPercent
 		row.Samples, row.Reason = 3, "ready"
-		return nil
+		return capacity, nil
 	}
 	if view.State == "source_stale" {
-		return nil
+		return nil, nil
 	}
 	_, latest, err := readNativeWeeklyWork(ctx, tx, account.ID, plan.key())
 	if err != nil || latest == nil {
-		return err
+		return nil, err
 	}
 	if latest.Work.Plan.Period == nil || !latest.Work.Plan.Period.StartAt.Equal(plan.Period.StartAt) {
 		row.Reason = "period_changed"
-		return nil
+		return nil, nil
 	}
 	matches, err := plan.includesSaved(ctx, tx, latest.Work.Plan, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !matches || latest.Work.Plan.CostVersion != plan.CostVersion {
 		row.Reason = "condition_changed"
-		return nil
+		return nil, nil
 	}
 	current, err := nativeWeeklyLocalCurrent(ctx, tx, account, c, latest.Work)
 	if err != nil || !current {
-		return err
+		return nil, err
 	}
 	points, _, _ := latest.Work.checkpoints(true)
 	row.Samples = min(len(points), 3)
 	row.Reason = "waiting_actual_cost"
 	if len(points) == 0 {
-		return nil
+		return nil, nil
 	}
 	last := points[len(points)-1]
 	capacity, _ := last.Capacity.Rational()
-	amount := usageDecimal(weeklyWalletFloor(capacity.Mul(capacity, big.NewRat(units, shareTotal))))
-	row.Amount, row.BasisAt, row.UsedPercent = &amount, &last.Observation.At, &last.Observation.UsedPercent
+	row.BasisAt, row.UsedPercent = &last.Observation.At, &last.Observation.UsedPercent
 	if last.Observation.UsedPercent != latest.Result.Observation.UsedPercent {
-		return nil
+		return capacity, nil
 	}
 
 	standard := latest.Result.Cumulative
@@ -174,5 +180,5 @@ func readWeeklyWalletReferenceAccount(ctx context.Context, tx pgx.Tx, c storedCo
 			}
 		}
 	}
-	return nil
+	return capacity, nil
 }

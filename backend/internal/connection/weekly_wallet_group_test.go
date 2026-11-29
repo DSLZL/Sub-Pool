@@ -103,8 +103,8 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 				Operation string  `json:"operation"`
 				Notes     string  `json:"notes"`
 			}
-			if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&in) != nil || in.Balance != 68.33333333 || in.Operation != "add" || in.Notes == "" {
-				t.Errorf("wanted one credit of 68.33333333, got %+v", in)
+			if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&in) != nil || in.Balance != 68.33 || in.Operation != "add" || in.Notes == "" {
+				t.Errorf("wanted one credit of 68.33, got %+v", in)
 				http.Error(w, "bad adjustment", http.StatusBadRequest)
 				return
 			}
@@ -145,7 +145,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 	third := createParticipant(t, s, token, c, 23, "Third member")
 	exec(t, db, `UPDATE participant_bindings SET started_at=$2 WHERE id=$1`, member.Binding.ID, starts[9])
 
-	pool := savePool(t, s, token, PoolUpdate{PoolInput: poolInput(c, []ManagedAccount{a, b}, []Participant{member, other, third}, []string{"25", "0", "40"})})
+	pool := savePool(t, s, token, PoolUpdate{PoolInput: poolInput(c, []ManagedAccount{a, b}, []Participant{member, other, third}, []string{"25", "0.001", "40"})})
 	second := savePool(t, s, token, PoolUpdate{PoolInput: poolInput(c, []ManagedAccount{accountC}, []Participant{member}, []string{"100"})})
 	aCycle := walletTestCycle(pool.PoolID, a.ID, starts[8], "50")
 	bCycle := walletTestCycle(pool.PoolID, b.ID, starts[9], "30")
@@ -197,7 +197,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 	mu.Unlock()
 	blocked, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 	if err != nil || blocked.State != "ready" || len(blocked.Issues) != 1 || blocked.Issues[0].AccountID != b.ID ||
-		blocked.Proposal == nil || blocked.Proposal.Issuance == nil || blocked.Proposal.Delta != "60.83333333" {
+		blocked.Proposal == nil || blocked.Proposal.Issuance == nil || blocked.Proposal.Delta != "60.83" {
 		details, _ := json.Marshal(blocked)
 		t.Fatalf("missing-usage state for %s: %s %v", b.ID, details, err)
 	}
@@ -233,7 +233,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 	mu.Unlock()
 	preview, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 	if err != nil || preview.State != "ready" || preview.Proposal == nil || preview.Proposal.Basis != nil ||
-		preview.Proposal.Issuance == nil || preview.Proposal.Delta != "68.33333333" {
+		preview.Proposal.Issuance == nil || preview.Proposal.Delta != "68.33" {
 		t.Fatalf("ungranted cross-pool preview: %+v %v", preview, err)
 	}
 	history, err := s.GetWeeklyWallet(ctx, token, pool.PoolID)
@@ -251,12 +251,17 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 		t.Fatal("preview dispatched a native adjustment", before, sent)
 	}
 	setTestWriteGrant(t, s, token, writeWallet, true)
+	exec(t, db, `UPDATE weekly_wallet_recommendations SET snapshot=snapshot-'money_scale' WHERE binding_id=$1`, member.Binding.ID)
+	oldQuote, err := s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
+	if err != nil || oldQuote.State != "stale" || oldQuote.Proposal != nil {
+		t.Fatalf("saved recommendation from before the cent policy can still be confirmed: %+v %v", oldQuote, err)
+	}
 	quote, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 	if err != nil || quote.Proposal == nil || quote.Proposal.Basis == nil || quote.Proposal.Issuance == nil {
 		t.Fatalf("weekly recommendation: %+v %v", quote, err)
 	}
 	plan := quote.Proposal.Issuance
-	if plan.Amount != "68.33333333" || len(plan.Contributions) != 3 {
+	if plan.Amount != "68.33" || len(plan.Contributions) != 3 {
 		t.Fatalf("cross-pool recommendation: %+v", plan)
 	}
 	for _, contribution := range plan.Contributions {
@@ -264,7 +269,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 			t.Fatalf("group settlement lost the same-cycle actual estimate: %+v", contribution)
 		}
 	}
-	if plan.Contributions[0].Amount != "7.5" || plan.Contributions[1].Amount != "30" || plan.Contributions[2].Amount != "30.83333333" ||
+	if plan.Contributions[0].Amount != "7.5" || plan.Contributions[1].Amount != "30" || plan.Contributions[2].Amount != "30.83" ||
 		plan.Contributions[2].Tail == "0" || plan.Contributions[2].Usage == nil || plan.Contributions[2].Usage.Unattributed != 1 {
 		t.Fatalf("credit was assigned to the wrong contribution: %+v", plan.Contributions)
 	}
@@ -334,6 +339,25 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 		t.Fatalf("same-source save lost the existing group settlement evidence: %+v %v", refreshed, err)
 	}
 	in.Basis = *refreshed.Proposal.Basis
+	var replacementEstimateID string
+	if !automatic {
+		if err = db.QueryRow(ctx, `INSERT INTO native_weekly_estimates(account_id,basis_key,retry_at,work,result)
+		 SELECT account_id,repeat('e',64),retry_at,
+		 jsonb_set(work,'{wallet_capacity}','{"numerator":"999","denominator":"1"}'),result
+		 FROM native_weekly_estimates WHERE id=$1 RETURNING id::text`, qualifiedID).Scan(&replacementEstimateID); err != nil {
+			t.Fatal(err)
+		}
+		exec(t, db, `UPDATE native_weekly_estimates SET result=jsonb_set(result,'{id}',to_jsonb(id::text)) WHERE id=$1`, replacementEstimateID)
+		if _, err = s.ApplyWeeklyWallet(ctx, token, in); !errors.Is(err, auth.ErrConflict) {
+			t.Fatal("a replaced estimate changed the amount but accepted the old confirmation", err)
+		}
+		var requests int
+		if err = db.QueryRow(ctx, `SELECT count(*) FROM wallet_application_requests`).Scan(&requests); err != nil || requests != 0 {
+			t.Fatal("a changed amount created a wallet adjustment", requests, err)
+		}
+		exec(t, db, `UPDATE native_weekly_estimates replacement SET work=original.work
+		 FROM native_weekly_estimates original WHERE replacement.id=$1 AND original.id=$2`, replacementEstimateID, qualifiedID)
+	}
 	mu.Lock()
 	balance++
 	settingsBeforeDispatch := settingsReads
@@ -400,8 +424,20 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 			t.Fatalf("dispatch did not return its receipt: status=%d body=%s err=%v", response.Code, response.Body, err)
 		}
 	}
-	if receipt.State != "unknown" || receipt.ApplicationID == nil || receipt.Issuance == nil {
+	if receipt.State != "unknown" || receipt.ApplicationID == nil || receipt.Issuance == nil || receipt.Issuance.Amount != "68.33" {
 		t.Fatalf("missing original intent: %+v", receipt)
+	}
+	if !automatic {
+		var appliedEstimate *string
+		for _, contribution := range receipt.Issuance.Contributions {
+			if contribution.AccountID == a.ID {
+				appliedEstimate = contribution.EstimateID
+				break
+			}
+		}
+		if !equalStringPtr(appliedEstimate, &replacementEstimateID) {
+			t.Fatalf("manual receipt did not retain the applied estimate %s", replacementEstimateID)
+		}
 	}
 	s, err = New(db, s.auth, bytes.Repeat([]byte{7}, 32), true)
 	if err != nil {
@@ -419,7 +455,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 	}
 	for _, poolID := range []string{pool.PoolID, second.PoolID} {
 		history, err := s.GetWeeklyWallet(ctx, token, poolID)
-		if err != nil || len(history.Groups) != 1 || len(history.Issuances) != 1 || history.Issuances[0].State != "applied" || history.Issuances[0].Issuance.Amount != "68.33333333" {
+		if err != nil || len(history.Groups) != 1 || len(history.Issuances) != 1 || history.Issuances[0].State != "applied" || history.Issuances[0].Issuance.Amount != "68.33" {
 			t.Fatalf("wrong pool history: %+v %v", history, err)
 		}
 		status, err := s.ConfigureWeeklyWallet(ctx, token, WeeklyWalletInput{ID: poolID, PoolRevision: history.PoolRevision, Revision: history.Revision, AutoAllocate: true})
@@ -454,19 +490,22 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 	fillUsage()
 	zero, err := recomputeWeeklyWalletForTest(t, s, ctx, token, other.ID)
 	if err != nil || zero.Proposal == nil || zero.Proposal.Basis == nil || zero.Proposal.Issuance == nil || zero.Proposal.Delta != "0" {
-		t.Fatalf("zero-share proposal: %+v %v", zero, err)
+		t.Fatalf("sub-cent proposal: %+v %v", zero, err)
 	}
 	zeroInput := WeeklyWalletApplyInput{PoolID: zero.Pool.ID, ParticipantID: other.ID, Basis: *zero.Proposal.Basis}
 	noWrite, err := s.ApplyWeeklyWallet(ctx, token, zeroInput)
 	if err != nil || noWrite.State != "applied" || noWrite.ApplicationID != nil || noWrite.Issuance == nil || noWrite.Issuance.Amount != "0" {
 		t.Fatalf("zero-delta confirmation: %+v %v", noWrite, err)
 	}
+	if len(noWrite.Issuance.Contributions) == 0 || noWrite.Issuance.Contributions[0].Tail == "0" {
+		t.Fatalf("sub-cent entitlement lost its rounding tail: %+v", noWrite.Issuance)
+	}
 	if _, err = s.ApplyWeeklyWallet(ctx, token, zeroInput); !errors.Is(err, auth.ErrConflict) {
 		t.Fatal("zero-delta plan was accepted twice", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if writes != 1 || math.Abs(balance-114.33333333) > 1e-10 || settingsReads < settingsBeforeDispatch+1 || settingsReads > settingsBeforeDispatch+2 {
+	if writes != 1 || math.Abs(balance-114.33) > 1e-10 || settingsReads < settingsBeforeDispatch+1 || settingsReads > settingsBeforeDispatch+2 {
 		t.Fatalf("native adjustments=%d balance=%v dispatch settings checks=%d", writes, balance, settingsReads-settingsBeforeDispatch)
 	}
 }

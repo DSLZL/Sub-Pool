@@ -378,6 +378,8 @@ func (s *Service) GetUsageCapture(ctx context.Context, token string, input Usage
 	}
 	rows.Close()
 	result := UsageView{Capture: capture, Grain: input.Grain, Summary: summarizeUsage(facts), Buckets: usageBuckets(facts, capture.StartAt, capture.EndAt, input.Grain, time.UTC), Records: []UsageFact{}}
+	result.Summary.roundMoney()
+	roundUsageBuckets(result.Buckets)
 	after, _ := strconv.ParseInt(input.After, 10, 64)
 	for _, fact := range facts {
 		id, _ := strconv.ParseInt(fact.ID, 10, 64)

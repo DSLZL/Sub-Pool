@@ -193,5 +193,7 @@ func readObservationUsage(ctx context.Context, tx pgx.Tx, item ObservationRecord
 	if !access.AllData {
 		limitations = append(limitations, "ONLY_AUTHORIZED_PARTICIPANTS")
 	}
-	return &ObservationUsageCapture{ID: capture.ID, CapturedAt: capture.CapturedAt.UTC(), State: capture.State, Summary: summarizeUsage(facts), Limitations: limitations}, nil
+	summary := summarizeUsage(facts)
+	summary.roundMoney()
+	return &ObservationUsageCapture{ID: capture.ID, CapturedAt: capture.CapturedAt.UTC(), State: capture.State, Summary: summary, Limitations: limitations}, nil
 }

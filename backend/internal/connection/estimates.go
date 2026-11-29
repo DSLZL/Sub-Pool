@@ -192,6 +192,19 @@ func (s *Service) GetEstimateCurrent(ctx context.Context, token, account string)
 			}
 		}
 	}
+	if weekly := result.NativeWeekly; weekly != nil {
+		weekly.Remaining = weekly.Remaining.RoundMoney()
+		if latest := weekly.Latest; latest != nil {
+			latest.Capacity = latest.Capacity.RoundMoney()
+			latest.Remaining = latest.Remaining.RoundMoney()
+			if cumulative := latest.Cumulative; cumulative != nil {
+				for i := range cumulative.Checkpoints {
+					point := &cumulative.Checkpoints[i]
+					point.Capacity = point.Capacity.RoundMoney()
+				}
+			}
+		}
+	}
 	return result, nil
 }
 

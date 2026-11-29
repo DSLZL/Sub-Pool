@@ -6,7 +6,7 @@ import { UsageDayCollection } from "@/components/usage-day-collection";
 
 import { useEffect, useState } from "react";
 import { usageCalendar } from "@sub-pool/contracts/participants";
-import { Badge, Callout, Card, Empty, Field, Grid, KV, Mono, PageHeader, Segmented, Select, Stat, Table, Tabs, Val } from "@/components/ui";
+import { Badge, Callout, Card, Empty, Field, Grid, KV, Money, Mono, PageHeader, Segmented, Select, Stat, Table, Tabs, Val } from "@/components/ui";
 import { LineChart, CHART_COLORS } from "@/components/charts";
 import { useScope } from "@/lib/scope";
 import { useApp } from "@/lib/store";
@@ -16,7 +16,7 @@ import { millionTokens, usageDayCost, usageTrend } from "@/lib/usage-data";
 import { useUsageData } from "@/lib/use-usage-data";
 import { useUsageAccount } from "@/lib/use-usage-account";
 import { usageKeyCosts } from "@/lib/usage-account-data";
-import { estimateAmountText } from "@/lib/estimates-data";
+import { amountMoneyText } from "@/lib/money";
 
 export default function UsagePage() {
   const scope = useScope(true, false), { isAdmin } = scope;
@@ -146,7 +146,7 @@ export default function UsagePage() {
                   </Mono>
                 ),
               },
-              { key: "k", label: "Key ID", render: (r) => <Mono>{r.fact.api_key_id ?? <Val v={null} reason="未返回 Key ID" />} · 标准费 <Val v={keyCost(r)} prefix="$" reason="缺少窗口费用" /></Mono> },
+              { key: "k", label: "Key ID", render: (r) => <Mono>{r.fact.api_key_id ?? <Val v={null} reason="未返回 Key ID" />} · 标准费 <Money v={keyCost(r)} prefix="$" reason="缺少窗口费用" /></Mono> },
               { key: "s", label: "标准费用 · USD", align: "right", render: (r) => <Val v={r.fact.metrics.total_cost} /> },
               { key: "ac", label: "日志实际费用 · USD", align: "right", render: (r) => <Val v={r.fact.metrics.actual_cost} /> },
               ...(isAdmin ? [{ key: "c", label: "账号统计费用 · USD", align: "right" as const, render: (r: (typeof rows)[number]) => <Val v={r.fact.metrics.account_stats_cost} /> }] : []),
@@ -162,7 +162,7 @@ export default function UsagePage() {
             {acct === "all" ? uiCopy.chooseAccount : history.keyError ?? (history.keys ? <>
               <p>Key 费用区间 {time(history.keys.query_start_at)} → {time(history.keys.query_end_at)}</p>
               {history.keys.key_groups?.map(group => <p key={`${group.participant_id}:${group.api_key_id}`}>
-                {group.participant_id ?? "未归属"} / {group.api_key_id ?? "—"} · <Val v={group.metrics.total_cost} prefix="$" /> · {group.request_count} 条
+                {group.participant_id ?? "未归属"} / {group.api_key_id ?? "—"} · <Money v={group.metrics.total_cost} prefix="$" /> · {group.request_count} 条
               </p>)}
             </> : !history.ready ? uiCopy.loading : <Val v={null} reason="缺少 Key 窗口费用" />)}
           </details>
@@ -175,7 +175,7 @@ export default function UsagePage() {
             <details className="text-[12px] text-muted">
               <summary className="cursor-pointer">月费用</summary>
               {history.monthlyError ?? (history.monthly ? history.monthly.buckets.length ? history.monthly.buckets.map(bucket => (
-                <p key={bucket.start_at}>{calendar?.day(bucket.start_at).slice(0, 7)} · 标准 <Val v={bucket.metrics.total_cost} prefix="$" /></p>
+                <p key={bucket.start_at}>{calendar?.day(bucket.start_at).slice(0, 7)} · 标准 <Money v={bucket.metrics.total_cost} prefix="$" /></p>
               )) : "暂无月费用" : uiCopy.loading)}
             </details>
           )}
@@ -185,7 +185,7 @@ export default function UsagePage() {
                 items={[
                   ["配额重置", longWindow?.reset_at ? <Timestamp key="reset" value={longWindow.reset_at} /> : <Val key="reset" v={null} />],
                   ["已用", <Val key="used" v={longWindow?.used_percent} unit="%" />],
-                  ["窗口标准费", <Val key="s" v={currentUsage?.capture?.summary.metrics.total_cost} prefix="$" />],
+                  ["窗口标准费", <Money key="s" v={currentUsage?.capture?.summary.metrics.total_cost} prefix="$" />],
                   ["今日标准费", <Val key="d" v={todayCost} prefix="$" />],
                 ]}
               />
@@ -193,8 +193,8 @@ export default function UsagePage() {
           <Card title="七天估算" desc="标准费用 USD">
               <KV
                 items={[
-                  ["七天容量", estimateAmountText(estimate?.latest?.capacity ?? null)],
-                  ["估算剩余", estimateAmountText(estimate?.remaining ?? null)],
+                  ["七天容量", <Val key="total" v={amountMoneyText(estimate?.latest?.capacity)} />],
+                  ["估算剩余", <Val key="remaining" v={amountMoneyText(estimate?.remaining)} />],
                   ["观测时间", time(estimate?.observation?.source_at)],
                   [uiCopy.status, history.modelError ?? <Badge key="s" tone={estimate?.state === "ready" ? "ok" : "unk"}>{estimate?.state === "ready" ? "已估算" : history.selected && !history.ready ? "读取中" : "待估算"}</Badge>],
                 ]}
@@ -209,7 +209,7 @@ export default function UsagePage() {
               cols={[
                 { key: "d", label: "接收日期", render: (r) => <span className="num" title={`观测 ${r.observation.id}；源 ${r.observation.snapshot.source_at ?? "未知"}；接收 ${r.observation.snapshot.received_at}；${r.observation.excluded ? "已排除" : "未排除"}；费用捕获 ${r.usage.windows.find(window => window.kind === "seven_day")?.capture?.id ?? "未知"}`}>{r.day}{r.observation.excluded ? "（已排除）" : ""}</span> },
                 { key: "u", label: "已用", align: "right", render: (r) => <span className="num"><Val v={r.observation.snapshot.windows.find(window => window.kind === "seven_day")?.used_percent} unit="%" /></span> },
-                { key: "s", label: "窗口标准费", align: "right", render: (r) => <Val v={r.usage.windows.find(window => window.kind === "seven_day")?.capture?.summary.metrics.total_cost} prefix="$" /> },
+                { key: "s", label: "窗口标准费", align: "right", render: (r) => <Money v={r.usage.windows.find(window => window.kind === "seven_day")?.capture?.summary.metrics.total_cost} prefix="$" /> },
                 { key: "p", label: "每 1% 对应费用", align: "right", render: () => <Val v={null} prefix="$" /> },
                 {
                   key: "n",

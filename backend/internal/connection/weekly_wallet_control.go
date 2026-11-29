@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/estimation"
 )
 
 type weeklyWalletControl struct {
@@ -228,6 +229,9 @@ func (s *Service) weeklyWalletControl(ctx context.Context, token string, input W
 			next.FirstWeekCapacity = make(map[string]string, len(*input.FirstWeekCapacity))
 			for account, capacity := range *input.FirstWeekCapacity {
 				if !slices.Contains(p.AccountIDs, account) || !nativeDeltaPattern.MatchString(capacity) {
+					return WeeklyWalletStatus{}, auth.ErrInput
+				}
+				if capacity != p.Control.FirstWeekCapacity[account] && !estimation.HasCentPrecision(capacity) {
 					return WeeklyWalletStatus{}, auth.ErrInput
 				}
 				n := weeklyWalletAmount(capacity)

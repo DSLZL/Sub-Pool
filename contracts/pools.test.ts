@@ -63,6 +63,16 @@ test("weekly issuance validates positive split, optional balances and first-week
   };
   assert.ok(poolsOutputs.weeklyWallet.safeParse(settings).success);
   assert.equal(poolsOutputs.weeklyWallet.safeParse({ ...settings, first_week_capacity: { [id(2)]: "-100" } }).success, false);
+
+  const proposal = { basis: "a".repeat(64), period_end: end, delta: issuance.amount, issuance };
+  const recommendation = { participant_id: id(3), pool: { id: id(5), name: "Local pool" }, state: "ready", proposal };
+  assert.ok(poolsOutputs.weeklyWalletRecommendation.safeParse(recommendation).success);
+  const legacyAmount = "80.00000001";
+  const legacyIssuance = { ...issuance, amount: legacyAmount, contributions: [{ ...issuance.contributions[0], amount: legacyAmount }] };
+  assert.ok(poolsOutputs.weeklyWallet.safeParse({ ...settings, issuances: [{ ...receipt, issuance: legacyIssuance }] }).success);
+  assert.equal(poolsOutputs.weeklyWalletRecommendation.safeParse({
+    ...recommendation, proposal: { ...proposal, issuance: legacyIssuance, delta: legacyAmount },
+  }).success, false);
 });
 
 test("native weekly recommendations and controls preserve exact member settlement evidence", () => {

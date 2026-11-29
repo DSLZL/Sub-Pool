@@ -38,7 +38,7 @@ const weeklySample = z.object({
   start: weeklyPoint, end: weeklyPoint, standard_cost: positiveAmount, records: z.number().int().min(1).max(800000), read_at: timestamp,
 }).strict().refine(value => (usageNanos(value.start.source_at) ?? 1n) < (usageNanos(value.end.source_at) ?? 0n)
   && (usageNanos(value.end.source_at) ?? 1n) <= (usageNanos(value.read_at) ?? 0n));
-const weeklyCheckpoint = z.object({ observation: weeklyPoint, standard_cost: positiveAmount, capacity: positiveAmount }).strict();
+const weeklyCheckpoint = z.object({ observation: weeklyPoint, standard_cost: positiveAmount, capacity: amount }).strict();
 const weeklyCumulative = z.object({
   read_at: timestamp, confidence: z.enum(["collecting", "unstable", "trusted"]), checkpoints: z.array(weeklyCheckpoint).min(1).max(3),
 }).strict().refine(value => value.confidence === "collecting" || value.checkpoints.length === 3);
@@ -53,7 +53,7 @@ const nativeWeeklyRecord = z.object({
   generated_at: timestamp, observation: weeklyPoint, period: weeklyPeriod, samples: z.array(weeklySample).min(1).max(128).optional(),
   cumulative: weeklyCumulative.optional(),
   standard_cost: positiveAmount, percentage_point_increase: positiveAmount.optional(), records: z.number().int().min(1).max(800000),
-  capacity: positiveAmount, remaining: amount,
+  capacity: amount, remaining: amount,
 }).strict().refine(value => {
   const start = usageNanos(value.period.start_at) ?? 1n;
   const observed = usageNanos(value.observation.source_at) ?? 0n;

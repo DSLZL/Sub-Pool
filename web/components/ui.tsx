@@ -5,6 +5,7 @@ import Link from "next/link";
 import { Fragment, useEffect, useId, useRef, useState } from "react";
 import { X, Info, AlertTriangle, CheckCircle2, CircleHelp, Lock, Clock3, XCircle } from "lucide-react";
 import { useApp } from "@/lib/store";
+import { moneyText } from "@/lib/money";
 import type { AccountObservation } from "@sub-pool/contracts/monitoring";
 import { UnknownValue } from "./unknown-value";
 
@@ -298,6 +299,10 @@ export function Val({ v, unit, digits = 2, prefix, reason = "缺少数据" }: { 
       {unit && <span className="ml-0.5 text-muted">{unit}</span>}
     </span>
   );
+}
+
+export function Money({ v, ...props }: Omit<Parameters<typeof Val>[0], "digits">) {
+  return <Val {...props} v={typeof v === "string" ? moneyText(v) : v} />;
 }
 
 export type Freshness = "fresh" | "stale" | "missing" | "failed" | "unknown" | AccountObservation["freshness"];

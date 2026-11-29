@@ -558,7 +558,12 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
       await wallet.getByTitle("对当前 Sub2API 用户提交原生余额调整").click();
       const dialog = page.getByRole("dialog");
       await expect(dialog.getByText(/调整该用户钱包.*调整记录/)).toBeVisible();
+      await dialog.getByLabel(/^增减额/).fill("1.251");
+      await expect(dialog.getByRole("alert")).toHaveText("请将增减额改为最多两位小数。");
+      await dialog.getByRole("checkbox", { name: "确认金额及用户" }).check();
+      await expect(button(page, "确认调整")).toBeDisabled();
       await dialog.getByLabel(/^增减额/).fill("1.25");
+      await expect(dialog.getByText("本次调整 1.25", { exact: true })).toBeVisible();
       await dialog.getByRole("checkbox", { name: "确认金额及用户" }).check();
       await button(page, "确认调整").click();
       await expect(dialog.getByText(/已确认流水 #1及余额/)).toBeVisible();
@@ -572,10 +577,16 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
       await open("/console/balances");
       const wallet = row(page, member), dialog = page.getByRole("dialog");
       const path = /\/api\/v1\/pools\/(?:get|weekly-wallet(?:\/(?:apply|configure|recommendation(?:\/recalculate)?))?)$/;
-      const poolID = Buffer.alloc(16, 1).toString("base64url"), signed = "a".repeat(64);
+      const poolID = Buffer.alloc(16, 1).toString("base64url"), accountID = Buffer.alloc(16, 2).toString("base64url"), signed = "a".repeat(64);
       const period = new Date(Date.now() + 3600000).toISOString();
+      const start = new Date(Date.now() - 3600000).toISOString();
       const plan = { gross: "125", spent: "5", opening_debt: "0", debt: "0", balance_before: "101.25",
         target: "120", contract_id: "1", estimate_id: "1", share_percent: "100" };
+      const contribution = { pool_id: poolID, account_id: accountID, name: account, phase: "settlement",
+        period_start: start, period_end: period, contract_id: "1", estimate_id: "1", share_percent: "100",
+        gross: "18.75", prior_issued: "0", amount: "18.75", debt: "0", tail: "0", offsets: [],
+        usage: { observed_at: start, rows: 10, unattributed_rows: 0, cost_issue_rows: 0 } };
+      const issuance = { amount: "18.75", outstanding_debt: "0", balance: "101.25", frozen: "0", contributions: [contribution] };
       const requests: string[] = [], applications: unknown[] = [];
       let waiting = true, queued = false, basis: string | null = null, memberID = "";
       await page.route(path, async route => {
@@ -585,7 +596,7 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
           await route.fulfill({ json: {
             id: "1", pool_id: poolID, revision: "1", name: pool, enabled: true, source_id: poolID, connection_revision: "1",
             effective_at: period, ended_at: null, current_revision: "1", is_current: true, source_current: true, visibility: "all_members",
-            accounts: [{ id: Buffer.alloc(16, 2).toString("base64url"), revision: "1", name: account, source_id: poolID, upstream_id: "1", identity_current: true }],
+            accounts: [{ id: accountID, revision: "1", name: account, source_id: poolID, upstream_id: "1", identity_current: true }],
             participants: [], unallocated_percent: "100",
           } });
           return;
@@ -595,11 +606,12 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
           memberID = route.request().postDataJSON().id;
           const state = waiting ? "waiting_estimate" : applications.length ? "settled" : "ready";
           const reference = waiting ? { amount: "80", accounts: [{
-            pool_id: poolID, account_id: Buffer.alloc(16, 2).toString("base64url"), name: account, share_percent: "40",
+            pool_id: poolID, account_id: accountID, name: account, share_percent: "40",
             amount: "80", basis_at: "2026-11-25T03:36:55Z", used_percent: "56", samples: 2, reason: "collecting_samples",
           }] } : undefined;
+          const proposal = state === "ready" ? { basis, period_end: period, delta: "18.75", ...(basis ? { issuance } : { plan }) } : null;
           await route.fulfill({ json: { participant_id: memberID, pool: { id: poolID, name: pool }, state, recalculation_queued: queued,
-            reference, proposal: state === "ready" ? { basis, period_end: period, plan, delta: "18.75" } : null } });
+            reference, proposal } });
         } else if (action === "recalculate") {
           expect(route.request().postDataJSON()).toEqual({ id: memberID });
           queued = true;
@@ -607,7 +619,8 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
         } else if (action === "apply") {
           applications.push(route.request().postDataJSON());
           await route.fulfill({ json: { id: "1", participant_id: memberID, name: member, phase: "settlement",
-            period_end: period, recorded_at: new Date().toISOString(), application_id: "1", state: "applied", plan } });
+            period_end: period, recorded_at: new Date().toISOString(), application_id: "1", state: "applied",
+            issuance: { ...issuance, contributions: [{ ...contribution, estimate_id: "2", usage: { ...contribution.usage, rows: 11 } }] } } });
         } else if (action === "weekly-wallet") {
           await route.fulfill({ json: { pool_id: poolID, pool_revision: "1", revision: "1", enabled: false, auto_allocate: false,
             state: "disabled", entries: [] } });
@@ -618,7 +631,7 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
       try {
         await wallet.getByRole("button", { name: "周额度建议", exact: true }).click();
         await expect(dialog.getByRole("columnheader", { name: "参考周额度" })).toBeVisible();
-        await expect(dialog.getByRole("cell", { name: "80", exact: true })).toBeVisible();
+        await expect(dialog.getByRole("cell", { name: "80.00", exact: true })).toBeVisible();
         await expect(dialog.getByRole("cell", { name: "2/3", exact: true })).toBeVisible();
         await expect(dialog.locator('time[datetime="2026-11-25T03:36:55Z"]')).toBeVisible();
         await expect(dialog.getByText("样本不足")).toBeVisible();
@@ -640,7 +653,7 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
         basis = signed;
         await wallet.getByText(member, { exact: true }).click();
         await dialog.getByRole("button", { name: "周额度建议", exact: true }).click();
-        const apply = button(page, "应用建议余额");
+        const apply = button(page, "确认发放");
         await expect(apply).toBeDisabled();
         await dialog.getByRole("checkbox", { name: "确认专用钱包" }).check();
         await apply.click();
@@ -1495,6 +1508,11 @@ test("周额度原生链路从可信估算到次周预发", async ({ page }) => 
     await button(page, "周额度发放").click();
     const dialog = page.getByRole("dialog");
     await expect(dialog.getByText("待重新确认", { exact: true })).toBeVisible();
+    const capacity = dialog.getByLabel(/首周容量/);
+    await capacity.fill("30.833");
+    await expect(dialog.getByRole("alert")).toHaveText("首周容量最多保留两位小数。");
+    await expect(dialog.getByRole("button", { name: "保存设置", exact: true })).toBeDisabled();
+    await capacity.clear();
     const [saved] = await Promise.all([
       page.waitForResponse(response => response.url().endsWith("/api/v1/pools/weekly-wallet/configure") && response.request().method() === "POST"),
       dialog.getByRole("button", { name: "保存设置", exact: true }).click(),
@@ -1569,7 +1587,7 @@ test("周额度原生链路从可信估算到次周预发", async ({ page }) => 
     await page.goto(app.origin + "/console/balances");
     const dialog = page.getByRole("dialog");
     await row(page, member).getByRole("button", { name: "周额度建议", exact: true }).click();
-    await expect(dialog.getByText(/本次发放 6 · 当前余额 11/)).toBeVisible();
+    await expect(dialog.getByText(/本次发放 6\.00 · 当前余额 11\.00/)).toBeVisible();
     await adjustFixtureBalance("add", 2, "C10 external refund");
     await adjustFixtureBalance("subtract", 1, "C10 external consumption");
     await dialog.getByRole("checkbox", { name: "确认专用钱包" }).check();

@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/estimation"
 )
 
 func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, anchor string, manual *weeklyWalletManual) (weeklyWalletEntry, []weeklyIssuanceIssue, string, string, error) {
@@ -151,7 +152,7 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 	}
 	entry.issuanceRecord.WalletGrant = grantID
 	if manual == nil || !manual.preview {
-		entry.basis, err = weeklyIssuanceBasis(env, anchor, entry.issuanceRecord, plan)
+		entry.basis, err = weeklyIssuanceBasis(env, anchor, entry.issuanceRecord, plan, manual != nil)
 		if err != nil {
 			return entry, issues, "", "", err
 		}
@@ -159,11 +160,20 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 	return entry, issues, actorID, grantID, nil
 }
 
-func weeklyIssuanceBasis(env weeklyWalletGroupEnvironment, anchor string, record weeklyIssuanceRecord, plan *weeklyIssuancePlan) (string, error) {
+func weeklyIssuanceBasis(env weeklyWalletGroupEnvironment, anchor string, record weeklyIssuanceRecord, plan *weeklyIssuancePlan, manual bool) (string, error) {
+	contributions := plan.Contributions
+	if manual {
+		// The receipt records the current qualifying estimate for the confirmed terms.
+		contributions = slices.Clone(contributions)
+		for i := range contributions {
+			contributions[i].EstimateID = nil
+			contributions[i].Usage = nil
+		}
+	}
 	basis, err := json.Marshal([]any{
 		env.member.ID, env.member.Revision, env.member.Binding.ID, env.member.Binding.UpstreamUserID,
-		env.config.SourceID, env.config.Revision, env.policy.Revision, anchor, record.Authority, record.WalletGrant, plan.Contributions,
-		plan.OutstandingDebt,
+		env.config.SourceID, env.config.Revision, env.policy.Revision, anchor, record.Authority, record.WalletGrant, contributions,
+		plan.OutstandingDebt, estimation.MoneyScale,
 	})
 	if err != nil {
 		return "", err

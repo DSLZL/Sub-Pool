@@ -62,7 +62,7 @@ test("usage reads all numeric record pages and keeps server amounts and particip
   assert.ok(calls.every(call => call.ids.join() === "9,10"));
   assert.equal(data.view?.summary.metrics.total_cost, metrics.total_cost);
   assert.equal(data.byParticipant[id(3)].summary.metrics.actual_cost, "0");
-  assert.deepEqual(usageTrend(window, [data.byParticipant[id(3)].buckets]), { labels: ["2026-11-01", "2026-11-02"], values: [["0", null]] });
+  assert.deepEqual(usageTrend(window, [data.byParticipant[id(3)].buckets]), { labels: ["2026-11-01", "2026-11-02"], values: [["0.00", null]] });
 });
 
 test("usage trend stays empty without any reported participant costs", () => {
@@ -101,7 +101,7 @@ test("saved-zone windows and trends follow civil days across DST and missing mid
   const trend = usageTrend(range, [[{ ...summary, start_at: "2026-11-01T07:00:00Z", end_at: "2026-11-02T08:00:00Z" }]], "America/Los_Angeles");
   assert.deepEqual(trend, {
     labels: ["2026-10-28", "2026-10-29", "2026-10-30", "2026-10-31", "2026-11-01", "2026-11-02", "2026-11-03"],
-    values: [[null, null, null, null, "0", null, null]],
+    values: [[null, null, null, null, "0.00", null, null]],
   });
   const skippedRange = { start_at: "2011-12-29T10:00:00Z", end_at: "2011-12-31T10:00:00Z" };
   const skipped = usageTrend(skippedRange, [[{ ...summary, ...skippedRange }]], "Pacific/Apia");
@@ -111,15 +111,15 @@ test("saved-zone windows and trends follow civil days across DST and missing mid
 test("repeated calendar dates add disjoint costs exactly and preserve unknown segments", () => {
   const timezone = "America/Goose_Bay", range = { start_at: "1988-10-30T02:00:00Z", end_at: "1988-10-31T04:00:00Z" };
   const buckets: AttributedUsage["buckets"] = [
-    { ...summary, start_at: "1988-10-30T02:00:00Z", end_at: "1988-10-30T02:01:00Z", metrics: { ...metrics, actual_cost: "9007199254740993.000000000000000001", total_cost: "0" } },
+    { ...summary, start_at: "1988-10-30T02:00:00Z", end_at: "1988-10-30T02:01:00Z", metrics: { ...metrics, actual_cost: "9007199254740993.004", total_cost: "0" } },
     { ...summary, start_at: "1988-10-30T02:01:00Z", end_at: "1988-10-30T04:00:00Z", metrics: { ...metrics, actual_cost: "2", total_cost: "3" } },
-    { ...summary, start_at: "1988-10-30T04:00:00Z", end_at: range.end_at, metrics: { ...metrics, actual_cost: "0.000000000000000009", total_cost: "0" } },
+    { ...summary, start_at: "1988-10-30T04:00:00Z", end_at: range.end_at, metrics: { ...metrics, actual_cost: "0.004", total_cost: "0" } },
   ];
   assert.deepEqual(usageTrend(range, [[buckets[0], buckets[2]], [buckets[1]], buckets], timezone), {
     labels: ["1988-10-29", "1988-10-30"],
-    values: [[null, "9007199254740993.00000000000000001"], ["2", null], ["2", "9007199254740993.00000000000000001"]],
+    values: [[null, "9007199254740993.01"], ["2.00", null], ["2.00", "9007199254740993.01"]],
   });
-  assert.equal(usageDayCost(buckets, "1988-10-30", "total_cost", timezone), "0");
+  assert.equal(usageDayCost(buckets, "1988-10-30", "total_cost", timezone), "0.00");
   assert.equal(usageDayCost(buckets, "1988-10-28", "actual_cost", timezone), null);
   buckets[2].metrics.actual_cost = null;
   assert.equal(usageDayCost(buckets, "1988-10-30", "actual_cost", timezone), null);

@@ -11,6 +11,7 @@ import { checkTemporaryDetails, readTemporaryHistory, TemporaryReadError, type T
 import { connectionFailure, displayTime } from "@/lib/connection-data";
 import { useApp } from "@/lib/store";
 import { useBoundRead } from "@/lib/use-bound-read";
+import { amountMoneyText, moneyText } from "@/lib/money";
 
 const client = () => createTemporaryClient(window.location.origin);
 const failure = (error: unknown) => error instanceof TemporaryReadError ? error.message : connectionFailure(error).text;
@@ -83,7 +84,12 @@ export default function TemporaryPage() {
           <Table rows={round.scope.accounts.flatMap(account => account.members.map(member => ({ account, member })))} rowKey={({ account, member }) => account.account_id + ":" + member.participant_id}
             cols={[{ key: "a", label: "账号 / 原周期", render: ({ account }) => <>#{account.upstream_id} · <Timestamp short value={account.settlement_period.start_at} /> — <Timestamp short value={account.settlement_period.end_at} /></> },
               { key: "m", label: "成员", render: ({ member }) => `#${member.user_id}` },
-              { key: "cap", label: "上限 / 基线（钱包 USD）", render: ({ account, member }) => `${round.caps.find(cap => cap.account_id === account.account_id && cap.participant_id === member.participant_id)?.amount ?? "未记录"} / ${member.baseline.numerator}/${member.baseline.denominator}` },
+              { key: "cap", label: "上限 / 基线（钱包 USD）", render: ({ account, member }) => {
+                const cap = round.caps.find(cap => cap.account_id === account.account_id && cap.participant_id === member.participant_id)?.amount;
+                return <span title={`${cap ?? "未记录"} / ${member.baseline.numerator}/${member.baseline.denominator}`}>
+                  {moneyText(cap) ?? "未记录"} / {amountMoneyText(member.baseline)}
+                </span>;
+              } },
               { key: "p", label: "周期", render: ({ account }) => account.periods.map((period, index) => <span key={period.kind}>{index ? " · " : ""}{period.kind} · <Timestamp short value={period.start_at} /> — <Timestamp short value={period.end_at} /></span>) }]} />
           {detail?.value?.reminders.enabled && <Badge tone="muted">曾启用提醒</Badge>}
         </div>

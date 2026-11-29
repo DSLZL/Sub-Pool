@@ -100,8 +100,12 @@ func TestDailyObservationHistorySelectsNumericLatestAndScopedNativeCosts(t *test
 		t.Fatal("unknown excluded latest observation fell back to earlier known evidence", v.Current)
 	}
 	usage := v.Records[0].Usage.Windows[1].Capture
-	if usage == nil || usage.ID != "10" || usage.Summary.RequestCount != "3" || usage.Summary.Metrics["total_cost"] == nil || *usage.Summary.Metrics["total_cost"] != "10.123456789123456789" || usage.Summary.Metrics["actual_cost"] != nil {
-		t.Fatal("overlap, decimal or independent unknown cost lost", v)
+	if usage == nil || usage.ID != "10" || usage.Summary.RequestCount != "3" || usage.Summary.Metrics["total_cost"] == nil || *usage.Summary.Metrics["total_cost"] != "10.12" || usage.Summary.Metrics["actual_cost"] != nil {
+		t.Fatal("daily total did not round the exact scoped usage", v)
+	}
+	var exactCost string
+	if err := db.QueryRow(ctx, `SELECT fact #>> '{metrics,total_cost}' FROM usage_capture_facts WHERE capture_id=10 AND upstream_id=1`).Scan(&exactCost); err != nil || exactCost != "0.123456789123456789" {
+		t.Fatal("daily summary changed the recorded source cost", exactCost, err)
 	}
 	knownLatest := last.Snapshot
 	knownLatest.ReceivedAt = unknown.Snapshot.ReceivedAt
@@ -117,7 +121,7 @@ func TestDailyObservationHistorySelectsNumericLatestAndScopedNativeCosts(t *test
 		{[]string{"usage"}, []string{a.ID}, []string{p.ID}, "", auth.ErrForbidden},
 		{[]string{"observations"}, []string{a.ID}, []string{p.ID}, "", auth.ErrForbidden},
 		{[]string{"usage", "observations"}, []string{}, []string{p.ID}, "", auth.ErrNotFound},
-		{[]string{"usage", "observations"}, []string{a.ID}, []string{p.ID}, "0.123456789123456789", nil},
+		{[]string{"usage", "observations"}, []string{a.ID}, []string{p.ID}, "0.12", nil},
 		{[]string{"usage", "observations"}, []string{a.ID}, []string{q.ID}, "7", nil},
 		{[]string{"usage", "observations"}, []string{a.ID}, []string{}, "", nil},
 	} {

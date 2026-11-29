@@ -3,7 +3,7 @@ import type { Participant } from "@sub-pool/contracts/participants";
 import { DateTimeField } from "@/components/date-time-field";
 import { UsageDayCollection } from "@/components/usage-day-collection";
 import { CursorNavigation } from "@/components/cursor-navigation";
-import { Badge, Button, Callout, Card, Field, Grid, Input, KV, Select, Table, Val } from "@/components/ui";
+import { Badge, Button, Callout, Card, Field, Grid, Input, KV, Money, Select, Table, Val } from "@/components/ui";
 import type { PoolsConsole } from "./use-pools-console";
 
 export function SpendTab({ view: spend }: { view: PoolsConsole["spend"] }) {
@@ -57,26 +57,26 @@ export function SpendTab({ view: spend }: { view: PoolsConsole["spend"] }) {
               align: "right" as const,
               render: (m: Participant) => {
                 const group = view?.groups.find(g => g.account_id === a.id && g.participant_id === m.id);
-                return group ? <Val v={group.metrics.total_cost} /> : !view || recorded.data?.missingAccounts.includes(a.id) ? <Val v={null} /> : <span className="text-faint">无记录</span>;
+                return group ? <Money v={group.metrics.total_cost} /> : !view || recorded.data?.missingAccounts.includes(a.id) ? <Val v={null} /> : <span className="text-faint">无记录</span>;
               },
             })),
-            { key: "t", label: "账号合计", align: "right", render: (m) => <span className="font-medium"><Val v={recorded.data?.byParticipant[m.id]?.summary.metrics.total_cost} /></span> },
+            { key: "t", label: "账号合计", align: "right", render: (m) => <span className="font-medium"><Money v={recorded.data?.byParticipant[m.id]?.summary.metrics.total_cost} /></span> },
           ]}
         />
       </Card>
       {isAdmin && !usageQuery?.window.participant_id && (
         <Card title="未归属费用">
           <Grid cols={3}>
-            <KV cols={1} items={[["所选记录总量", <Val key="t" v={view?.summary.metrics.total_cost} prefix="$" />]]} />
-            <KV cols={1} items={[["已归属", <Val key="a" v={view?.assigned.metrics.total_cost} prefix="$" />]]} />
-            <KV cols={1} items={[["未归属", <span key="u" className="font-semibold text-warn"><Val v={view?.unassigned?.metrics.total_cost} prefix="$" /></span>]]} />
+            <KV cols={1} items={[["所选记录总量", <Money key="t" v={view?.summary.metrics.total_cost} prefix="$" />]]} />
+            <KV cols={1} items={[["已归属", <Money key="a" v={view?.assigned.metrics.total_cost} prefix="$" />]]} />
+            <KV cols={1} items={[["未归属", <span key="u" className="font-semibold text-warn"><Money v={view?.unassigned?.metrics.total_cost} prefix="$" /></span>]]} />
           </Grid>
           <ul className="mt-4 divide-y divide-line rounded-md border border-line">
             {(view?.groups.filter(g => g.participant_id === null) ?? []).map((r) => (
               <li key={`${r.account_id}-${r.basis}`} className="flex items-center gap-3 px-3 py-2.5 text-[13px]">
                 <Badge tone="ok">已记录</Badge>
                 <span className="flex-1">{accountName(r.account_id)} · {r.basis === "mapping_not_recorded" ? "缺少映射" : r.basis === "missing_user_id" ? "缺少用户 ID" : "绑定时段外"}</span>
-                <Val v={r.metrics.total_cost} prefix="$" />
+                <Money v={r.metrics.total_cost} prefix="$" />
               </li>
             ))}
           </ul>

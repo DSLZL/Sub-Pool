@@ -130,6 +130,8 @@ const weeklyIssuance = z.object({
   contributions: z.array(issuanceContribution).min(1).max(500),
 }).strict().refine(value => issuanceTicks(value.amount) === value.contributions.reduce((sum, item) => sum + issuanceTicks(item.amount), 0n)
   && new Set(value.contributions.map(item => item.pool_id + ":" + item.account_id)).size === value.contributions.length);
+const centIssuance = weeklyIssuance.refine(value =>
+  [value.amount, ...value.contributions.map(item => item.amount)].every(amount => !/\.\d{3}/.test(amount)));
 const issuanceEnd = (value: { period_end: string; issuance: z.infer<typeof weeklyIssuance> }) =>
   value.issuance.contributions.some(item => item.period_end === value.period_end)
   && value.issuance.contributions.every(item => usageNanos(item.period_end)! <= usageNanos(value.period_end)!);
@@ -172,7 +174,7 @@ const weeklyWalletRecommendation = z.object({
   proposal: z.union([
     z.object({ ...weeklyWalletProposalFields, plan: weeklyWalletPlan }).strict(),
     z.object({ ...weeklyWalletProposalFields, group: weeklyWalletGroup }).strict().refine(value => value.delta === value.group.delta),
-    z.object({ ...weeklyWalletProposalFields, issuance: weeklyIssuance }).strict()
+    z.object({ ...weeklyWalletProposalFields, issuance: centIssuance }).strict()
       .refine(value => value.delta === value.issuance.amount && value.issuance.contributions.every(item => item.phase === "settlement")).refine(issuanceEnd),
   ]).nullable(),
   issues: z.array(weeklyWalletIssue).min(1).max(500).optional(),

@@ -34,10 +34,10 @@ func projectedWeeklyShare(capacity, remaining *big.Rat, units int64) nativeWeekl
 	share := big.NewRat(units, shareTotal)
 	out := nativeWeeklyShare{
 		SharePercent: sharePercent(units),
-		Capacity:     estimation.Exact(new(big.Rat).Mul(capacity, share)),
+		Capacity:     estimation.Exact(estimation.RoundMoney(new(big.Rat).Mul(capacity, share))),
 	}
 	if remaining != nil {
-		out.Remaining = estimation.Exact(new(big.Rat).Mul(remaining, share))
+		out.Remaining = estimation.Exact(estimation.RoundMoney(new(big.Rat).Mul(remaining, share)))
 	}
 	return out
 }

@@ -2,6 +2,7 @@ import type { AttributedUsage, UsageHistory } from "@sub-pool/contracts/particip
 import { usageCalendar } from "@sub-pool/contracts/participants";
 import { usageNanos } from "@sub-pool/contracts/usage";
 import { readCaptureSelections } from "@/lib/pools-data";
+import { moneyText } from "./money";
 
 type CaptureReader = Parameters<typeof readCaptureSelections>[1];
 export type UsageWindow = { start_at: string; end_at: string };
@@ -35,7 +36,7 @@ function sumUsageCost(values: (string | null)[] | undefined) {
     sum += BigInt(whole + fraction.padEnd(36, "0"));
   }
   const digits = sum.toString().padStart(37, "0"), fraction = digits.slice(-36).replace(/0+$/, "");
-  return digits.slice(0, -36) + (fraction ? `.${fraction}` : "");
+  return moneyText(digits.slice(0, -36) + (fraction ? `.${fraction}` : ""));
 }
 
 export function usageTrend(window: UsageWindow, participants: AttributedUsage["buckets"][], timezone = "UTC") {

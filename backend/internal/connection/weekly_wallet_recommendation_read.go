@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/estimation"
 )
 
 func (s *Service) GetWeeklyWalletRecommendation(ctx context.Context, token, participant string) (WeeklyWalletRecommendation, error) {
@@ -77,6 +78,10 @@ func (s *Service) readSavedWeeklyWalletRecommendation(ctx context.Context, tx pg
 		return out, nil
 	}
 	if proposal := saved.Result.Proposal; proposal != nil {
+		if saved.MoneyScale != estimation.MoneyScale {
+			out.State = "stale"
+			return out, nil
+		}
 		current, err := weeklyWalletProposalCurrent(ctx, tx, now, proposal, saved.Basis.Authority)
 		if err != nil {
 			return out, err
@@ -97,7 +102,7 @@ func (s *Service) readSavedWeeklyWalletRecommendation(ctx context.Context, tx pg
 				saved.Basis.Authority[i].ActorID = actor.ID
 				saved.Basis.Authority[i].ActorRevision = actor.Revision
 			}
-			basis, err := weeklyIssuanceBasis(env, out.Pool.ID, saved.Basis, proposal.Issuance)
+			basis, err := weeklyIssuanceBasis(env, out.Pool.ID, saved.Basis, proposal.Issuance, true)
 			if err != nil {
 				return out, err
 			}

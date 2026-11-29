@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"sub-pool/backend/internal/estimation"
 )
 
 var usageMeasures = []string{
@@ -187,6 +189,26 @@ func projectUsageFact(body json.RawMessage, account, secret string, daily bool) 
 type UsageSummary struct {
 	RequestCount string             `json:"request_count"`
 	Metrics      map[string]*string `json:"metrics"`
+}
+
+func (s *UsageSummary) roundMoney() {
+	if s == nil {
+		return
+	}
+	for _, metric := range [...]string{"total_cost", "actual_cost", "account_stats_cost"} {
+		if value := s.Metrics[metric]; value != nil {
+			if exact, ok := new(big.Rat).SetString(*value); ok {
+				rounded := usageDecimal(estimation.RoundMoney(exact))
+				s.Metrics[metric] = &rounded
+			}
+		}
+	}
+}
+
+func roundUsageBuckets(buckets []UsageBucket) {
+	for i := range buckets {
+		buckets[i].roundMoney()
+	}
 }
 
 func summarizeUsage(facts []UsageFact) UsageSummary {

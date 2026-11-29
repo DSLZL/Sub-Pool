@@ -8,6 +8,7 @@ import type { WeeklyWallet, WeeklyWalletRecommendation } from "@sub-pool/contrac
 import { Badge, Button, Callout, Checkbox, Input, Modal, Table } from "@/components/ui";
 import { connectionFailure } from "@/lib/connection-data";
 import { useApp } from "@/lib/store";
+import { hasCentPrecision, moneyText } from "@/lib/money";
 
 const states = {
   enabled: "已开启", paused: "待重新确认", disabled: "已关闭", unavailable: "额度池未就绪",
@@ -50,6 +51,11 @@ type WeeklyWalletDialogProps = (
 };
 type GroupPlan = NonNullable<WeeklyWallet["groups"]>[number]["group"];
 type IssuancePlan = NonNullable<WeeklyWallet["issuances"]>[number]["issuance"];
+
+function issuanceTerms({ contributions }: IssuancePlan) {
+  return contributions.map(({ estimate_id: _estimateID, usage: _usage, ...terms }) => terms);
+}
+
 function UsageAnomalies({ usage }: { usage?: IssuancePlan["contributions"][number]["usage"] }) {
   return usage && (usage.unattributed_rows > 0 || usage.cost_issue_rows > 0)
     ? <> · 归属不明 {usage.unattributed_rows} 条 · 费用异常 {usage.cost_issue_rows} 条 · <Timestamp short value={usage.observed_at} /></> : null;
@@ -59,10 +65,10 @@ function WeeklyIssuanceBreakdown({ issuance, confirmed }: { issuance: IssuancePl
     <Table rows={issuance.contributions} rowKey={row => row.pool_id + ":" + row.account_id} cols={[
       { key: "account", label: uiCopy.account, render: row => row.name },
       { key: "end", label: "重置", render: row => <Timestamp short value={row.period_end} /> },
-      { key: "gross", label: "应得", render: row => <span title={"合同 #" + row.contract_id}>{row.gross} · {row.share_percent}%</span> },
+      { key: "gross", label: "应得", render: row => <span title={"合同 #" + row.contract_id}>{confirmed ? row.gross : moneyText(row.gross)} · {row.share_percent}%</span> },
       { key: "prior", label: "本周期已到账", render: row => row.prior_issued },
-      { key: "amount", label: confirmed ? "本次已到账" : "本次发放额", render: row => row.amount },
-      { key: "debt", label: "新增待抵扣", render: row => row.debt },
+      { key: "amount", label: confirmed ? "本次已到账" : "本次发放额", render: row => confirmed ? row.amount : moneyText(row.amount) },
+      { key: "debt", label: "新增待抵扣", render: row => confirmed ? row.debt : moneyText(row.debt) },
     ]} />
     {issuance.contributions.flatMap(row => row.offsets.map(offset => <p key={row.account_id + ":" + offset.origin} className="text-sm text-muted">
       {row.name} 抵扣 {offset.amount} · {offset.origin} · <Timestamp short value={offset.cycle.period_end} />
@@ -104,6 +110,10 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
   const [enabled, setEnabled] = useState(false), [autoAllocate, setAutoAllocate] = useState(false);
   const [accounts, setAccounts] = useState<WeeklyWalletSubject[]>([]);
   const [capacities, setCapacities] = useState<Record<string, string>>({});
+  const invalidCapacity = accounts.some(({ id }) => {
+    const draft = capacities[id]?.trim() ?? "";
+    return draft !== saved?.first_week_capacity?.[id] && !hasCentPrecision(draft);
+  });
   const [saving, setSaving] = useState(false), [feedback, setFeedback] = useState<string | null>(null);
   const request = useRef<AbortController | null>(null);
   const busy = useRef(false);
@@ -174,7 +184,7 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
   }
 
   async function save() {
-    if (!saved || !target || busy.current || !request.current) return;
+    if (!saved || !target || invalidCapacity || busy.current || !request.current) return;
     busy.current = true; setSaving(true); setFeedback(null);
     const signal = request.current.signal;
     const client = createPoolsClient(window.location.origin);
@@ -221,7 +231,7 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
       const samePlan = "issuance" in receipt
         ? issuance && receipt.issuance.amount === issuance.amount &&
           receipt.issuance.outstanding_debt === issuance.outstanding_debt &&
-          JSON.stringify(receipt.issuance.contributions) === JSON.stringify(issuance.contributions)
+          JSON.stringify(issuanceTerms(receipt.issuance)) === JSON.stringify(issuanceTerms(issuance))
         : "group" in receipt
         ? group && JSON.stringify(receipt.group) === JSON.stringify(group)
         : plan && JSON.stringify(receipt.plan) === JSON.stringify(plan);
@@ -248,7 +258,7 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
   return <Modal open onClose={() => { if (!busy.current) close(); }} title={title} footer={<>
     {(settings || recommendation?.recalculation_queued || feedback) && <Button disabled={saving} onClick={() => { setFeedback(null); readAgain(); }}>{settings ? uiCopy.reload : "读取结果"}</Button>}
     {!settings && <Button disabled={saving || !recommendation?.pool || recommendation.recalculation_queued} onClick={() => void recalculate()}>重新计算</Button>}
-    {settings && target && <Button disabled={!saved || saving || saved.state === "unavailable"} onClick={() => void save()}>保存设置</Button>}
+    {settings && target && <Button disabled={!saved || saving || invalidCapacity || saved.state === "unavailable"} onClick={() => void save()}>保存设置</Button>}
     {basis && <Button variant="primary" disabled={saving || !confirmed || recommendation?.recalculation_queued} onClick={() => void apply()}>{issuance ? "确认发放" : "应用建议余额"}</Button>}
   </>}>
     <div className="space-y-3">
@@ -262,11 +272,11 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
       </Callout>}
       {reference && <>
         {reference.truncated && <Callout tone="warn">只显示部分。</Callout>}
-        {reference.accounts.length > 1 && <Callout tone="info">参考合计  {reference.amount ?? uiCopy.pendingReview}</Callout>}
+        {reference.accounts.length > 1 && <Callout tone="info">参考合计  {moneyText(reference.amount) ?? uiCopy.pendingReview}</Callout>}
         <Table rows={reference.accounts} rowKey={row => `${row.pool_id}:${row.account_id}`} cols={[
           { key: "name", label: uiCopy.account, render: row => row.name },
           { key: "share", label: "合同份额", render: row => row.share_percent === null ? "—" : `${row.share_percent}%` },
-          { key: "amount", label: "参考周额度", align: "right", render: row => row.amount ?? "—" },
+          { key: "amount", label: "参考周额度", align: "right", render: row => moneyText(row.amount) ?? "—" },
           { key: "basis", label: "依据", render: row => row.basis_at
             ? <><Timestamp short value={row.basis_at} /> · 已用 {row.used_percent}%</> : "—" },
           { key: "samples", label: "样本", render: row => `${row.samples}/3` },
@@ -282,7 +292,7 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
         <WeeklyWalletBreakdown group={group} time={time} />
       </>}
       {issuance && <>
-        <Callout tone="info">本次发放 {issuance.amount} · 当前余额 {issuance.balance ?? "未报告"} · 冻结 {issuance.frozen ?? "未报告"} · 待抵扣余额 {issuance.outstanding_debt}</Callout>
+        <Callout tone="info">本次发放 {moneyText(issuance.amount)} · 当前余额 {moneyText(issuance.balance) ?? "未报告"} · 冻结 {moneyText(issuance.frozen) ?? "未报告"} · 待抵扣余额 {moneyText(issuance.outstanding_debt)}</Callout>
         <WeeklyIssuanceBreakdown issuance={issuance} />
         {recommendation?.issues?.map(issue => <p key={issue.account_id + issue.reason} className="text-sm text-muted">
           {issue.account_id || issue.pool_id} · {issueLabels[issue.reason]}<UsageAnomalies usage={issue.usage} />
@@ -302,6 +312,7 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
           <Input inputMode="decimal" placeholder="等待正式估算" value={capacities[account.id] ?? ""} disabled={saving || saved.state === "unavailable"}
             onChange={event => setCapacities({ ...capacities, [account.id]: event.target.value })} />
         </label>)}
+        {invalidCapacity && <p role="alert" className="text-sm text-danger">首周容量最多保留两位小数。</p>}
         <Table rows={memberID ? entries.filter(row => row.participant_id === memberID) : entries} rowKey={entryKey} cols={[
           { key: "member", label: uiCopy.participant, render: row => row.name },
           { key: "time", label: "重置", render: row => <Timestamp short value={row.period_end} /> },

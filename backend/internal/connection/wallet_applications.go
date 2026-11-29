@@ -176,6 +176,9 @@ func (s *Service) RequestWalletApplication(ctx context.Context, token string, in
 		}
 		return *previous, nil
 	}
+	if native && !estimation.HasCentPrecision(in.NativeDelta) {
+		return WalletApplication{}, auth.ErrInput
+	}
 	c, p, err := s.walletReferences(ctx, tx, in.WalletExpected)
 	if err != nil {
 		return WalletApplication{}, err

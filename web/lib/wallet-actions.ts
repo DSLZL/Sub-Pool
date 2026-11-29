@@ -2,6 +2,7 @@ import { glossary } from "@/lib/glossary";
 import { walletExpected, type WalletView, type WalletExpected, type WalletRead } from "@sub-pool/contracts/wallets";
 import { nativeWalletApplicationInput, type WalletApplication } from "@sub-pool/contracts/wallet-applications";
 import { WalletReadError } from "./wallets-data";
+import { hasCentPrecision } from "./money";
 
 export function canAdjustNativeWallet(view: WalletView, operations: WalletApplication[]) {
   const read = view.latest_read;
@@ -13,6 +14,7 @@ export function canAdjustNativeWallet(view: WalletView, operations: WalletApplic
 
 export function nativeAdjustmentInput(view: WalletView, operations: WalletApplication[], requestID: string, delta: string) {
   if (!canAdjustNativeWallet(view, operations)) throw new WalletReadError(`请核对未决${glossary.balanceAdjustment}。`);
+  if (!hasCentPrecision(delta)) throw new WalletReadError("增减额最多保留两位小数。");
   return nativeWalletApplicationInput.parse({ ...walletReadInput(view), request_id: requestID,
     recommendation_id: view.latest_recommendation?.id ?? "0", native_delta: delta });
 }

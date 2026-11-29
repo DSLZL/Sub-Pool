@@ -1,7 +1,7 @@
 "use client";
 
 import { glossary, uiCopy } from "@/lib/glossary";
-import { Badge, Callout, Card, KV, Table, Val } from "@/components/ui";
+import { Badge, Callout, Card, KV, Money, Table } from "@/components/ui";
 import { displayTime } from "@/lib/connection-data";
 import { useScope } from "@/lib/scope";
 import { useApp } from "@/lib/store";
@@ -29,15 +29,15 @@ export function AccountAllocation({ accountID, pools }: { accountID: string; poo
       ]} /> : <Callout tone="unk">暂无生效合同。</Callout>}
       {recorded.error ? <Callout tone="unk">{recorded.error}</Callout> : !recorded.ready ? <Callout tone="unk">{uiCopy.loading}</Callout> : !view ? <Callout tone="unk">暂无消费。</Callout> :
         <KV items={[["期间", `${time(view.start_at)} — ${time(view.end_at)}`],
-          [glossary.recordedConsumption, <Val key="cost" v={view.summary.metrics.total_cost} prefix="$" />]]} />}
+          [glossary.recordedConsumption, <Money key="cost" v={view.summary.metrics.total_cost} prefix="$" />]]} />}
       <Table rows={rows} rowKey={row => row.id} cols={[
         { key: "member", label: uiCopy.participant, render: row => row.name },
         { key: "share", label: "当前合同份额", render: row => row.member ? <>{row.member.share_percent}% {!row.member.enabled && <Badge>已停用</Badge>}</> : <Badge tone="unk">未在当前合同</Badge> },
-        { key: "cost", label: glossary.recordedConsumption, align: "right", render: row => <Val v={row.cost} prefix="$" /> },
+        { key: "cost", label: glossary.recordedConsumption, align: "right", render: row => <Money v={row.cost} prefix="$" /> },
       ]} />
       {view?.unassigned_visible && <Table rows={view.groups.filter(group => group.participant_id === null)} rowKey={row => `${row.account_id}:${row.basis}`} cols={[
         { key: "basis", label: "未归属原因", render: row => ({ local_binding_at_log_time: "已记录绑定", mapping_not_recorded: "未记录映射", missing_user_id: `${glossary.sub2api} 未提供用户`, outside_recorded_binding: "绑定时段外" })[row.basis] },
-        { key: "cost", label: glossary.recordedConsumption, align: "right", render: row => <Val v={row.metrics.total_cost} prefix="$" /> },
+        { key: "cost", label: glossary.recordedConsumption, align: "right", render: row => <Money v={row.metrics.total_cost} prefix="$" /> },
       ]} />}
     </div>
   </Card>;

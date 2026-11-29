@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"sub-pool/backend/internal/estimation"
 )
 
 type weeklyIssuanceOffset struct {
@@ -164,7 +166,7 @@ func (book weeklyIssuanceBook) apply(plan *weeklyIssuancePlan) []weeklyIssuanceI
 			item.Offsets = append(item.Offsets, weeklyIssuanceOffset{position.origin, position.weeklyWalletCycle, usageDecimal(offset)})
 			net.Sub(net, offset)
 		}
-		minor := weeklyWalletFloor(net)
+		minor := estimation.TruncateMoney(net)
 		sum := new(big.Rat).Add(total, minor)
 		item.Amount = usageDecimal(minor)
 		if minor.Sign() > 0 && (!validNativeDelta(item.Amount) || !validNativeDelta(usageDecimal(sum))) {

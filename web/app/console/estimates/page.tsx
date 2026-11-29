@@ -15,6 +15,7 @@ import { useScope } from "@/lib/scope";
 import { useApp } from "@/lib/store";
 import { useEstimateData } from "@/lib/use-estimate-data";
 import { estimateAmountText, estimateCostText, estimateStates, historyReason } from "@/lib/estimates-data";
+import { amountMoneyText } from "@/lib/money";
 
 export default function EstimatesPage() {
   const scope = useScope();
@@ -161,13 +162,8 @@ const weeklyConfidence = {
   trusted: "可分配",
 } as const;
 
-function weeklyAmount(value: NativeWeeklyRecord["capacity"] | null, decimals = 2) {
-  if (value === null) return "待更新";
-  const units = 10n ** BigInt(decimals);
-  const numerator = BigInt(value.numerator), denominator = BigInt(value.denominator);
-  const rounded = (2n * numerator * units + denominator) / (2n * denominator);
-  if (rounded === 0n && numerator > 0n) return `<${(1 / Number(units)).toFixed(decimals)}`;
-  return `${rounded / units}.${String(rounded % units).padStart(decimals, "0")}`;
+function weeklyAmount(value: NativeWeeklyRecord["capacity"] | null) {
+  return amountMoneyText(value) ?? "待更新";
 }
 
 function WeeklyCard({ name, weekly, time, open }: { name: string; weekly: NativeWeeklyCurrent; time: TimeLabel; open: (record: NativeWeeklyRecord) => void }) {
@@ -185,7 +181,7 @@ function WeeklyCard({ name, weekly, time, open }: { name: string; weekly: Native
             <span className="text-muted">{label}</span>
             <span className="num font-medium">{weeklyAmount(amount)}</span>
           </div>
-          {point !== null && <RangeBar low={point} mid={point} high={point} max={capacity} />}
+          {point !== null && capacity > 0 && <RangeBar low={point} mid={point} high={point} max={capacity} />}
         </div>;
       })}
     </div> : <Callout tone={weekly.state === "source_stale" ? "warn" : "unk"} title={weeklyStates[weekly.state]} />}
@@ -206,21 +202,21 @@ function WeeklyEvidence({ record, allocation, time }: { record: NativeWeeklyReco
       ["周期", `${time(record.period.start_at)} → ${time(record.period.end_at)}`],
       ["样本用量", `${record.observation.used_percent}% · ${time(record.observation.source_at)} · 观测 #${record.observation.observation_id}`],
       ...(record.percentage_point_increase ? [["用量变化", `${estimateAmountText(record.percentage_point_increase)} 个百分点`] as [string, string]] : []),
-      ["标准费", `${weeklyAmount(record.standard_cost, 8)} USD · ${record.records} 条记录`],
+      ["标准费", `${estimateAmountText(record.standard_cost)} USD · ${record.records} 条记录`],
       ["容量 / 剩余", `${weeklyAmount(record.capacity)} / ${weeklyAmount(record.remaining)} 标准 USD`],
     ]} />
     {cumulative &&
       <Table rows={cumulative.checkpoints} rowKey={point => point.observation.observation_id} cols={[
         { key: "time", label: "截至", render: point => <Timestamp short value={point.observation.source_at} /> },
         { key: "used", label: "已用", render: point => `${point.observation.used_percent}%` },
-        { key: "cost", label: "累计标准费（USD）", render: point => weeklyAmount(point.standard_cost, 8) },
+        { key: "cost", label: "累计标准费（USD）", render: point => estimateAmountText(point.standard_cost) },
         { key: "total", label: "周容量（标准 USD）", render: point => weeklyAmount(point.capacity) },
       ]} />
     }
     {record.samples && <Table rows={record.samples} rowKey={sample => sample.end.observation_id} cols={[
       { key: "from", label: "起点", render: sample => <><Timestamp short value={sample.start.source_at} /> · {sample.start.used_percent}% · #{sample.start.observation_id}</> },
       { key: "to", label: "终点", render: sample => <><Timestamp short value={sample.end.source_at} /> · {sample.end.used_percent}% · #{sample.end.observation_id}</> },
-      { key: "cost", label: "标准费（USD）", render: sample => <span title={estimateAmountText(sample.standard_cost)}>{weeklyAmount(sample.standard_cost, 8)} · {sample.records} 条</span> },
+      { key: "cost", label: "标准费（USD）", render: sample => `${estimateAmountText(sample.standard_cost)} · ${sample.records} 条` },
       { key: "read", label: "日志核对时间", render: sample => <Timestamp short value={sample.read_at} /> },
     ]} />}
     {allocation && <Card title={`${allocation.pool_name} · 当前比例分配`} desc={`按池合同 #${allocation.contract_id}（标准 USD）`}>

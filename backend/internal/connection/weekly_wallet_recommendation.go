@@ -10,6 +10,7 @@ import (
 
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/estimation"
 )
 
 type weeklyWalletRecommendationRequest struct {
@@ -21,6 +22,7 @@ type weeklyWalletRecommendationSnapshot struct {
 	LastIssuance string                     `json:"last_issuance"`
 	Result       WeeklyWalletRecommendation `json:"result"`
 	Basis        weeklyIssuanceRecord       `json:"basis"`
+	MoneyScale   int                        `json:"money_scale"`
 }
 
 func (s *Service) QueueWeeklyWalletRecommendation(ctx context.Context, token, participant string) (weeklyWalletRecommendationRequest, error) {
@@ -166,7 +168,9 @@ func (s *Service) processWeeklyWalletRecommendation(ctx context.Context) (bool, 
 }
 
 func (s *Service) computeWeeklyWalletRecommendation(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment) (weeklyWalletRecommendationSnapshot, error) {
-	out := weeklyWalletRecommendationSnapshot{Result: WeeklyWalletRecommendation{ParticipantID: env.member.ID, Pool: &env.pools[0], State: "unavailable"}}
+	out := weeklyWalletRecommendationSnapshot{MoneyScale: estimation.MoneyScale, Result: WeeklyWalletRecommendation{
+		ParticipantID: env.member.ID, Pool: &env.pools[0], State: "unavailable",
+	}}
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(id),0)::text FROM weekly_wallet_issuances WHERE binding_id=$1`,
 		env.member.Binding.ID).Scan(&out.LastIssuance); err != nil {
 		return out, err
