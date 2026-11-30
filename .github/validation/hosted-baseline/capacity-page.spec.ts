@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Response } from "@playwright/test";
+import { expect, test, type Page, type Request, type Response } from "@playwright/test";
 import { estimatesOutputs } from "../../../contracts/estimates";
 import { startServices } from "../../../e2e/services";
 
@@ -35,15 +35,42 @@ test("capacity estimates render twenty observed accounts", async ({ page }) => {
     const record = (response: Response) => {
       if (new URL(response.url()).pathname === "/api/v1/estimates/current") responses.push(response);
     };
+    const requests: Request[] = [];
+    const serverLogs = new Set<string>();
+    const sample = (request: Request) => {
+      const url = new URL(request.url());
+      if (url.origin !== app.origin || !url.pathname.startsWith("/api/v1/")) return;
+      requests.push(request);
+      for (const line of app.logs().split("\n")) {
+        if (line.includes('"msg":"http request"')) serverLogs.add(line);
+      }
+    };
     page.on("response", record);
+    page.on("requestfinished", sample);
+    const wallStart = Date.now();
     const started = performance.now();
     try {
       await page.goto(app.origin + "/console/estimates", { waitUntil: "domcontentloaded" });
       await expect(page.getByRole("heading", { level: 2, name: /^Load account [0-9]+$/ })).toHaveCount(20);
     } finally {
       page.off("response", record);
+      page.off("requestfinished", sample);
     }
     const readyMs = Math.round(performance.now() - started);
+    const timeline = await Promise.all(requests.map(async request => {
+      const timing = request.timing();
+      const response = await request.response();
+      const id = response?.headers()["x-request-id"];
+      const line = id && [...serverLogs].find(value => value.includes(`"request_id":"${id}"`));
+      const server = line ? /"duration_ms":(\d+)/.exec(line)?.[1] : undefined;
+      return {
+        path: new URL(request.url()).pathname,
+        start_ms: Math.round(timing.startTime - wallStart),
+        finish_ms: Math.round(timing.startTime - wallStart + timing.responseEnd),
+        go_ms: server === undefined ? null : Number(server),
+      };
+    }));
+    console.log("Capacity page requests %s", JSON.stringify(timeline));
     const entries = await Promise.all(responses.map(async response => {
       expect(response.status()).toBe(200);
       return estimatesOutputs.current.parse(await response.json());

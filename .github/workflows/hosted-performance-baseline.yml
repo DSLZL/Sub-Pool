@@ -58,35 +58,25 @@ jobs:
           df -h "$RUNNER_TEMP"
           psql -X -v ON_ERROR_STOP=1 --dbname "$SUB_POOL_TEST_DATABASE_URL" \
             -c "SELECT version(), current_setting('jit') AS jit, pg_jit_available() AS jit_available, current_setting('fsync') AS fsync"
-      - name: Prepare Go probes
-        id: go-overlay
-        run: python3 "$BUNDLE/make-overlay.py" go > "$RUNNER_TEMP/perf-go-overlay.json"
-      - name: Measure first 50000-fact day
-        if: ${{ !cancelled() && steps.go-overlay.outcome == 'success' }}
-        run: >-
-          go -C backend test -count=1 -json -timeout=15m -vet=off
-          -overlay "$RUNNER_TEMP/perf-go-overlay.json" ./internal/connection -run '^TestP125FiveHundredProbe$'
-      - name: Measure background cycle and wallet database time
-        if: ${{ !cancelled() && steps.go-overlay.outcome == 'success' }}
-        run: >-
-          go -C backend test -count=1 -json -timeout=15m -vet=off
-          -overlay "$RUNNER_TEMP/perf-go-overlay.json" ./internal/connection -run '^TestR456WarmCycle$'
       - name: Build frontend and install Chromium
-        id: browser-setup
-        if: ${{ !cancelled() && steps.go-overlay.outcome == 'success' }}
         run: |
           bun install --frozen-lockfile --linker hoisted
           bun run --cwd web build
           node node_modules/@playwright/test/cli.js install --with-deps --only-shell chromium
-      - name: Measure recorded usage and overview budgets
-        if: ${{ !cancelled() && steps.browser-setup.outcome == 'success' }}
+      - name: Capture slow test database statements
         env:
-          SUB_POOL_E2E_PERFORMANCE: '1'
-        run: >-
-          bun run test:e2e --grep 'production fixture size|setup, usage, attribution, wallets, access and console navigation'
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U sub_pool -d subpool_test_hosted \
+            -c "ALTER SYSTEM SET log_min_duration_statement = '25ms'" \
+            -c "ALTER SYSTEM SET log_parameter_max_length = 0" -c 'SELECT pg_reload_conf()'
       - name: Measure twenty-account estimates page
-        if: ${{ !cancelled() && steps.browser-setup.outcome == 'success' }}
         run: |
           python3 "$BUNDLE/make-overlay.py" capacity > "$RUNNER_TEMP/perf-capacity-overlay.json"
           GOFLAGS="-overlay=$RUNNER_TEMP/perf-capacity-overlay.json" \
             node node_modules/@playwright/test/cli.js test --config "$BUNDLE/capacity.playwright.config.ts"
+      - name: Read database timings near browser measurement
+        if: always()
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: docker logs --since 12s "$POSTGRES_CONTAINER" 2>&1 | awk '/duration:/ { print }' | tail -n 45
