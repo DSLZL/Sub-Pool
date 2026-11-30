@@ -51,12 +51,16 @@ test("capacity estimates render twenty observed accounts", async ({ page }) => {
     const started = performance.now();
     try {
       await page.goto(app.origin + "/console/estimates", { waitUntil: "domcontentloaded" });
-      await expect(page.getByRole("heading", { level: 2, name: /^Load account [0-9]+$/ })).toHaveCount(20);
+      // Check each animation frame so assertion backoff is excluded from the timing.
+      await page.waitForFunction(() => Array.from(document.querySelectorAll("h2"))
+        .filter(heading => heading.getClientRects().length > 0 && /^Load account [0-9]+$/.test(heading.textContent ?? ""))
+        .length === 20, undefined, { timeout: 12_000 });
     } finally {
       page.off("response", record);
       page.off("requestfinished", sample);
     }
     const readyMs = Math.round(performance.now() - started);
+    await expect(page.getByRole("heading", { level: 2, name: /^Load account [0-9]+$/ })).toHaveCount(20);
     const timeline = await Promise.all(requests.map(async request => {
       const timing = request.timing();
       const response = await request.response();
