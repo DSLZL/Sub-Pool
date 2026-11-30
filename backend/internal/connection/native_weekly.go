@@ -285,10 +285,11 @@ func nativeWeeklyAccount(a storedAccount) bool {
 
 func currentNativePassiveSnapshot(ctx context.Context, tx pgx.Tx, a storedAccount, c storedConfig) (bool, error) {
 	var verified bool
+	// Keep the ordered scan within one account because equality allows a backwards scan of the global ID index.
 	err := tx.QueryRow(ctx, `SELECT state='succeeded' AND reason='VERIFIED_PASSIVE_SNAPSHOT' FROM collection_jobs
-	 WHERE account_id=$1 AND source_id=$2 AND connection_revision=$3 AND source_mode='passive' AND started_at IS NOT NULL
+	 WHERE account_id BETWEEN $1 AND $1 AND source_id=$2 AND connection_revision=$3 AND source_mode='passive' AND started_at IS NOT NULL
 	 AND state NOT IN ('queued','running') AND (read_check IS NOT NULL OR state='interrupted' OR reason='CONNECTION_UNAVAILABLE')
-	 ORDER BY id DESC LIMIT 1`, a.ID, a.SourceID, c.Revision).Scan(&verified)
+	 ORDER BY account_id, id DESC LIMIT 1`, a.ID, a.SourceID, c.Revision).Scan(&verified)
 	return verified, err
 }
 
