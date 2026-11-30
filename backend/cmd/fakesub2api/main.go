@@ -23,6 +23,7 @@ import (
 func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
 	flags := flag.NewFlagSet("fakesub2api", flag.ContinueOnError)
 	address := flags.String("listen", "127.0.0.1:0", "loopback IP and port")
+	version := flags.String("version", "", "reported Sub2API version (default 0.2.24)")
 	browserSmoke := flags.Bool("browser-smoke", false, "seed browser smoke test data and accept events on stdin")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -43,9 +44,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	var handler http.Handler
 	var browserEvent func(fakesub2api.BrowserEvent) (time.Time, error)
 	if *browserSmoke {
-		handler, browserEvent = fakesub2api.NewBrowserSmoke(time.Now())
+		handler, browserEvent = fakesub2api.NewBrowserSmoke(time.Now(), *version)
 	} else {
-		handler = fakesub2api.New(fakesub2api.Options{})
+		handler = fakesub2api.New(fakesub2api.Options{Version: *version})
 	}
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	stop := context.AfterFunc(ctx, func() { _ = server.Close() })

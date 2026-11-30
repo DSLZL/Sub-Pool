@@ -108,8 +108,8 @@ func TestPricingReadsCurrentSourceGroupsAssociationsDefaultsAndSurvivesServiceRe
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/api/v1/admin/system/version":
-			validUpstream(w, r)
+		case "/api/v1/admin/groups/0/model-allowlist-candidates":
+			respond(w, map[string][]string{"models": {"gpt-5"}})
 		case "/api/v1/admin/groups":
 			if r.URL.Query().Get("platform") != "openai" || r.URL.Query().Get("search") != "native & group" {
 				t.Error("target filter changed")
@@ -136,7 +136,8 @@ func TestPricingReadsCurrentSourceGroupsAssociationsDefaultsAndSurvivesServiceRe
 	c := save(t, s, token, server.URL)
 	input := PricingGroupsInput{Revision: c.Revision, SourceID: *c.SourceID, Page: 1, Search: "native & group"}
 	groups, err := s.ListPricingGroups(ctx, token, input)
-	if err != nil || groups.Read.State != "available" || len(groups.Groups) != 1 || groups.Groups[0].ID != pricingTestID || groups.RunMode != nil || groups.ModeRead.Reason != "MODE_REQUIRES_JWT" || groups.CanApply {
+	if err != nil || groups.Read.State != "available" || len(groups.Groups) != 1 || groups.Groups[0].ID != pricingTestID ||
+		groups.RunMode == nil || *groups.RunMode != "standard" || groups.ModeRead.Reason != "VERIFIED_READ" || groups.CanApply {
 		t.Fatal("groups not safely read", groups, err)
 	}
 	detailInput := PricingGroupInput{Revision: c.Revision, SourceID: *c.SourceID, GroupID: pricingTestID, Page: 1}
@@ -272,8 +273,8 @@ func TestPricingDiscardsProtectedResultAfterObservedNetworkWaitAndSessionExpiry(
 	s, db, token := setup(t)
 	entered, release := make(chan struct{}), make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/admin/system/version" {
-			validUpstream(w, r)
+		if r.Method == http.MethodGet && r.URL.RequestURI() == keyRunModePath {
+			respond(w, map[string][]string{"models": {"gpt-5"}})
 			return
 		}
 		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/admin/groups" {

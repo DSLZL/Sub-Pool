@@ -28,6 +28,7 @@ type Failure struct {
 	Status  int
 	Code    string
 	RetryAt *time.Time
+	Reason  string
 }
 
 func (e *Failure) Error() string { return e.Code }

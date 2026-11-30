@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"sub-pool/backend/internal/fakesub2api"
 )
 
 type startupURL chan string
@@ -23,7 +25,7 @@ func TestRunListensOnLoopbackAndStops(t *testing.T) {
 	defer stop()
 	out := make(startupURL, 1)
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, nil, nil, out) }()
+	go func() { done <- run(ctx, []string{"-version", "0.3.0-dev"}, nil, out) }()
 	var base string
 	select {
 	case base = <-out:
@@ -49,6 +51,23 @@ func TestRunListensOnLoopbackAndStops(t *testing.T) {
 	var health map[string]string
 	if err := json.NewDecoder(res.Body).Decode(&health); err != nil || res.StatusCode != 200 || health["status"] != "ok" {
 		t.Fatalf("unexpected health: %d %v %v", res.StatusCode, health, err)
+	}
+	check, err := http.NewRequest(http.MethodGet, base+"/api/v1/admin/system/version", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check.Header.Set("x-api-key", fakesub2api.ManagementKey)
+	versionReply, err := client.Do(check)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer versionReply.Body.Close()
+	var envelope struct {
+		Data struct{ Version string }
+	}
+	if err := json.NewDecoder(versionReply.Body).Decode(&envelope); err != nil ||
+		versionReply.StatusCode != http.StatusOK || envelope.Data.Version != "0.3.0-dev" {
+		t.Fatal("unexpected version flag result", versionReply.StatusCode, envelope, err)
 	}
 	stop()
 	select {

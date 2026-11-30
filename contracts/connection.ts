@@ -1,6 +1,7 @@
 import { oc } from "@orpc/contract";
 import { z } from "zod";
 import { authErrorData, session } from "./auth";
+import { usageNanos } from "./usage";
 import { objectID, revision } from "./users";
 
 export const connectionVersion = "connection-v2";
@@ -18,7 +19,8 @@ export const capabilityCheck = z.object({
   reason: z.enum([
     "NOT_CONFIGURED", "VERIFIED_READ", "INVALID_RESPONSE", "NETWORK_ERROR", "TIMEOUT", "REDIRECT_REFUSED",
     "UPSTREAM_ERROR", "UNAUTHORIZED", "FORBIDDEN", "COMPLIANCE_REQUIRED", "ROUTE_UNAVAILABLE", "RATE_LIMITED",
-    "MODE_REQUIRES_JWT", "VERSION_UNVERIFIED", "NO_VISIBLE_RESOURCE", "NO_VERIFIED_ADMIN_READ", "ACCOUNT_CHECK_REQUIRED", "WRITE_NOT_PROBED", "PRICING_CHECK_REQUIRED",
+    "MODE_REQUIRES_JWT", "VERSION_UNVERIFIED", "MODE_PROBE_EMPTY", "MODE_PROBE_REQUIRED",
+    "NO_VISIBLE_RESOURCE", "NO_VERIFIED_ADMIN_READ", "ACCOUNT_CHECK_REQUIRED", "WRITE_NOT_PROBED", "PRICING_CHECK_REQUIRED",
     "PRICING_FIELDS_UNREPORTED", "VERIFIED_PASSIVE_QUOTA", "QUOTA_IDENTITY_UNVERIFIED", "QUOTA_WINDOW_UNVERIFIED", "QUOTA_SNAPSHOT_STALE",
     "ATOMIC_BALANCE_REQUIRED", "STANDARD_MODE_REQUIRED", "CONTROL_BINDING_REQUIRED", "WRITE_EVIDENCE_REQUIRED", "VERIFIED_WRITE",
   ]),
@@ -27,6 +29,8 @@ export const capabilityCheck = z.object({
   evidence: z.object({ upstream_id: positiveID, verified_at: timestamp, account_revision: revision.optional() }).strict().optional(),
 }).strict().refine(({ id, state, reason, evidence, http_status, latency_ms }) => {
   if (reason === "VERSION_UNVERIFIED") return id === "version.read" && state === "available" && evidence === undefined;
+  if (reason === "MODE_PROBE_EMPTY") return id === "run_mode" && state === "failed" && http_status === 200 && evidence === undefined;
+  if (reason === "MODE_PROBE_REQUIRED") return id === "run_mode" && state === "unverified" && evidence === undefined;
   const controlledWrite = id === "wallet.write" || id === "scheduling.write" || id === "pricing.write";
   if (reason === "VERIFIED_WRITE") return controlledWrite && state === "available" && !!evidence
     && evidence.account_revision === undefined && http_status === null && latency_ms === null;
@@ -50,7 +54,11 @@ export const diagnostic = z.object({
   && (value.usage_page_size === undefined || value.version === "0.2.23"
     && value.checks.some(check => check.id === "usage.read" && (check.state === "available" || check.reason === "NO_VISIBLE_RESOURCE")))
   && value.checks.every(check => {
-    if (check.reason === "VERIFIED_WRITE") return value.saved && value.version_since !== undefined && value.run_mode === "standard";
+    if (check.reason === "VERIFIED_WRITE") {
+      const since = usageNanos(value.version_since ?? value.checked_at);
+      const verifiedAt = check.evidence ? usageNanos(check.evidence.verified_at) : null;
+      return value.saved && value.run_mode === "standard" && since !== null && verifiedAt !== null && verifiedAt >= since;
+    }
     if (check.id === "quota.read" && check.state === "available") return value.saved && check.reason === "VERIFIED_PASSIVE_QUOTA";
     if (check.id === "pricing.read" && check.state === "available") return check.evidence !== undefined;
     return true;
@@ -93,10 +101,22 @@ const writeGrant = z.object({
   id: revision, granted_by: objectID, granted_at: timestamp, confirmation_sha256: confirmationSHA256,
   revoked_by: objectID.nullable(), revoked_at: timestamp.nullable(),
 }).strict().refine(value => (value.revoked_by === null) === (value.revoked_at === null));
+export const walletWriteBlockReason = z.enum([
+  "MONITORING_DISABLED", "CONNECTION_NOT_CONFIGURED", "CONNECTION_REVERIFICATION_REQUIRED",
+  "PARTICIPANT_OR_POOL_UNAVAILABLE", "ISSUANCE_IN_PROGRESS", "PENDING_ADJUSTMENT", "ISSUANCE_PLAN_UNAVAILABLE",
+  "SOURCE_WRITE_GRANT_REQUIRED", "UPSTREAM_WRITES_DISABLED", "BASIS_CHANGED", "WALLET_FIELDS_UNVERIFIED",
+  "WRITE_MODE_UNVERIFIED", "WRITE_MODE_SIMPLE", "MODE_PROBE_EMPTY",
+  "SETTINGS_UNREADABLE", "AFFILIATE_SETTINGS_UNVERIFIED", "AFFILIATE_REBATE_ACTIVE", "UPSTREAM_BUSY",
+  "WRITE_PREFLIGHT_REQUIRED", "WRITE_PREFLIGHT_STALE", "SECRET_STORAGE_UNAVAILABLE",
+]);
+export type WalletWriteBlockReason = z.infer<typeof walletWriteBlockReason>;
+
 const writeGrants = z.object({
   source_id: objectID.nullable(), connection_revision: revision, upstream_writes_disabled: z.boolean(),
   confirmation_text: z.string().min(1).max(1024), confirmation_sha256: confirmationSHA256,
   grants: z.array(z.object({ capability: writeCapability, grant: writeGrant.nullable() }).strict()).length(3),
+  wallet_preflight: z.object({ checked_at: timestamp.nullable(), blocked_reason: walletWriteBlockReason.nullable() }).strict()
+    .refine(value => value.checked_at !== null || value.blocked_reason !== null).optional(),
 }).strict().refine(value => new Set(value.grants.map(status => status.capability)).size === 3 &&
   (value.source_id !== null || value.grants.every(status => status.grant === null)));
 export const writeGrantUpdate = z.object({

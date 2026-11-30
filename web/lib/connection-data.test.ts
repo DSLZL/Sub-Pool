@@ -7,6 +7,23 @@ import { checkDetails, checkSummary, checkText, connectionFailure, displayTime, 
 
 const id = "a".repeat(21) + "A", other = "b".repeat(21) + "A", stamp = "2026-11-06T01:02:03Z";
 
+test("weekly issuance uses only declared reasons and statuses", () => {
+  const error = (code: string, status: number, data: unknown) => new ORPCError(code, { status, data, defined: true });
+  const blocked = { retry_at: null, reason: "AFFILIATE_REBATE_ACTIVE" };
+  assert.deepEqual(connectionFailure(error("WEEKLY_ISSUANCE_BLOCKED", 409, blocked)), {
+    status: 409, reason: "AFFILIATE_REBATE_ACTIVE", text: "Sub2API 已开启管理员充值返利，暂无法发放。",
+  });
+  assert.equal(connectionFailure(error("WEEKLY_ISSUANCE_UNAVAILABLE", 503, { retry_at: null, reason: "UPSTREAM_BUSY" })).reason, "UPSTREAM_BUSY");
+  assert.equal(connectionFailure(error("WEEKLY_ISSUANCE_BLOCKED", 503, blocked)).status, 0);
+  assert.equal(connectionFailure(error("WEEKLY_ISSUANCE_BLOCKED", 409, { ...blocked, detail: "untrusted" })).reason, undefined);
+  assert.equal(connectionFailure(error("WEEKLY_ISSUANCE_UNAVAILABLE", 503, blocked)).reason, undefined);
+  assert.equal(connectionFailure(error("CONFLICT", 409, { retry_at: null })).status, 409);
+  assert.deepEqual(connectionFailure(error("RECALCULATION_UNAVAILABLE", 409, { retry_at: null, reason: "MONITORING_DISABLED" })), {
+    status: 409, reason: "MONITORING_DISABLED", text: "定时采集已关闭，请先开启定时采集。",
+  });
+  assert.equal(connectionFailure(error("RECALCULATION_UNAVAILABLE", 409, blocked)).status, 0);
+});
+
 test("navigation uses the current source grant and fails closed on connection or deployment gates", () => {
   const connection: ConnectionConfiguration = {
     revision: "3", source_id: id, base_url: "https://source.test", credential_set: true,
@@ -41,14 +58,15 @@ test("short table time uses the saved zone and preserves loading and unavailable
   assert.match(displayTime(exact, "America/New_York"), /20:02:03 · America\/New_York$/);
 });
 
-test("diagnostics display the upstream version even when qualification is absent", () => {
+test("diagnostics display readable versions and live mode probe feedback", () => {
   const version: CapabilityCheck = { id: "version.read", state: "available", reason: "VERSION_UNVERIFIED", http_status: 200, latency_ms: 5 };
-  assert.equal(checkSummary(version, "0.2.24"), "当前 Sub2API 版本 0.2.24 未经验证");
+  assert.equal(checkSummary(version, "0.2.24"), "Sub2API 版本 0.2.24");
   assert.equal(checkDetails(version), "HTTP 200 · 5 ms");
-  assert.equal(checkText(version, "0.2.24"), "当前 Sub2API 版本 0.2.24 未经验证 · HTTP 200 · 5 ms");
-  assert.match(checkText(version), /^(?:当前 )?Sub2API\s*版本待确认/);
-  assert.doesNotMatch(checkText({ ...version, reason: "VERIFIED_READ" }, "0.2.23"), /未经验证/);
-  assert.match(checkText({ ...version, id: "run_mode", reason: "MODE_REQUIRES_JWT", state: "unverified" }), /管理员 JWT/);
+  assert.equal(checkText(version, "0.2.24"), "Sub2API 版本 0.2.24 · HTTP 200 · 5 ms");
+  assert.match(checkText(version), /^读取已验证/);
+  assert.equal(checkSummary({ ...version, reason: "VERIFIED_READ" }, "dev-preview+local"), "Sub2API 版本 dev-preview+local");
+  assert.match(checkText({ ...version, id: "run_mode", reason: "MODE_PROBE_REQUIRED", state: "unverified" }), /重新测试连接/);
+  assert.match(checkText({ ...version, id: "run_mode", reason: "MODE_PROBE_EMPTY", state: "failed" }), /未返回模型/);
 });
 
 test("capability details preserve write evidence while the summary describes the result", () => {

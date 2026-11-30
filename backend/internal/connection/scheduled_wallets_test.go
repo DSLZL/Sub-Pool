@@ -17,7 +17,7 @@ func TestScheduledWalletReleasesDatabaseAndDiscardsOldConnection(t *testing.T) {
 	s, db, token := setup(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	fixture, _ := fakesub2api.NewBrowserSmoke(time.Now())
+	fixture, _ := fakesub2api.NewBrowserSmoke(time.Now(), "")
 	var block atomic.Bool
 	entered, proceed := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(proceed) })

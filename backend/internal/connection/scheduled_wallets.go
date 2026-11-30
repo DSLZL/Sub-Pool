@@ -20,14 +20,15 @@ const scheduledWalletDue = `FROM participants p
 	WHERE p.enabled`
 
 func walletSamplingAvailable(c storedConfig) bool {
-	return c.SourceID != nil && c.CredentialSet && c.SecretStorageAvailable && !c.reverificationRequired
+	return walletSourceBlocker(c) == ""
 }
 
 type scheduledWalletWork struct {
-	config storedConfig
-	member Participant
-	policy string
-	claim  collectorClaim
+	config       storedConfig
+	member       Participant
+	policy       string
+	claim        collectorClaim
+	preflightDue bool
 }
 
 func (s *Service) nextScheduledWallet(ctx context.Context, now time.Time) (scheduledWalletWork, error) {
@@ -62,6 +63,12 @@ func (s *Service) nextScheduledWallet(ctx context.Context, now time.Time) (sched
 	if err != nil || !member.Enabled || !member.SourceCurrent || member.Binding.EndedAt != nil {
 		return work, err
 	}
+	preflight, err := readWeeklyWalletPreflight(ctx, tx, c)
+	if err != nil {
+		return work, err
+	}
+	due := preflight.CheckedAt == nil || preflight.CheckedAt.After(now) ||
+		now.Sub(*preflight.CheckedAt) >= time.Duration(policy.IntervalSeconds)*time.Second
 	claim, err := claimCollectorWork(ctx, tx, "wallet_sample", member.Binding.ID)
 	if err != nil {
 		return work, err
@@ -69,7 +76,7 @@ func (s *Service) nextScheduledWallet(ctx context.Context, now time.Time) (sched
 	if err = tx.Commit(ctx); err != nil {
 		return work, err
 	}
-	return scheduledWalletWork{config: c, member: member, policy: policy.Revision, claim: claim}, nil
+	return scheduledWalletWork{config: c, member: member, policy: policy.Revision, claim: claim, preflightDue: due}, nil
 }
 
 func (s *Service) processScheduledWallet(ctx context.Context) (_ bool, runErr error) {
@@ -107,10 +114,20 @@ func (s *Service) processScheduledWallet(ctx context.Context) (_ bool, runErr er
 	case read.Balance.Value == nil || read.FrozenBalance.Value == nil:
 		reason = "WALLET_FIELDS_UNVERIFIED"
 	}
-	return true, s.saveScheduledWallet(ctx, work, &read)
+	if err = s.saveBackgroundWalletRead(ctx, work.policy, &read, "scheduled"); err != nil {
+		return true, err
+	}
+	if work.preflightDue && read.ID != "" {
+		started := s.monitoringNow()
+		probe, stop := context.WithTimeout(allowUpstreamWait(ctx), 3*time.Second)
+		blocker := s.weeklyWalletWriteBlocker(probe, c, kind, secret, true)
+		stop()
+		s.recordWeeklyWalletPreflight(ctx, c, started, blocker)
+	}
+	return true, nil
 }
 
-func (s *Service) saveScheduledWallet(ctx context.Context, work scheduledWalletWork, read *WalletRead) error {
+func (s *Service) saveBackgroundWalletRead(ctx context.Context, policyRevision string, read *WalletRead, trigger string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -123,7 +140,7 @@ func (s *Service) saveScheduledWallet(ctx context.Context, work scheduledWalletW
 		return err
 	}
 	policy, err := readMonitoringConfig(ctx, tx, false)
-	if err != nil || !policy.Enabled || policy.Revision != work.policy {
+	if err != nil || !policy.Enabled || policy.Revision != policyRevision {
 		return err
 	}
 	c, p, err := s.walletReferences(ctx, tx, WalletExpected{
@@ -140,7 +157,7 @@ func (s *Service) saveScheduledWallet(ctx context.Context, work scheduledWalletW
 	if err != nil || latest != nil && !latest.AttemptedAt.Before(read.AttemptedAt) {
 		return err
 	}
-	if err = saveWalletRead(ctx, tx, read, "scheduled"); err != nil {
+	if err = saveWalletRead(ctx, tx, read, trigger); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

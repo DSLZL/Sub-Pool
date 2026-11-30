@@ -3,6 +3,7 @@ package connection
 import (
 	"context"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -34,9 +35,18 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 	var reason string
 	var claim collectorClaim
 	defer func() { s.releaseCollectorClaim(ctx, claim) }()
-	if manual == nil {
-		defer func() { s.recordBackgroundAttempt(ctx, backgroundIssuance, statusConfig, started, reason, runErr) }()
-	}
+	defer func() {
+		if blocker, ok := runErr.(weeklyIssuanceBlock); ok {
+			if manual != nil {
+				runErr = blocker.failure()
+				return
+			}
+			reason, runErr = string(blocker), nil
+		}
+		if manual == nil {
+			s.recordBackgroundAttempt(ctx, backgroundIssuance, statusConfig, started, reason, runErr)
+		}
+	}()
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return entry, err
@@ -50,11 +60,11 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 		return entry, err
 	}
 	if !active {
-		return entry, weeklyIssuanceConflict(manual)
+		return entry, weeklyIssuanceEnvironmentBlocker(env)
 	}
 	claim, err = claimCollectorWork(ctx, tx, "issuance", nativeWalletLockKey(env.member.Binding.SourceID, env.member.Binding.UpstreamUserID))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return entry, nil
+		return entry, weeklyIssuanceBlock("ISSUANCE_IN_PROGRESS")
 	}
 	if err != nil {
 		return entry, err
@@ -65,11 +75,9 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 		return entry, err
 	}
 	if id != "" {
-		if manual != nil {
-			return entry, auth.ErrConflict
-		}
-		if !weekly {
-			return entry, nil
+		statusConfig, started = env.config, time.Now().UTC()
+		if manual != nil || !weekly {
+			return entry, weeklyIssuanceBlock("PENDING_ADJUSTMENT")
 		}
 		out, err := scanWalletApplication(tx.QueryRow(ctx, `SELECT `+walletApplicationColumns+` FROM wallet_application_requests r WHERE r.id=$1`, id))
 		if err != nil {
@@ -77,12 +85,11 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 		}
 		if !weeklyReceiptUnresolved(out) || out.Details.Input.SourceID != env.member.Binding.SourceID ||
 			out.Details.UpstreamUserID != env.member.Binding.UpstreamUserID {
-			return entry, nil
+			return entry, weeklyIssuanceBlock("PENDING_ADJUSTMENT")
 		}
 		if err = tx.Commit(ctx); err != nil {
 			return entry, err
 		}
-		statusConfig, started = env.config, time.Now().UTC()
 		out, err = s.observeWeeklyIssuance(ctx, env.config, out, "", "weekly_wallet", "")
 		if out.State != "applied" {
 			reason = out.Reason
@@ -93,35 +100,53 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 	if err != nil {
 		return entry, err
 	}
-	if entry.State != "ready" || entry.basis == "" || manual != nil && entry.basis != manual.basis {
-		return entry, weeklyIssuanceConflict(manual)
+	if manual == nil && entry.State != "ready" {
+		return entry, nil
+	}
+	c := env.config
+	statusConfig, started = c, time.Now().UTC()
+	var basis string
+	if manual != nil {
+		basis = manual.basis
+	}
+	if blocker := s.weeklyIssuanceCandidateBlocker(entry, basis); blocker != "" {
+		return entry, blocker
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return entry, err
 	}
-	c, network := env.config, allowUpstreamWait(ctx)
-	statusConfig, started = c, time.Now().UTC()
+	network := allowUpstreamWait(ctx)
 	var kind, secret string
 	if entry.Issuance.Amount != "0" {
 		kind, secret, err = s.decrypt(c)
 		if err != nil {
 			return entry, err
 		}
+		attemptedAt := s.monitoringNow().Truncate(time.Microsecond)
 		before, frozen, verified := s.nativeWalletUserFields(network, c, kind, secret, env.member.Binding.UpstreamUserID)
 		if !verified {
-			reason = "WALLET_FIELDS_UNVERIFIED"
-			return entry, weeklyIssuanceConflict(manual)
+			if ctx.Err() == nil {
+				s.recordWeeklyWalletReadFailure(ctx, env, attemptedAt)
+			}
+			return entry, weeklyIssuanceBlock("WALLET_FIELDS_UNVERIFIED")
 		}
-		if !s.weeklyWalletWriteAvailable(network, c, kind, secret, true) {
-			return entry, weeklyIssuanceConflict(manual)
+		checked := s.monitoringNow()
+		if blocker := s.weeklyWalletWriteBlocker(network, c, kind, secret, true); blocker != "" {
+			if ctx.Err() == nil {
+				s.recordWeeklyWalletPreflight(ctx, c, checked, blocker)
+			}
+			return entry, blocker
 		}
 		wait, cancel := context.WithTimeout(ctx, s.upstream.readTimeout)
 		err = s.upstream.waitToWrite(wait, c.BaseURL)
 		cancel()
 		if err != nil {
-			reason = "UPSTREAM_ADMISSION_UNAVAILABLE"
-			return entry, weeklyIssuanceConflict(manual)
+			if ctx.Err() == nil {
+				s.recordWeeklyWalletPreflight(ctx, c, checked, "UPSTREAM_BUSY")
+			}
+			return entry, weeklyIssuanceBlock("UPSTREAM_BUSY")
 		}
+		defer s.recordWeeklyWalletPreflight(ctx, c, checked, "")
 		entry.Issuance.Balance, entry.Issuance.Frozen = before, frozen
 	}
 	intent, err := s.persistWeeklyIssuance(ctx, pool, participant, manual, &entry, kind, secret)
@@ -167,7 +192,7 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 		return nil, err
 	}
 	if !active {
-		return nil, weeklyIssuanceConflict(manual)
+		return nil, weeklyIssuanceEnvironmentBlocker(env)
 	}
 	wallet := nativeWalletLockKey(env.member.Binding.SourceID, env.member.Binding.UpstreamUserID)
 	if err = lockWallet(ctx, tx, wallet); err != nil {
@@ -175,7 +200,7 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 	}
 	if id, _, err := pendingWeeklyIssuance(ctx, tx, env.member); err != nil || id != "" {
 		if err == nil {
-			err = weeklyIssuanceConflict(manual)
+			err = weeklyIssuanceBlock("PENDING_ADJUSTMENT")
 		}
 		return nil, err
 	}
@@ -183,8 +208,8 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 	if err != nil {
 		return nil, err
 	}
-	if current.basis != entry.basis {
-		return nil, weeklyIssuanceConflict(manual)
+	if blocker := s.weeklyIssuanceCandidateBlocker(current, entry.basis); blocker != "" {
+		return nil, blocker
 	}
 	current.Issuance.Balance, current.Issuance.Frozen = entry.Issuance.Balance, entry.Issuance.Frozen
 	*entry = current
@@ -309,11 +334,43 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 	return intent, authorityErr
 }
 
-func weeklyIssuanceConflict(manual *weeklyWalletManual) error {
-	if manual != nil {
-		return auth.ErrConflict
+type weeklyIssuanceBlock string
+
+func (b weeklyIssuanceBlock) Error() string { return string(b) }
+
+func (b weeklyIssuanceBlock) failure() *auth.Failure {
+	if b == "UPSTREAM_BUSY" {
+		return &auth.Failure{Status: http.StatusServiceUnavailable, Code: "WEEKLY_ISSUANCE_UNAVAILABLE", Reason: string(b)}
 	}
-	return nil
+	return &auth.Failure{Status: http.StatusConflict, Code: "WEEKLY_ISSUANCE_BLOCKED", Reason: string(b)}
+}
+
+func weeklyIssuanceEnvironmentBlocker(env weeklyWalletGroupEnvironment) weeklyIssuanceBlock {
+	switch {
+	case !env.policy.Enabled:
+		return "MONITORING_DISABLED"
+	case env.config.reverificationRequired:
+		return "CONNECTION_REVERIFICATION_REQUIRED"
+	case env.config.SourceID == nil || !env.config.CredentialSet:
+		return "CONNECTION_NOT_CONFIGURED"
+	default:
+		return "PARTICIPANT_OR_POOL_UNAVAILABLE"
+	}
+}
+
+func (s *Service) weeklyIssuanceCandidateBlocker(entry weeklyWalletEntry, expectedBasis string) weeklyIssuanceBlock {
+	switch {
+	case entry.State != "ready":
+		return "ISSUANCE_PLAN_UNAVAILABLE"
+	case entry.basis == "" && s.UpstreamWritesDisabled:
+		return writesDisabled
+	case entry.basis == "":
+		return writeGrantNeeded
+	case expectedBasis != "" && entry.basis != expectedBasis:
+		return "BASIS_CHANGED"
+	default:
+		return ""
+	}
 }
 
 func weeklyReceiptUnresolved(out WalletApplication) bool {

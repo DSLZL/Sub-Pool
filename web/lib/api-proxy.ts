@@ -11,7 +11,7 @@ import { monitoringOutputs, monitoringVersion } from "@sub-pool/contracts/monito
 import { usageOutputs, usageVersion } from "@sub-pool/contracts/usage";
 import { appendRequestId, contractMismatchMessage, requestIdHeader, validRequestId } from "./request-id";
 import { participantsOutputs, participantsVersion } from "@sub-pool/contracts/participants";
-import { poolsOutputs, poolsVersion } from "@sub-pool/contracts/pools";
+import { poolsOutputs, poolsVersion, weeklyWalletApplyErrors, weeklyWalletRecalculationErrors } from "@sub-pool/contracts/pools";
 import { observationsOutputs, observationsVersion } from "@sub-pool/contracts/observations";
 import { estimatesOutputs, estimatesVersion } from "@sub-pool/contracts/estimates";
 import { walletsOutputs, walletsVersion } from "@sub-pool/contracts/wallets";
@@ -42,6 +42,11 @@ const largeReadResponses = new Set([
   "/api/v1/temporary/round", "/api/v1/temporary/rights",
 ]);
 type ResponseSchema = { safeParse(input: unknown): { success: true; data: unknown } | { success: false } };
+const weeklyWalletErrors: Record<string, Record<string, { status: number; data: ResponseSchema }>> = {
+  "/api/v1/pools/weekly-wallet/apply": weeklyWalletApplyErrors,
+  "/api/v1/pools/weekly-wallet/recommendation/recalculate": weeklyWalletRecalculationErrors,
+};
+
 function versionedSchemas(version: string, schemas: Record<string, ResponseSchema>) {
   return Object.fromEntries(Object.entries(schemas).map(([route, schema]) => [route, { version, schema }]));
 }
@@ -394,8 +399,11 @@ export async function proxyAPI(request: Request, config: Config, fetcher?: typeo
       }
     } else {
       if (typeof raw !== "object" || raw === null || !("code" in raw) || !("data" in raw) || !("status" in raw)
-        || !("defined" in raw) || raw.defined !== true || typeof raw.code !== "string" || !Object.hasOwn(errorStatuses, raw.code)
-        || errorStatuses[raw.code as keyof typeof errorStatuses] !== response.status || raw.status !== response.status
+        || !("defined" in raw) || raw.defined !== true || typeof raw.code !== "string") return invalidResponse();
+      const scoped = weeklyWalletErrors[url.pathname];
+      const error = scoped && Object.hasOwn(scoped, raw.code) ? scoped[raw.code] : undefined;
+      const status = error?.status ?? (Object.hasOwn(errorStatuses, raw.code) ? errorStatuses[raw.code as keyof typeof errorStatuses] : null);
+      if (status !== response.status || raw.status !== response.status
         || authentication && (raw.code === "NOT_FOUND" || raw.code === "CONFLICT")
         || !observationDomain && raw.code === "OBSERVATION_RANGE_UNVERIFIED"
         || !securityDomain && (raw.code === "SELF_SOURCE_PROTECTED" || raw.code === "NETWORK_DIAGNOSTICS_DISABLED")
@@ -406,7 +414,7 @@ export async function proxyAPI(request: Request, config: Config, fetcher?: typeo
         || !poolWrite && raw.code === "POOL_MEMBER_LIMIT"
         || url.pathname !== "/api/v1/participants/exit" && raw.code === "PARTICIPANT_EXIT_LIMIT"
         || !connectionDomain && !notificationDomain && !backupDomain && raw.code === "SECRET_STORAGE_UNAVAILABLE") return invalidResponse();
-      const data = authErrorData.safeParse(raw.data);
+      const data = (error?.data ?? authErrorData).safeParse(raw.data);
       if (!data.success) return invalidResponse();
       value = { defined: true, code: raw.code, status: response.status, message: appendRequestId("请核对原请求。", requestId), data: data.data };
     }

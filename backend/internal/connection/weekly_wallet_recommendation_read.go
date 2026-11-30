@@ -52,12 +52,13 @@ func (s *Service) readSavedWeeklyWalletRecommendation(ctx context.Context, tx pg
 	}
 	var body []byte
 	var generated time.Time
-	var lastIssuance string
-	err = tx.QueryRow(ctx, `SELECT snapshot,generated_at,
+	var lastIssuance, connectionRevision string
+	err = tx.QueryRow(ctx, `SELECT snapshot,generated_at,connection_revision::text,
 		(SELECT COALESCE(MAX(id),0)::text FROM weekly_wallet_issuances WHERE binding_id=$1)
 		FROM weekly_wallet_recommendations
-		WHERE binding_id=$1 AND participant_revision=$2 AND connection_revision=$3 AND policy_revision=$4
-		ORDER BY generated_at DESC LIMIT 1`, args...).Scan(&body, &generated, &lastIssuance)
+		WHERE binding_id=$1 AND participant_revision=$2 AND policy_revision=$4
+		ORDER BY (connection_revision=$3) DESC,generated_at DESC LIMIT 1`, args...).
+		Scan(&body, &generated, &connectionRevision, &lastIssuance)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return out, nil
 	}
@@ -90,14 +91,21 @@ func (s *Service) readSavedWeeklyWalletRecommendation(ctx context.Context, tx pg
 			out.State = "stale"
 			return out, nil
 		}
-		grant, reason := "", ""
+		proposal.Basis, proposal.BlockedReason = nil, ""
 		if proposal.Issuance.Amount != "0" {
-			grant, reason, err = s.writeGrant(ctx, tx, env.config, writeWallet, false)
+			proposal.BlockedReason, err = s.weeklyWalletFundedBlocker(ctx, tx, env, saved.Basis.WalletGrant, now)
 			if err != nil {
 				return out, err
 			}
 		}
-		if len(saved.Basis.Authority) != 0 && reason == "" && grant == saved.Basis.WalletGrant {
+		if proposal.BlockedReason == "" && (connectionRevision != env.config.Revision ||
+			proposal.Issuance.Amount == "0" && saved.Basis.WalletGrant != "") {
+			proposal.BlockedReason = "BASIS_CHANGED"
+		}
+		if proposal.BlockedReason == "" && len(saved.Basis.Authority) == 0 {
+			proposal.BlockedReason = "ISSUANCE_PLAN_UNAVAILABLE"
+		}
+		if proposal.BlockedReason == "" {
 			for i := range saved.Basis.Authority {
 				saved.Basis.Authority[i].ActorID = actor.ID
 				saved.Basis.Authority[i].ActorRevision = actor.Revision
@@ -112,6 +120,34 @@ func (s *Service) readSavedWeeklyWalletRecommendation(ctx context.Context, tx pg
 	saved.Result.GeneratedAt, saved.Result.Queued = out.GeneratedAt, out.Queued
 	saved.Result.Pool = out.Pool
 	return saved.Result, nil
+}
+
+func (s *Service) weeklyWalletFundedBlocker(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, savedGrant string, now time.Time) (weeklyIssuanceBlock, error) {
+	grant, reason, err := s.writeGrant(ctx, tx, env.config, writeWallet, false)
+	if err != nil || reason != "" {
+		return weeklyIssuanceBlock(reason), err
+	}
+	preflight, err := s.weeklyWalletPreflightView(ctx, tx, env.config, env.policy)
+	if err != nil {
+		return "", err
+	}
+	if preflight.BlockedReason != nil {
+		return *preflight.BlockedReason, nil
+	}
+	if grant != savedGrant {
+		return "BASIS_CHANGED", nil
+	}
+	read, err := latestWalletRead(ctx, tx, env.member.ID, env.member.Binding.ID, false)
+	if err != nil {
+		return "", err
+	}
+	if read == nil || !currentWalletSample(*read, env.config, env.member) || read.ReadAt == nil ||
+		now.Before(*read.ReadAt) || now.Sub(*read.ReadAt) > time.Duration(env.policy.StaleAfterSeconds)*time.Second ||
+		read.Read.State != "available" || read.FieldAuthority.State != "available" ||
+		read.Balance.Value == nil || read.FrozenBalance.Value == nil {
+		return "WALLET_FIELDS_UNVERIFIED", nil
+	}
+	return "", nil
 }
 
 func weeklyWalletProposalCurrent(ctx context.Context, tx pgx.Tx, now time.Time, proposal *weeklyWalletProposal, proof []weeklyIssuanceAuthority) (bool, error) {

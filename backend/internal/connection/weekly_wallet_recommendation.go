@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -39,8 +40,12 @@ func (s *Service) QueueWeeklyWalletRecommendation(ctx context.Context, token, pa
 	if err != nil {
 		return out, err
 	}
-	if !eligible {
-		return out, auth.ErrConflict
+	blocker := weeklyWalletRecalculationBlocker(env.policy, env.config)
+	if blocker == "" && !eligible {
+		blocker = "PARTICIPANT_OR_POOL_UNAVAILABLE"
+	}
+	if blocker != "" {
+		return out, &auth.Failure{Status: http.StatusConflict, Code: "RECALCULATION_UNAVAILABLE", Reason: string(blocker)}
 	}
 	err = tx.QueryRow(ctx, `INSERT INTO weekly_wallet_recommendation_queue AS q
 		(binding_id,actor_id,actor_revision,participant_revision,connection_revision,policy_revision,requested_at)
@@ -64,6 +69,13 @@ func (s *Service) QueueWeeklyWalletRecommendation(ctx context.Context, token, pa
 	return out, s.finish(ctx, tx, token, true)
 }
 
+func weeklyWalletRecalculationBlocker(policy MonitoringConfig, c storedConfig) weeklyIssuanceBlock {
+	if !policy.Enabled {
+		return "MONITORING_DISABLED"
+	}
+	return walletSourceBlocker(c)
+}
+
 func (s *Service) processWeeklyWalletRecommendation(ctx context.Context) (bool, error) {
 	release, err := s.Runtime.Enter(ctx)
 	if err != nil {
@@ -85,7 +97,7 @@ func (s *Service) processWeeklyWalletRecommendation(ctx context.Context) (bool, 
 		return false, err
 	}
 	c, err := s.config(ctx, tx, false)
-	if err != nil || !walletSamplingAvailable(c) {
+	if err != nil || weeklyWalletRecalculationBlocker(policy, c) != "" {
 		return false, err
 	}
 	var participant, binding, participantRevision string
@@ -127,7 +139,8 @@ func (s *Service) processWeeklyWalletRecommendation(ctx context.Context) (bool, 
 		}
 	}
 	env, eligible, err := s.weeklyWalletGroupEnvironment(ctx, tx, participant, nil)
-	if err != nil || !eligible || env.member.Binding.ID != binding || env.member.Revision != participantRevision {
+	if err != nil || !eligible || weeklyWalletRecalculationBlocker(env.policy, env.config) != "" ||
+		env.member.Binding.ID != binding || env.member.Revision != participantRevision {
 		return false, err
 	}
 	claim, err := claimCollectorWork(ctx, tx, "weekly_wallet_recommendation", binding)

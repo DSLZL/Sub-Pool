@@ -64,9 +64,13 @@ func failure(ctx context.Context, w http.ResponseWriter, err error) {
 		seconds := max(1, int(time.Until(*f.RetryAt).Seconds())+1)
 		w.Header().Set("Retry-After", strconv.Itoa(seconds))
 	}
+	data := map[string]any{"retry_at": f.RetryAt}
+	if f.Reason != "" {
+		data["reason"] = f.Reason
+	}
 	reply(w, f.Status, map[string]any{
 		"defined": true, "code": f.Code, "status": f.Status, "message": "Request could not be completed.",
-		"data": map[string]any{"retry_at": f.RetryAt},
+		"data": data,
 	})
 }
 

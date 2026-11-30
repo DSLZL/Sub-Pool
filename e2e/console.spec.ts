@@ -279,8 +279,9 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
         button(page, "测试连接").click(),
       ]);
       expect(tested.status()).toBe(200);
-      expect(await tested.json()).toMatchObject({ version: "0.2.23", saved: true });
-      await expect(page.getByRole("listitem").filter({ hasText: /部署版本.*读取已验证/ })).toBeVisible();
+      expect(await tested.json()).toMatchObject({ version: "0.2.24", run_mode: "standard", saved: true });
+      await expect(page.getByRole("listitem").filter({ hasText: /部署版本.*0\.2\.24/ })).toBeVisible();
+      await expect(page.getByText(/版本.*未经验证/)).toHaveCount(0);
       await test.step("F-9 capability table discloses technical evidence only on demand", async () => {
         await tab(page, "能力检查").click();
         const table = page.getByRole("table");
@@ -1298,9 +1299,10 @@ test("周额度原生链路从可信估算到次周预发", async ({ page }) => 
       page.waitForResponse(response => response.url().endsWith("/api/v1/connection/test") && response.request().method() === "POST"),
       button(page, "测试连接").click(),
     ]);
-    expect(await json(diagnosis)).toMatchObject({ version: "0.2.23", saved: true });
+    expect(await json(diagnosis)).toMatchObject({ version: "0.2.24", run_mode: "standard", saved: true });
     await tab(page, "能力检查").click();
     await button(page, "开启钱包授权").click();
+    await expect(page.getByRole("dialog").getByText("已核验运行模式及充值返利设置。")).toBeVisible();
     await page.getByLabel("本人密码", { exact: true }).fill(app.adminPassword);
     await button(page, "确认开启").click();
     await expect(button(page, "撤销钱包授权")).toBeVisible();
@@ -1447,6 +1449,20 @@ test("周额度原生链路从可信估算到次周预发", async ({ page }) => 
   })]));
 
   await configure(false);
+  await test.step("监控停用时重算明确拒绝", async () => {
+    await page.goto(app.origin + "/console/balances");
+    await row(page, member).getByRole("button", { name: "周额度建议", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    const retry = dialog.getByRole("button", { name: "重新计算", exact: true });
+    const [response] = await Promise.all([
+      page.waitForResponse(result => result.url().endsWith("/weekly-wallet/recommendation/recalculate")),
+      retry.click(),
+    ]);
+    expect(response.status()).toBe(409);
+    await expect(dialog.getByText("定时采集已关闭，请先开启定时采集。")).toBeVisible();
+    await expect(retry).toBeEnabled();
+    await expect(dialog.getByText("重算已排队。")).toHaveCount(0);
+  });
   await page.goto(app.origin + "/console/connection");
   const now = Date.now();
   const publishedAt = now - 150_000;
@@ -1588,6 +1604,41 @@ test("周额度原生链路从可信估算到次周预发", async ({ page }) => 
     const dialog = page.getByRole("dialog");
     await row(page, member).getByRole("button", { name: "周额度建议", exact: true }).click();
     await expect(dialog.getByText(/本次发放 6\.00 · 当前余额 11\.00/)).toBeVisible();
+    const submit = dialog.getByRole("button", { name: "确认发放", exact: true });
+    const confirm = dialog.getByRole("checkbox", { name: "确认专用钱包" });
+    const applyPath = "**/api/v1/pools/weekly-wallet/apply";
+    let blockedApplies = 0;
+    await page.route(applyPath, async route => {
+      const reason = ++blockedApplies === 1 ? "AFFILIATE_REBATE_ACTIVE" : "BASIS_CHANGED";
+      await route.fulfill({ status: 409, json: {
+        defined: true, code: "WEEKLY_ISSUANCE_BLOCKED", status: 409,
+        message: "Request could not be completed.", data: { retry_at: null, reason },
+      } });
+    });
+    await confirm.check();
+    await submit.click();
+    await expect(dialog.getByText("Sub2API 已开启管理员充值返利，暂无法发放。")).toBeVisible();
+    await expect(dialog.getByText(/本次发放 6\.00 · 当前余额 11\.00/)).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "重新计算", exact: true })).toBeEnabled();
+    await expect(confirm).toHaveCount(0);
+    await expect(submit).toHaveCount(0);
+    expect(blockedApplies).toBe(1);
+    await dialog.getByRole("button", { name: "读取结果", exact: true }).click();
+    await expect(confirm).not.toBeChecked();
+    await confirm.check();
+    await Promise.all([
+      page.waitForResponse(r => r.url().endsWith("/api/v1/pools/weekly-wallet/recommendation") && r.ok()),
+      submit.click(),
+    ]);
+    await expect(dialog.getByText("建议已变化，请核对新方案后重新确认。")).toBeVisible();
+    await expect(dialog.getByText(/本次发放 6\.00 · 当前余额 11\.00/)).toBeVisible();
+    await expect(submit).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "重新计算", exact: true })).toBeEnabled();
+    expect(blockedApplies).toBe(2);
+    expect(await user()).toMatchObject({ balance: 11 });
+    await page.unroute(applyPath);
+    await page.goto(app.origin + "/console/balances");
+    await row(page, member).getByRole("button", { name: "周额度建议", exact: true }).click();
     await adjustFixtureBalance("add", 2, "C10 external refund");
     await adjustFixtureBalance("subtract", 1, "C10 external consumption");
     await dialog.getByRole("checkbox", { name: "确认专用钱包" }).check();
@@ -1607,5 +1658,56 @@ test("周额度原生链路从可信估算到次周预发", async ({ page }) => 
     expect(await estimate()).toMatchObject({
       native_weekly: { state: "ready", latest: { cumulative: { confidence: "trusted" } } },
     });
+  });
+  await test.step("排队后只读轮询，到期和关闭后停止", async () => {
+    const view = await page.context().newPage();
+    try {
+      const baseline = await recommendation() as object;
+      let enqueues = 0, reads = 0, readsThisQueue = 0;
+      await view.clock.install();
+      await view.route("**/api/v1/pools/weekly-wallet/recommendation", route => {
+        reads++;
+        const queued = enqueues === 1 ? ++readsThisQueue === 1 : enqueues > 1;
+        return route.fulfill({ json: { ...baseline, recalculation_queued: queued } });
+      });
+      await view.route("**/api/v1/pools/weekly-wallet/recommendation/recalculate", route => {
+        enqueues++;
+        readsThisQueue = 0;
+        return route.fulfill({ json: { participant_id: participantId, requested_at: new Date().toISOString() } });
+      });
+      await view.goto(app.origin + "/console/balances");
+      await row(view, member).getByRole("button", { name: "周额度建议", exact: true }).click();
+      const dialog = view.getByRole("dialog");
+      const retry = dialog.getByRole("button", { name: "重新计算", exact: true });
+      await expect.poll(() => reads).toBe(1);
+      await retry.click();
+      await expect(dialog.getByText("重算已排队。")).toBeVisible();
+      await expect.poll(() => readsThisQueue).toBe(1);
+      await view.clock.fastForward(4_000);
+      await expect(retry).toBeEnabled();
+      expect(enqueues).toBe(1);
+      expect(readsThisQueue).toBe(2);
+
+      await retry.click();
+      await expect(dialog.getByText("重算已排队。")).toBeVisible();
+      await view.clock.fastForward(120_000);
+      await expect(dialog.getByText(/后台暂未处理重算/)).toBeVisible();
+      await expect(retry).toBeEnabled();
+      const expired = reads;
+      await view.clock.fastForward(8_000);
+      expect(reads).toBe(expired);
+      expect(enqueues).toBe(2);
+
+      await retry.click();
+      await expect(dialog.getByText("重算已排队。")).toBeVisible();
+      await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+      await expect(dialog).toBeHidden();
+      const closed = reads;
+      await view.clock.fastForward(8_000);
+      expect(reads).toBe(closed);
+      expect(enqueues).toBe(3);
+    } finally {
+      await view.close();
+    }
   });
 });

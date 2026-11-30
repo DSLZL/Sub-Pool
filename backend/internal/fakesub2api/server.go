@@ -100,10 +100,10 @@ type BrowserEvent struct {
 }
 
 // NewBrowserSmoke seeds the browser fixture and returns its event handler.
-func NewBrowserSmoke(now time.Time) (http.Handler, func(BrowserEvent) (time.Time, error)) {
+func NewBrowserSmoke(now time.Time, version string) (http.Handler, func(BrowserEvent) (time.Time, error)) {
 	now = now.UTC()
 	yesterday := now.Truncate(24*time.Hour).AddDate(0, 0, -1).Add(time.Hour)
-	mux, f := newFixture(Options{At: yesterday})
+	mux, f := newFixture(Options{At: yesterday, Version: version})
 	f.browserSmoke = true
 	f.setBrowserQuota(now, now.Add(24*time.Hour), 25)
 	f.otherUser = map[string]any{"id": 22, "email": "second@example.invalid", "username": "fixture-second",
@@ -176,7 +176,7 @@ func newFixture(opts Options) (http.Handler, *fixture) {
 	}
 	version, mode := opts.Version, opts.Mode
 	if version == "" {
-		version = "0.2.23"
+		version = "0.2.24"
 	}
 	if mode == "" {
 		mode = "standard"

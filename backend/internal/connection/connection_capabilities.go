@@ -121,6 +121,10 @@ func (s *Service) projectWriteCapabilities(ctx context.Context, tx pgx.Tx, c sto
 		return nil
 	}
 	mode := d.capability("run_mode")
+	since := d.CheckedAt
+	if d.VersionSince != nil {
+		since = *d.VersionSince
+	}
 	for _, v := range []struct {
 		id, query string
 	}{
@@ -135,11 +139,11 @@ func (s *Service) projectWriteCapabilities(ctx context.Context, tx pgx.Tx, c sto
 		switch {
 		case mode == nil || mode.State != "available" || d.RunMode == nil || *d.RunMode != "standard":
 			*check = unknown(v.id, "STANDARD_MODE_REQUIRED")
-		case !c.SecretStorageAvailable || d.VersionSince == nil:
+		case !c.SecretStorageAvailable || since.IsZero():
 			*check = unknown(v.id, "WRITE_EVIDENCE_REQUIRED")
 		default:
 			var receipt CapabilityEvidence
-			err := tx.QueryRow(ctx, v.query, c.SourceID, c.Revision, *d.VersionSince).Scan(&receipt.UpstreamID, &receipt.VerifiedAt)
+			err := tx.QueryRow(ctx, v.query, c.SourceID, c.Revision, since).Scan(&receipt.UpstreamID, &receipt.VerifiedAt)
 			if errors.Is(err, pgx.ErrNoRows) {
 				*check = unknown(v.id, "WRITE_EVIDENCE_REQUIRED")
 			} else if err != nil {

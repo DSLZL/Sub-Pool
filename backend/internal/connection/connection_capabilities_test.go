@@ -64,7 +64,7 @@ func TestSavedDiagnosticReadsPassiveQuotaAndInvalidatesStaleEvidence(t *testing.
 	assertQuotaStatus("QUOTA_IDENTITY_UNVERIFIED")
 }
 
-func TestControlledDiagnosticOnlyProjectsVersionBoundVerifiedReceipts(t *testing.T) {
+func TestControlledDiagnosticOnlyProjectsCurrentVerifiedReceipts(t *testing.T) {
 	ctx := context.Background()
 	standard := "standard"
 	checkReceipt := func(t *testing.T, s *Service, db *pgxpool.Pool, c Configuration, id string, since time.Time, want string) {
@@ -74,17 +74,23 @@ func TestControlledDiagnosticOnlyProjectsVersionBoundVerifiedReceipts(t *testing
 			t.Fatal(err)
 		}
 		defer tx.Rollback(ctx)
-		d := Diagnostic{RunMode: &standard, VersionSince: &since, Checks: []Check{
-			{ID: "management_auth", State: "available", Reason: "VERIFIED_READ"},
-			{ID: "run_mode", State: "available", Reason: "VERIFIED_READ"},
-			unknown(id, "WRITE_NOT_PROBED"),
-		}}
-		if err := s.projectWriteCapabilities(ctx, tx, storedConfig{Configuration: c}, &d); err != nil {
-			t.Fatal(err)
-		}
-		got := checkByID(t, d, id)
-		if got.Reason != want || (got.Evidence != nil) != (want == "VERIFIED_WRITE") || got.Evidence != nil && got.Evidence.UpstreamID != "1" {
-			t.Fatalf("expected %s, got %+v", want, got)
+		for _, versionRead := range []bool{false, true} {
+			d := Diagnostic{RunMode: &standard, CheckedAt: since, Checks: []Check{
+				{ID: "management_auth", State: "available", Reason: "VERIFIED_READ"},
+				{ID: "run_mode", State: "available", Reason: "VERIFIED_READ"},
+				unknown(id, "WRITE_NOT_PROBED"),
+			}}
+			if versionRead {
+				d.VersionSince = &since
+				d.CheckedAt = since.Add(time.Hour)
+			}
+			if err := s.projectWriteCapabilities(ctx, tx, storedConfig{Configuration: c}, &d); err != nil {
+				t.Fatal(err)
+			}
+			got := checkByID(t, d, id)
+			if got.Reason != want || (got.Evidence != nil) != (want == "VERIFIED_WRITE") || got.Evidence != nil && got.Evidence.UpstreamID != "1" {
+				t.Fatalf("expected %s with version read %v, got %+v", want, versionRead, got)
+			}
 		}
 	}
 	t.Run("dispatch", func(t *testing.T) {

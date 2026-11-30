@@ -16,8 +16,8 @@ func TestPricingHTTPUsesCurrentAdminStrictReadsAndRejectsIncompleteMutationInput
 	var calls atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/admin/system/version" {
-			validUpstream(w, r)
+		if r.Method == http.MethodGet && r.URL.RequestURI() == keyRunModePath {
+			respond(w, map[string][]string{"models": {"gpt-5"}})
 			return
 		}
 		if r.Method != "GET" || r.URL.Path != "/api/v1/admin/groups" {

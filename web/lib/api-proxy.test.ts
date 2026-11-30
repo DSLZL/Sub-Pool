@@ -367,6 +367,25 @@ test("restored connection conflicts remain definite, scoped and sanitized withou
   }
 });
 
+test("weekly wallet proxy preserves declared reasons only on the matching route", async () => {
+  const recalculate = "pools/weekly-wallet/recommendation/recalculate", apply = "pools/weekly-wallet/apply";
+  const unavailable = { defined: true, code: "RECALCULATION_UNAVAILABLE", status: 409,
+    message: "PRIVATE_SENTINEL", data: { retry_at: null, reason: "MONITORING_DISABLED" } };
+  const busy = { ...unavailable, code: "WEEKLY_ISSUANCE_UNAVAILABLE", status: 503,
+    data: { retry_at: null, reason: "UPSTREAM_BUSY" } };
+  for (const [path, value, expected] of [
+    [recalculate, unavailable, 409], [apply, busy, 503],
+    [apply, unavailable, 502], [recalculate, busy, 502],
+    [recalculate, { ...unavailable, data: { ...unavailable.data, reason: "AFFILIATE_REBATE_ACTIVE" } }, 502],
+  ] as const) {
+    const response = await proxyAPI(business(path, "POST", "{}"), config, async () => Response.json(value, { status: value.status }));
+    assert.equal(response.status, expected);
+    const result = await response.json();
+    assert.ok(!JSON.stringify(result).includes("PRIVATE_SENTINEL"));
+    if (expected !== 502) assert.deepEqual(result.data, value.data);
+  }
+});
+
 
 test("connection impact is a fixed read, strips credentials and rejects unsafe or malformed success", async () => {
   const value = { revision: "1", source_id: null, checked_at: "2026-11-14T01:02:03Z", managed_accounts: "0",

@@ -42,7 +42,7 @@ func TestNativeWalletNotificationReadsConfirmedCrossPoolIssuanceAndSendsOnce(t *
 		}
 		switch r.URL.Path {
 		case "/api/v1/admin/system/version":
-			respond(w, map[string]string{"version": "0.2.23"})
+			http.NotFound(w, r)
 		case "/api/v1/admin/groups/0/model-allowlist-candidates":
 			respond(w, map[string][]string{"models": {"gpt-5"}})
 		case "/api/v1/admin/accounts/8", "/api/v1/admin/accounts/9":
@@ -79,8 +79,8 @@ func TestNativeWalletNotificationReadsConfirmedCrossPoolIssuanceAndSendsOnce(t *
 	verify := func(c Configuration) {
 		t.Helper()
 		d, err := s.Test(ctx, token, TestInput{Revision: c.Revision, BaseURL: c.BaseURL})
-		if err != nil || d.Version == nil || *d.Version != "0.2.23" {
-			t.Fatal("source verification", d.Version, err)
+		if err != nil || d.Version != nil || checkByID(t, d, "management_auth").State != "available" {
+			t.Fatal("source verification without a version", d.Version, err)
 		}
 	}
 	verify(c)

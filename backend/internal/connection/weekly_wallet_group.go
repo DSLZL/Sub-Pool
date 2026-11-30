@@ -492,7 +492,7 @@ func (s *Service) weeklyWalletGroupCandidate(ctx context.Context, tx pgx.Tx, env
 		}
 		return entry, driver, []weeklyWalletGroupIssue{{key, "contract_changed"}}, "", nil
 	}
-	if grantID != "" && ((plan.Delta != "0" && !validNativeDelta(plan.Delta)) || !s.weeklyWalletWriteAvailable(ctx, c, kind, secret, plan.Delta[0] != '-')) {
+	if grantID != "" && ((plan.Delta != "0" && !validNativeDelta(plan.Delta)) || s.weeklyWalletWriteBlocker(ctx, c, kind, secret, plan.Delta[0] != '-') != "") {
 		grantID = ""
 	}
 	if sampledBalance == nil && grantID == "" && !preview {

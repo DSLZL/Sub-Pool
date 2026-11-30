@@ -3,8 +3,9 @@ import { ORPCError } from "@orpc/client";
 import { requestFailureText } from "./request-id";
 import { authErrorData } from "@sub-pool/contracts/auth";
 import type { ManagedAccount, ManagedAccountPage } from "@sub-pool/contracts/accounts";
-import type { CapabilityCheck, ConnectionConfiguration, ConnectionImpact, ConnectionWriteCapability, ConnectionWriteGrants, DiscoveredAccount, Discovery } from "@sub-pool/contracts/connection";
+import type { CapabilityCheck, ConnectionConfiguration, ConnectionImpact, ConnectionWriteCapability, ConnectionWriteGrants, DiscoveredAccount, Discovery, WalletWriteBlockReason } from "@sub-pool/contracts/connection";
 import { monitoringConfig, type MonitoringConfig } from "@sub-pool/contracts/monitoring";
+import { weeklyWalletApplyErrors, weeklyWalletRecalculationErrors } from "@sub-pool/contracts/pools";
 
 export function monitoringDraft(policy: MonitoringConfig) {
   return { enabled: policy.enabled, interval: String(policy.interval_seconds / 60), boost: policy.near_reset_enabled,
@@ -77,6 +78,36 @@ export async function readDiscoveredPages(read: (page: number) => Promise<Discov
   }
 }
 
+const weeklyIssuanceMessages: Record<WalletWriteBlockReason, string> = {
+  MONITORING_DISABLED: "定时采集已关闭，请先开启定时采集。",
+  CONNECTION_NOT_CONFIGURED: "请先保存 Sub2API 连接。",
+  CONNECTION_REVERIFICATION_REQUIRED: "请先重新测试 Sub2API 连接。",
+  PARTICIPANT_OR_POOL_UNAVAILABLE: "参与者或额度池已不可用，请读取结果。",
+  ISSUANCE_IN_PROGRESS: "该钱包正在处理发放，请稍后读取结果。",
+  PENDING_ADJUSTMENT: "该钱包还有未结调整，请先核对调整记录。",
+  ISSUANCE_PLAN_UNAVAILABLE: "当前发放方案不可用，请重新计算。",
+  SOURCE_WRITE_GRANT_REQUIRED: "请先授权当前连接的钱包写入。",
+  UPSTREAM_WRITES_DISABLED: "当前部署已停止上游写入。",
+  BASIS_CHANGED: "建议已变化，请核对新方案后重新确认。",
+  WALLET_FIELDS_UNVERIFIED: "该用户缺少近期可核验的钱包读数，请刷新钱包。",
+  WRITE_MODE_UNVERIFIED: "无法确认 Sub2API 运行模式，请检查连接。",
+  WRITE_MODE_SIMPLE: "Sub2API 为简化模式，无法发放。",
+  MODE_PROBE_EMPTY: "Sub2API 模式探针未返回模型，无法确认可发放。",
+  SETTINGS_UNREADABLE: "无法读取 Sub2API 设置，暂无法发放。",
+  AFFILIATE_SETTINGS_UNVERIFIED: "Sub2API 返利设置不完整，暂无法发放。",
+  AFFILIATE_REBATE_ACTIVE: "Sub2API 已开启管理员充值返利，暂无法发放。",
+  UPSTREAM_BUSY: "Sub2API 写入繁忙，请稍后重新确认。",
+  WRITE_PREFLIGHT_REQUIRED: "当前连接尚无写入能力检查结果，请测试已保存的连接。",
+  WRITE_PREFLIGHT_STALE: "写入能力检查结果已过期，请测试已保存的连接。",
+  SECRET_STORAGE_UNAVAILABLE: "当前部署无法读取已保存的连接凭据。",
+};
+
+export function weeklyWalletBlockText(reason: WalletWriteBlockReason) {
+  return weeklyIssuanceMessages[reason];
+}
+
+const weeklyWalletErrors = { ...weeklyWalletApplyErrors, ...weeklyWalletRecalculationErrors };
+
 export function connectionFailure(error: unknown) {
   const messages = {
     BAD_REQUEST: [400, "请核对连接。"],
@@ -96,9 +127,19 @@ export function connectionFailure(error: unknown) {
     SECRET_STORAGE_UNAVAILABLE: [503, "凭据不可用。"],
     TOO_MANY_REQUESTS: [429, "请稍后重试。"],
   } as const;
-  if (error instanceof ORPCError && error.defined && Object.hasOwn(messages, error.code) && authErrorData.safeParse(error.data).success) {
-    const [status, text] = messages[error.code as keyof typeof messages];
-    if (status === error.status) return { status, text: requestFailureText(error, text) };
+  if (error instanceof ORPCError && error.defined) {
+    if (Object.hasOwn(weeklyWalletErrors, error.code)) {
+      const { status, data } = weeklyWalletErrors[error.code as keyof typeof weeklyWalletErrors];
+      const parsed = data.safeParse(error.data);
+      if (status === error.status && parsed.success) {
+        const { reason } = parsed.data;
+        return { status, reason, text: requestFailureText(error, weeklyIssuanceMessages[reason]) };
+      }
+    }
+    if (Object.hasOwn(messages, error.code) && authErrorData.safeParse(error.data).success) {
+      const [status, text] = messages[error.code as keyof typeof messages];
+      if (status === error.status) return { status, text: requestFailureText(error, text) };
+    }
   }
   return { status: 0, text: requestFailureText(error, "核对原操作。") };
 }
@@ -124,7 +165,9 @@ const reasons: Record<CapabilityCheck["reason"], string> = {
   NETWORK_ERROR: "网络失败", TIMEOUT: "读取超时", REDIRECT_REFUSED: "拒绝重定向",
   UPSTREAM_ERROR: `${glossary.sub2api} 读取失败`, UNAUTHORIZED: "认证失败", FORBIDDEN: "读取被拒绝",
   COMPLIANCE_REQUIRED: `${glossary.sub2api}待管理员确认`, ROUTE_UNAVAILABLE: "接口不可用", RATE_LIMITED: `${glossary.sub2api}限流，请稍候`,
-  MODE_REQUIRES_JWT: `${glossary.sub2api} 需管理员 JWT`, VERSION_UNVERIFIED: `${glossary.sub2api} 版本待确认`,
+  MODE_REQUIRES_JWT: `${glossary.sub2api} 需管理员 JWT`, VERSION_UNVERIFIED: "读取已验证",
+  MODE_PROBE_EMPTY: "模式探针未返回模型",
+  MODE_PROBE_REQUIRED: "请重新测试连接以核对运行模式",
   NO_VISIBLE_RESOURCE: "无可见对象",
   NO_VERIFIED_ADMIN_READ: "管理权限待验", ACCOUNT_CHECK_REQUIRED: "逐账号核对", WRITE_NOT_PROBED: "写入未验证",
   PRICING_CHECK_REQUIRED: "计价待核对",
@@ -140,8 +183,8 @@ const reasons: Record<CapabilityCheck["reason"], string> = {
   VERIFIED_WRITE: "写入已验证",
 };
 export function checkSummary(check: CapabilityCheck, version?: string | null) {
-  return check.reason === "VERSION_UNVERIFIED" && version
-    ? `当前 ${glossary.sub2api} 版本 ${version} 未经验证`
+  return check.id === "version.read" && check.state === "available" && version
+    ? `${glossary.sub2api} 版本 ${version}`
     : reasons[check.reason];
 }
 

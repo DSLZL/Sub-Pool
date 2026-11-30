@@ -77,7 +77,7 @@ func TestReadOnlyDiagnosisSeparatesHealthAuthenticationModeAndWriteGates(t *test
 	defer server.Close()
 	u := newUpstreamClient(DefaultUpstreamReadTimeout, DefaultUpstreamConnectTimeout)
 	key := u.diagnose(context.Background(), server.URL, "api_key", "adm_sc_fixture")
-	if key.Version == nil || key.RunMode != nil || checkByID(t, key, "health").State != "available" || checkByID(t, key, "management_auth").State != "available" || checkByID(t, key, "run_mode").Reason != "MODE_REQUIRES_JWT" {
+	if key.Version == nil || key.RunMode != nil || checkByID(t, key, "health").State != "available" || checkByID(t, key, "management_auth").State != "available" || checkByID(t, key, "run_mode").Reason != "INVALID_RESPONSE" {
 		t.Fatal("key diagnosis inferred a mode or lost separate management evidence")
 	}
 	jwt := u.diagnose(context.Background(), server.URL, "bearer", "fixture.jwt.token")
@@ -100,24 +100,23 @@ func TestReadOnlyDiagnosisSeparatesHealthAuthenticationModeAndWriteGates(t *test
 	}
 }
 
-func TestReadKeyRunModeRequiresStockVersionAndModeEvidence(t *testing.T) {
+func TestReadKeyRunModeRequiresProbeEvidence(t *testing.T) {
 	for _, tc := range []struct {
-		name, version, response, mode, reason string
-		status                                int
+		name, response, mode, reason string
+		status                       int
 	}{
-		{"standard", "0.2.23", `{"code":0,"data":{"models":["gpt-5"]}}`, "standard", "VERIFIED_READ", http.StatusOK},
-		{"simple", "0.2.23", `{"code":403,"reason":"SIMPLE_MODE_OPERATION_UNSUPPORTED"}`, "simple", "VERIFIED_READ", http.StatusForbidden},
-		{"missing permission", "0.2.23", `{"code":403,"reason":"FORBIDDEN"}`, "", "FORBIDDEN", http.StatusForbidden},
-		{"empty response", "0.2.23", `{"code":0,"data":{"models":[]}}`, "", "INVALID_RESPONSE", http.StatusOK},
-		{"ambiguous response", "0.2.23", `{"code":403,"reason":"SIMPLE_MODE_OPERATION_UNSUPPORTED","reason":"FORBIDDEN"}`, "", "FORBIDDEN", http.StatusForbidden},
-		{"compliance required", "0.2.23", "", "", "COMPLIANCE_REQUIRED", http.StatusLocked},
-		{"below range", "0.2.22", "", "", "MODE_REQUIRES_JWT", 0},
-		{"exclusive upper bound", "0.2.24", "", "", "MODE_REQUIRES_JWT", 0},
-		{"more patch digits", "0.2.230", "", "", "MODE_REQUIRES_JWT", 0},
-		{"pre-release", "0.2.23-rc.1", "", "", "MODE_REQUIRES_JWT", 0},
-		{"build metadata", "0.2.23+local", "", "", "MODE_REQUIRES_JWT", 0},
-		{"noncanonical", "0.2.023", "", "", "MODE_REQUIRES_JWT", 0},
-		{"release tag", "v0.2.23", "", "", "MODE_REQUIRES_JWT", 0},
+		{"standard", `{"code":0,"data":{"models":["gpt-5"]}}`, "standard", "VERIFIED_READ", http.StatusOK},
+		{"simple", `{"code":403,"reason":"SIMPLE_MODE_OPERATION_UNSUPPORTED"}`, "simple", "VERIFIED_READ", http.StatusForbidden},
+		{"missing permission", `{"code":403,"reason":"FORBIDDEN"}`, "", "FORBIDDEN", http.StatusForbidden},
+		{"ambiguous response", `{"code":403,"reason":"SIMPLE_MODE_OPERATION_UNSUPPORTED","reason":"FORBIDDEN"}`, "", "FORBIDDEN", http.StatusForbidden},
+		{"empty list", `{"code":0,"data":{"models":[]}}`, "", "MODE_PROBE_EMPTY", http.StatusOK},
+		{"null list", `{"code":0,"data":{"models":null}}`, "", "INVALID_RESPONSE", http.StatusOK},
+		{"missing list", `{"code":0,"data":{}}`, "", "INVALID_RESPONSE", http.StatusOK},
+		{"blank model", `{"code":0,"data":{"models":[" "]}}`, "", "INVALID_RESPONSE", http.StatusOK},
+		{"malformed response", `{"code":0,"data":{"models":[false]}}`, "", "INVALID_RESPONSE", http.StatusOK},
+		{"compliance required", "", "", "COMPLIANCE_REQUIRED", http.StatusLocked},
+		{"missing route", "", "", "ROUTE_UNAVAILABLE", http.StatusNotFound},
+		{"upstream failure", "", "", "UPSTREAM_ERROR", http.StatusBadGateway},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var probeCount atomic.Int32
@@ -125,23 +124,15 @@ func TestReadKeyRunModeRequiresStockVersionAndModeEvidence(t *testing.T) {
 				if r.Method != http.MethodGet || r.Header.Get("x-api-key") != "adm_sc_fixture" || r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
 					t.Error("wrong credential or method for mode check")
 				}
-				switch r.URL.RequestURI() {
-				case "/api/v1/admin/system/version":
-					respond(w, map[string]string{"version": tc.version})
-				case "/api/v1/admin/groups/0/model-allowlist-candidates?platform=openai":
-					probeCount.Add(1)
-					if tc.status == 0 {
-						t.Error("mode probe sent to an unqualified version")
-						http.NotFound(w, r)
-						return
-					}
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(tc.status)
-					_, _ = w.Write([]byte(tc.response))
-				default:
-					t.Error("unexpected mode check path", r.URL.Path)
+				if r.URL.RequestURI() != keyRunModePath {
+					t.Error("unexpected mode check path", r.URL.RequestURI())
 					http.NotFound(w, r)
+					return
 				}
+				probeCount.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.response))
 			}))
 			defer server.Close()
 			mode, check := newUpstreamClient(DefaultUpstreamReadTimeout, DefaultUpstreamConnectTimeout).readRunMode(context.Background(), server.URL, "api_key", "adm_sc_fixture")
@@ -152,8 +143,12 @@ func TestReadKeyRunModeRequiresStockVersionAndModeEvidence(t *testing.T) {
 			if gotMode != tc.mode || check.Reason != tc.reason || (check.State == "available") != (mode != nil) {
 				t.Fatalf("expected mode %q and reason %q, got %q, %+v", tc.mode, tc.reason, gotMode, check)
 			}
-			if tc.status != 0 && probeCount.Load() != 1 {
-				t.Fatal("the read-only mode probe must run once")
+			wantReads := int32(1)
+			if tc.status >= 500 {
+				wantReads = 3
+			}
+			if probeCount.Load() != wantReads {
+				t.Fatal("unexpected number of read-only mode attempts", probeCount.Load(), wantReads)
 			}
 		})
 	}

@@ -20,6 +20,11 @@ test("write grant view distinguishes saved authority, revocation and emergency c
     grants: [{ capability: "pricing", grant }, { capability: "scheduling", grant: null }, { capability: "wallet", grant: null }] };
   const schema = connectionOutputs.writeGrants;
   assert.ok(schema.safeParse(view).success);
+  const wallet_preflight = { checked_at: grant.granted_at, blocked_reason: "AFFILIATE_REBATE_ACTIVE" };
+  assert.ok(schema.safeParse({ ...view, wallet_preflight }).success);
+  assert.ok(schema.safeParse({ ...view, wallet_preflight: { ...wallet_preflight, blocked_reason: null } }).success);
+  assert.equal(schema.safeParse({ ...view, wallet_preflight: { checked_at: null, blocked_reason: null } }).success, false);
+  assert.equal(schema.safeParse({ ...view, wallet_preflight: { ...wallet_preflight, blocked_reason: "unknown" } }).success, false);
   assert.ok(schema.safeParse({ ...view, grants: [{ capability: "pricing",
     grant: { ...grant, revoked_at: "2026-11-23T01:00:00Z", revoked_by: id } }, ...view.grants.slice(1)] }).success);
   assert.equal(schema.safeParse({ ...view, source_id: null }).success, false);
@@ -41,7 +46,7 @@ test("connection output validates secret-free configuration and unknown discover
   assert.equal(discovery.safeParse({ ...failed, total: "0" }).success, false);
 });
 
-test("version qualification and readable mode have independent diagnostics", () => {
+test("version reads, probe results and saved write evidence are independent", () => {
   const version = { id: "version.read", state: "available", reason: "VERSION_UNVERIFIED", http_status: 200, latency_ms: 0 };
   const other = ["health", "accounts.read", "usage.read", "wallet.read", "pricing.read", "management_auth", "quota.read",
     "wallet.write", "scheduling.write", "pricing.write"].map(id => ({
@@ -64,6 +69,18 @@ test("version qualification and readable mode have independent diagnostics", () 
   assert.ok(diagnostic.safeParse({ ...preview, run_mode: null, checks: [version,
     { ...jwtMode, state: "unverified", reason: "MODE_REQUIRES_JWT", http_status: null, latency_ms: null }, ...other] }).success);
   assert.equal(diagnostic.safeParse({ ...preview, version: null }).success, false);
+  const versionDenied = { ...version, state: "denied", reason: "FORBIDDEN", http_status: 403 };
+  const noVersion = { ...preview, version: null, checks: [versionDenied, jwtMode, ...other] };
+  assert.ok(diagnostic.safeParse(noVersion).success);
+  const empty = { ...jwtMode, state: "failed", reason: "MODE_PROBE_EMPTY" };
+  assert.ok(diagnostic.safeParse({ ...noVersion, run_mode: null, checks: [versionDenied, empty, ...other] }).success);
+  assert.equal(capabilityCheck.safeParse({ ...empty, id: "version.read" }).success, false);
+  assert.equal(capabilityCheck.safeParse({ ...empty, state: "available" }).success, false);
+  const saved = (verified_at: string) => ({ ...noVersion, saved: true, source_id: id, checks: noVersion.checks.map(check =>
+    check.id === "wallet.write" ? { ...check, state: "available", reason: "VERIFIED_WRITE",
+      evidence: { upstream_id: "21", verified_at } } : check) });
+  assert.ok(diagnostic.safeParse(saved("2026-11-22T00:00:00.000001Z")).success);
+  assert.equal(diagnostic.safeParse(saved("2026-11-21T23:59:59.999999Z")).success, false);
   for (const change of [
     { id: "run_mode" }, { id: "wallet.write" }, { state: "failed" },
     { evidence: { upstream_id: "1", verified_at: preview.checked_at } },

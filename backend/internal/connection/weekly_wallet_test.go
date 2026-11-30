@@ -63,11 +63,51 @@ func TestWeeklyWalletDebtCarriesWithoutChargingUsageTwice(t *testing.T) {
 }
 
 func TestWeeklyWalletWorkerNativeAdvanceSettlementAndNoReplay(t *testing.T) {
-	t.Run("automatic without prepay enabled", func(t *testing.T) { testWeeklyWalletSettlement(t, false) })
-	t.Run("manual recommendation without automation", func(t *testing.T) { testWeeklyWalletSettlement(t, true) })
+	for _, version := range []string{"0.2.23", "0.2.24", "0.3.0", "dev-preview+local", ""} {
+		name := version
+		if name == "" {
+			name = "version route unavailable"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Run("automatic without prepay enabled", func(t *testing.T) { testWeeklyWalletSettlement(t, false, version, false) })
+			t.Run("manual recommendation without automation", func(t *testing.T) { testWeeklyWalletSettlement(t, true, version, false) })
+		})
+	}
 }
 
-func testWeeklyWalletSettlement(t *testing.T, manual bool) {
+func requireWeeklyIssuanceBlock(t *testing.T, err error, reason string) {
+	t.Helper()
+	var failure *auth.Failure
+	if !errors.As(err, &failure) || failure.Code != "WEEKLY_ISSUANCE_BLOCKED" || failure.Status != http.StatusConflict || failure.Reason != reason {
+		t.Fatalf("expected conflict for %s, got %#v", reason, err)
+	}
+}
+
+func weeklyWalletApplyResponse(t *testing.T, s *Service, token string, input WeeklyWalletApplyInput) *httptest.ResponseRecorder {
+	t.Helper()
+	const origin = "http://127.0.0.1:3000"
+	boundary, err := auth.NewHandler(s.auth, origin, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, origin+"/api/v1/pools/weekly-wallet/apply", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Origin", origin)
+	request.AddCookie(&http.Cookie{Name: "sub_pool_dev_session", Value: token})
+	response := httptest.NewRecorder()
+	(&PoolsHandler{Service: s, Boundary: boundary}).ServeHTTP(response, request)
+	return response
+}
+
+func TestWeeklyWalletRecommendationConnectionRevision(t *testing.T) {
+	testWeeklyWalletSettlement(t, true, "0.2.24", true)
+}
+
+func testWeeklyWalletSettlement(t *testing.T, manual bool, version string, reviseConnection bool) {
 	s, db, token := setup(t)
 	ctx := context.Background()
 	start := time.Now().UTC().Truncate(24 * time.Hour).Add(-12 * time.Hour)
@@ -75,10 +115,11 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 	var mu sync.Mutex
 	point, percent := start.Add(time.Hour), 8
 	balance, writes := 0, 0
-	hideProof, blockAccount, hideBalance, blockAffiliate := false, false, false, false
+	hideProof, blockAccount, hideBalance := false, false, false
+	var preflightBlocker string
 	frozen := 0
 	var ledger []map[string]any
-	var walletReads int
+	var walletReads, versionReads, upstreamCalls int
 	var walletReadStarted, allowWalletRead chan struct{}
 	var writeStarted, allowWrite, ledgerStarted, allowLedger chan struct{}
 	var interruptDispatch context.CancelFunc
@@ -103,6 +144,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
+		upstreamCalls++
 		if r.Header.Get("x-api-key") == "fixture-rejected" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -112,11 +154,55 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 		}
 		switch r.URL.Path {
 		case "/api/v1/admin/system/version":
-			respond(w, map[string]string{"version": "0.2.23"})
+			versionReads++
+			if version == "" {
+				http.NotFound(w, r)
+				return
+			}
+			respond(w, map[string]string{"version": version})
 		case "/api/v1/admin/groups/0/model-allowlist-candidates":
+			switch preflightBlocker {
+			case "WRITE_MODE_UNVERIFIED":
+				http.NotFound(w, r)
+				return
+			case "WRITE_MODE_SIMPLE":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 403, "reason": "SIMPLE_MODE_OPERATION_UNSUPPORTED"})
+				return
+			case "MODE_PROBE_EMPTY":
+				respond(w, map[string][]string{"models": {}})
+				return
+			case "mode forbidden":
+				w.WriteHeader(http.StatusForbidden)
+				return
+			case "mode upstream failure":
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			case "mode compliance required":
+				w.WriteHeader(http.StatusLocked)
+				return
+			case "mode malformed":
+				respond(w, map[string]bool{"models": true})
+				return
+			}
 			respond(w, map[string][]string{"models": {"gpt-5"}})
 		case "/api/v1/admin/settings":
-			respond(w, map[string]bool{"affiliate_enabled": true, "affiliate_admin_recharge_enabled": blockAffiliate})
+			switch preflightBlocker {
+			case "SETTINGS_UNREADABLE":
+				http.Error(w, "private upstream settings failure", http.StatusForbidden)
+				return
+			case "AFFILIATE_SETTINGS_UNVERIFIED":
+				respond(w, map[string]bool{})
+				return
+			case "UPSTREAM_BUSY":
+				if _, err := db.Exec(r.Context(), "UPDATE upstream_request_budgets SET retry_at=clock_timestamp()+interval '1 minute' WHERE origin=$1", "http://"+r.Host); err != nil {
+					t.Error("set the fixture retry window", err)
+					http.Error(w, "fixture admission", http.StatusInternalServerError)
+					return
+				}
+			}
+			respond(w, map[string]bool{"affiliate_enabled": true, "affiliate_admin_recharge_enabled": preflightBlocker == "AFFILIATE_REBATE_ACTIVE"})
 		case "/api/v1/admin/accounts/8":
 			if blockAccount {
 				http.Error(w, "account read failed", http.StatusForbidden)
@@ -142,6 +228,10 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 			respond(w, map[string]any{"items": items, "total": total, "page": 1, "page_size": size})
 		case "/api/v1/admin/users/21":
 			walletReads++
+			if preflightBlocker == "WALLET_FIELDS_UNVERIFIED" {
+				http.NotFound(w, r)
+				return
+			}
 			if !waitRead(r, &walletReadStarted, allowWalletRead) {
 				return
 			}
@@ -195,6 +285,10 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 			}
 			respond(w, map[string]int{"id": 21})
 		case "/api/v1/admin/users/21/balance-history":
+			if r.URL.Query().Get("page_size") == "1" {
+				respond(w, map[string]any{"items": []any{}, "total": 0, "page": 1, "page_size": 1, "pages": 1, "total_recharged": 0})
+				return
+			}
 			if !waitRead(r, &ledgerStarted, allowLedger) {
 				return
 			}
@@ -347,18 +441,71 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 		c = save(t, s, token, server.URL)
 		collectObservation(t, s, db, token, c, a)
 	}
-	mu.Lock()
-	blockAffiliate = true
-	mu.Unlock()
-	step()
-	step()
+	preflightBlockers := []struct{ fault, reason string }{
+		{"AFFILIATE_REBATE_ACTIVE", "AFFILIATE_REBATE_ACTIVE"},
+		{"AFFILIATE_SETTINGS_UNVERIFIED", "AFFILIATE_SETTINGS_UNVERIFIED"},
+		{"SETTINGS_UNREADABLE", "SETTINGS_UNREADABLE"},
+		{"WRITE_MODE_UNVERIFIED", "WRITE_MODE_UNVERIFIED"},
+		{"WRITE_MODE_SIMPLE", "WRITE_MODE_SIMPLE"},
+		{"MODE_PROBE_EMPTY", "MODE_PROBE_EMPTY"},
+		{"mode forbidden", "WRITE_MODE_UNVERIFIED"},
+		{"mode upstream failure", "WRITE_MODE_UNVERIFIED"},
+		{"mode compliance required", "WRITE_MODE_UNVERIFIED"},
+		{"mode malformed", "WRITE_MODE_UNVERIFIED"},
+		{"WALLET_FIELDS_UNVERIFIED", "WALLET_FIELDS_UNVERIFIED"},
+		{"UPSTREAM_BUSY", "UPSTREAM_BUSY"},
+	}
+	withPreflightBlocker := func(reason string, attempt func()) {
+		t.Helper()
+		if reason == "UPSTREAM_BUSY" {
+			release, err := s.EnableUpstreamLimits(ctx, db, "weekly-wallet-preflight", 16, 1000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				release()
+				s.upstream.budget = nil
+				exec(t, db, "UPDATE upstream_request_budgets SET retry_at=NULL")
+			}()
+		}
+		mu.Lock()
+		preflightBlocker = reason
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			preflightBlocker = ""
+			mu.Unlock()
+		}()
+		attempt()
+	}
+	assertBackgroundBlock := func(reason string) {
+		t.Helper()
+		step()
+		background, err := s.GetMonitoringBackground(ctx, token)
+		blocked := background.Tasks[backgroundIssuance]
+		if err != nil || blocked.LastRunAt == nil || blocked.LastError == nil || blocked.LastError.Code != reason {
+			t.Fatal("background issuance did not report", reason, blocked, err)
+		}
+	}
+	for _, blocker := range preflightBlockers {
+		withPreflightBlocker(blocker.fault, func() { assertBackgroundBlock(blocker.reason) })
+	}
+	const pendingRequest = "AAAAAAAAAAAAAAAAAAAAAA"
+	exec(t, db, `INSERT INTO wallet_application_requests(actor_id,request_id,request_digest,participant_id,binding_id,attempted_at,snapshot)
+	 SELECT id,$1,repeat('a',64),$2,$3,clock_timestamp(),'{"unit":"native_wallet","state":"unknown","dispatch_state":"unknown"}'
+	 FROM auth_users WHERE username='admin'`, pendingRequest, member.ID, member.Binding.ID)
+	assertBackgroundBlock("PENDING_ADJUSTMENT")
+	exec(t, db, "DELETE FROM wallet_application_requests WHERE request_id=$1", pendingRequest)
 	var blockedRequests int
 	if err = db.QueryRow(ctx, "SELECT count(*) FROM wallet_application_requests").Scan(&blockedRequests); err != nil || blockedRequests != 0 || len(status().Issuances) != 0 {
 		t.Fatal("an unavailable credit created repeat attempts", blockedRequests, err)
 	}
 	mu.Lock()
-	blockAffiliate = false
+	blockedWrites := writes
 	mu.Unlock()
+	if blockedWrites != 0 {
+		t.Fatal("blocked worker posted a balance change", blockedWrites)
+	}
 	if manual {
 		step()
 	} else {
@@ -521,7 +668,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 		}
 		background, err := s.GetMonitoringBackground(ctx, token)
 		issuance := background.Tasks[backgroundIssuance]
-		if err != nil || issuance.LastRunAt == nil || issuance.LastError != nil ||
+		if err != nil || issuance.LastRunAt == nil || issuance.LastError == nil || !issuance.LastRunAt.After(issuance.LastError.At) ||
 			issuance.NextRunAt != nil || issuance.State != "unknown" {
 			t.Fatal("issuing recorded a false plan or omitted the actual attempt", issuance, err)
 		}
@@ -665,6 +812,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 		setTestWriteGrant(t, s, token, writeWallet, false)
 		preview, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 		if err != nil || preview.State != "ready" || preview.Proposal == nil || preview.Proposal.Basis != nil ||
+			preview.Proposal.BlockedReason != writeGrantNeeded ||
 			preview.Proposal.Issuance == nil || preview.Proposal.Issuance.Contributions[0].Gross != "30" || preview.Proposal.Delta != settlementAmount {
 			t.Fatalf("ungranted preview lost allocation amounts: %+v %v", preview, err)
 		}
@@ -680,13 +828,91 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 		}
 		setTestWriteGrant(t, s, token, writeWallet, true)
 	}
+	beforeLocal := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return upstreamCalls
+	}
+	before := beforeLocal()
+	if _, err := s.QueueWeeklyWalletRecommendation(ctx, token, member.ID); err != nil || beforeLocal() != before {
+		t.Fatal("recalculation admission used upstream or failed", err)
+	}
+	unverified, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
+	if err != nil || unverified.Proposal == nil || unverified.Proposal.Basis != nil ||
+		unverified.Proposal.BlockedReason != "WALLET_FIELDS_UNVERIFIED" || unverified.Proposal.Delta != settlementAmount || beforeLocal() != before {
+		t.Fatalf("missing or failed wallet sample did not preserve a local proposal: %+v %v", unverified, err)
+	}
+	if ran, err := s.processScheduledWallet(ctx); err != nil || !ran {
+		t.Fatal("scheduled wallet sample did not run", ran, err)
+	}
 	quote, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 	if err != nil || quote.State != "ready" || quote.Reference != nil || quote.Pool == nil || quote.Pool.ID != pool.PoolID || quote.Proposal == nil || quote.Proposal.Basis == nil || quote.Proposal.Delta != settlementAmount ||
 		quote.Proposal.Issuance == nil || quote.Proposal.Issuance.Contributions[0].Gross != "30" || quote.Proposal.Issuance.Contributions[0].Share != share ||
 		quote.Proposal.Issuance.Contributions[0].Prior != advanceAmount || !equalStringPtr(quote.Proposal.Issuance.Contributions[0].EstimateID, &estimateID) {
 		t.Fatal("failed to generate the native recommendation across mixed billing types", quote, err)
 	}
+	if reviseConnection {
+		c = save(t, s, token, server.URL)
+		before := beforeLocal()
+		afterSave, err := s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
+		if err != nil || afterSave.Proposal == nil || afterSave.Proposal.Basis != nil ||
+			afterSave.Proposal.BlockedReason != "WRITE_PREFLIGHT_REQUIRED" || afterSave.Proposal.Delta != settlementAmount ||
+			beforeLocal() != before {
+			t.Fatalf("connection revision discarded the readable proposal or reused its proof: %+v %v", afterSave.Proposal, err)
+		}
+		if ran, err := s.processScheduledWallet(ctx); err != nil || !ran {
+			t.Fatal("new revision was not sampled", ran, err)
+		}
+		collectObservation(t, s, db, token, c, a)
+		processEstimate()
+		recomputed, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
+		if err != nil || recomputed.Proposal == nil || recomputed.Proposal.Basis == nil || recomputed.Proposal.BlockedReason != "" ||
+			equalStringPtr(recomputed.Proposal.Basis, quote.Proposal.Basis) {
+			t.Fatalf("fresh evidence did not restore the new revision's basis: %+v %v", recomputed.Proposal, err)
+		}
+		return
+	}
 	request := WeeklyWalletApplyInput{PoolID: pool.PoolID, ParticipantID: member.ID, Basis: *quote.Proposal.Basis}
+	if manual {
+		for _, blocker := range preflightBlockers {
+			reason := blocker.reason
+			s.recordWeeklyWalletPreflight(ctx, storedConfig{Configuration: c}, s.monitoringNow(), "")
+			withPreflightBlocker(blocker.fault, func() {
+				response := weeklyWalletApplyResponse(t, s, token, request)
+				var envelope struct {
+					Code   string
+					Status int
+					Data   struct{ Reason string }
+				}
+				status, code := http.StatusConflict, "WEEKLY_ISSUANCE_BLOCKED"
+				if reason == "UPSTREAM_BUSY" {
+					status, code = http.StatusServiceUnavailable, "WEEKLY_ISSUANCE_UNAVAILABLE"
+				}
+				if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil || response.Code != status ||
+					envelope.Status != status || envelope.Code != code || envelope.Data.Reason != reason ||
+					bytes.Contains(response.Body.Bytes(), []byte("private upstream")) {
+					t.Fatalf("preflight response for %s: %d %s, %v", reason, response.Code, response.Body, err)
+				}
+				before := beforeLocal()
+				readback, err := s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
+				if err != nil || readback.Proposal == nil || readback.Proposal.Basis != nil ||
+					readback.Proposal.BlockedReason != weeklyIssuanceBlock(reason) ||
+					readback.Proposal.Delta != settlementAmount || beforeLocal() != before {
+					t.Fatalf("live blocker %s did not reach the local proposal: %+v %v", reason, readback.Proposal, err)
+				}
+			})
+		}
+		var requests int
+		if err = db.QueryRow(ctx, "SELECT count(*) FROM wallet_application_requests").Scan(&requests); err != nil || requests != 1 {
+			t.Fatal("blocked manual application wrote a new intent", requests, err)
+		}
+		mu.Lock()
+		sent := writes
+		mu.Unlock()
+		if sent != 1 {
+			t.Fatal("blocked manual application posted a balance change", sent)
+		}
+	}
 	mu.Lock()
 	balance, frozen, hideProof, hideBalance = 14, 10, true, true
 	mu.Unlock()
@@ -695,9 +921,8 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 		if err != nil || got.State != "unknown" || got.ApplicationID == nil {
 			t.Fatal("manual settlement lost its native receipt", got, err)
 		}
-		if _, err = s.ApplyWeeklyWallet(ctx, token, request); !errors.Is(err, auth.ErrConflict) {
-			t.Fatal("repeat request bypassed an uncertain settlement", err)
-		}
+		_, err = s.ApplyWeeklyWallet(ctx, token, request)
+		requireWeeklyIssuanceBlock(t, err, "PENDING_ADJUSTMENT")
 	} else {
 		dispatch, abort := context.WithCancel(ctx)
 		mu.Lock()
@@ -754,9 +979,13 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool) {
 	}
 	mu.Lock()
 	sent = writes
+	readsOfVersion := versionReads
 	mu.Unlock()
 	if sent != 2 {
 		t.Fatalf("expected two credits, got %d adjustments", sent)
+	}
+	if readsOfVersion != 0 {
+		t.Fatalf("weekly payout or receipt depended on %d version requests", readsOfVersion)
 	}
 	replacement.Revision = c.Revision
 	switched, err := s.Save(ctx, token, replacement)

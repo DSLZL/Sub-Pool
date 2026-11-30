@@ -116,6 +116,8 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 				return
 			}
 			respond(w, map[string]int{"id": 21})
+		case strings.HasSuffix(path, "/balance-history") && q.Get("page_size") == "1":
+			respond(w, map[string]any{"items": []any{}, "total": 0, "page": 1, "page_size": 1, "pages": 1, "total_recharged": 0})
 		case path == "/api/v1/admin/users/21/balance-history":
 			items := ledger
 			if hideProof {
@@ -251,6 +253,23 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 		t.Fatal("preview dispatched a native adjustment", before, sent)
 	}
 	setTestWriteGrant(t, s, token, writeWallet, true)
+	sampleWallets := func() {
+		t.Helper()
+		mu.Lock()
+		before := settingsReads
+		mu.Unlock()
+		for range 3 {
+			if ran, err := s.processScheduledWallet(ctx); err != nil || !ran {
+				t.Fatal("scheduled wallet sample did not run", ran, err)
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if settingsReads != before+1 {
+			t.Fatalf("scheduled reads repeated the connection preflight: %d completed", settingsReads-before)
+		}
+	}
+	sampleWallets()
 	exec(t, db, `UPDATE weekly_wallet_recommendations SET snapshot=snapshot-'money_scale' WHERE binding_id=$1`, member.Binding.ID)
 	oldQuote, err := s.GetWeeklyWalletRecommendation(ctx, token, member.ID)
 	if err != nil || oldQuote.State != "stale" || oldQuote.Proposal != nil {
@@ -291,9 +310,8 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 			secondView.GeneratedAt == nil || quote.GeneratedAt == nil || !secondView.GeneratedAt.Equal(*quote.GeneratedAt) {
 			t.Fatalf("the saved recommendation was not bound to its reader: %+v %v", secondView, err)
 		}
-		if _, err = s.ApplyWeeklyWallet(ctx, secondToken, in); !errors.Is(err, auth.ErrConflict) {
-			t.Fatal("a different administrator accepted the original basis", err)
-		}
+		_, err = s.ApplyWeeklyWallet(ctx, secondToken, in)
+		requireWeeklyIssuanceBlock(t, err, "BASIS_CHANGED")
 		if _, err = s.QueueWeeklyWalletRecommendation(ctx, secondToken, member.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -308,30 +326,27 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 		}
 	}
 	setTestWriteGrant(t, s, token, writeWallet, false)
-	if _, err = s.ApplyWeeklyWallet(ctx, token, in); !errors.Is(err, auth.ErrConflict) {
-		t.Fatal("revoked wallet grant accepted a saved group proposal", err)
-	}
+	_, err = s.ApplyWeeklyWallet(ctx, token, in)
+	requireWeeklyIssuanceBlock(t, err, writeGrantNeeded)
 	setTestWriteGrant(t, s, token, writeWallet, true)
-	if _, err = s.ApplyWeeklyWallet(ctx, token, in); !errors.Is(err, auth.ErrConflict) {
-		t.Fatal("replacement wallet grant revived an old group proposal", err)
-	}
+	_, err = s.ApplyWeeklyWallet(ctx, token, in)
+	requireWeeklyIssuanceBlock(t, err, "BASIS_CHANGED")
 	fresh, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 	if err != nil || fresh.Proposal == nil || fresh.Proposal.Basis == nil || fresh.Proposal.Issuance == nil {
 		t.Fatalf("fresh proposal for the current grant: %+v %v", fresh, err)
 	}
 	in.Basis = *fresh.Proposal.Basis
 	s.UpstreamWritesDisabled = true
-	if _, err = s.ApplyWeeklyWallet(ctx, token, in); !errors.Is(err, auth.ErrConflict) {
-		t.Fatal("emergency stop accepted a saved group proposal", err)
-	}
+	_, err = s.ApplyWeeklyWallet(ctx, token, in)
+	requireWeeklyIssuanceBlock(t, err, writesDisabled)
 	s.UpstreamWritesDisabled = false
 	c = save(t, s, token, server.URL)
 	for _, account := range []ManagedAccount{a, b, accountC} {
 		collectObservation(t, s, db, token, c, account)
 	}
-	if _, err = s.ApplyWeeklyWallet(ctx, token, in); !errors.Is(err, auth.ErrConflict) {
-		t.Fatal("a group proposal from the old connection revision was accepted", err)
-	}
+	_, err = s.ApplyWeeklyWallet(ctx, token, in)
+	requireWeeklyIssuanceBlock(t, err, "BASIS_CHANGED")
+	sampleWallets()
 	refreshed, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 	if err != nil || refreshed.Proposal == nil || refreshed.Proposal.Basis == nil || refreshed.Proposal.Issuance == nil ||
 		refreshed.Proposal.Delta != quote.Proposal.Delta ||
@@ -348,9 +363,8 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 			t.Fatal(err)
 		}
 		exec(t, db, `UPDATE native_weekly_estimates SET result=jsonb_set(result,'{id}',to_jsonb(id::text)) WHERE id=$1`, replacementEstimateID)
-		if _, err = s.ApplyWeeklyWallet(ctx, token, in); !errors.Is(err, auth.ErrConflict) {
-			t.Fatal("a replaced estimate changed the amount but accepted the old confirmation", err)
-		}
+		_, err = s.ApplyWeeklyWallet(ctx, token, in)
+		requireWeeklyIssuanceBlock(t, err, "BASIS_CHANGED")
 		var requests int
 		if err = db.QueryRow(ctx, `SELECT count(*) FROM wallet_application_requests`).Scan(&requests); err != nil || requests != 0 {
 			t.Fatal("a changed amount created a wallet adjustment", requests, err)
@@ -394,8 +408,11 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 		}()
 		for range 2 {
 			result := <-results
-			if result.err != nil && !errors.Is(result.err, auth.ErrConflict) {
-				t.Fatal(result.err)
+			if result.err != nil {
+				var failure *auth.Failure
+				if !errors.As(result.err, &failure) || failure.Status != http.StatusConflict || failure.Code != "WEEKLY_ISSUANCE_BLOCKED" {
+					t.Fatal(result.err)
+				}
 			}
 			if result.entry.ApplicationID != nil {
 				if receipt.ApplicationID != nil {
@@ -405,21 +422,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 			}
 		}
 	} else {
-		const origin = "http://127.0.0.1:3000"
-		boundary, err := auth.NewHandler(s.auth, origin, true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, err := json.Marshal(in)
-		if err != nil {
-			t.Fatal(err)
-		}
-		request := httptest.NewRequest(http.MethodPost, origin+"/api/v1/pools/weekly-wallet/apply", bytes.NewReader(body))
-		request.Header.Set("Content-Type", "application/json")
-		request.Header.Set("Origin", origin)
-		request.AddCookie(&http.Cookie{Name: "sub_pool_dev_session", Value: token})
-		response := httptest.NewRecorder()
-		(&PoolsHandler{Service: s, Boundary: boundary}).ServeHTTP(response, request)
+		response := weeklyWalletApplyResponse(t, s, token, in)
 		if err = json.Unmarshal(response.Body.Bytes(), &receipt); response.Code != http.StatusOK || err != nil {
 			t.Fatalf("dispatch did not return its receipt: status=%d body=%s err=%v", response.Code, response.Body, err)
 		}
@@ -443,9 +446,8 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.ApplyWeeklyWallet(ctx, token, in); !errors.Is(err, auth.ErrConflict) {
-		t.Fatal("retry while outcome is unknown", err)
-	}
+	_, err = s.ApplyWeeklyWallet(ctx, token, in)
+	requireWeeklyIssuanceBlock(t, err, "PENDING_ADJUSTMENT")
 	mu.Lock()
 	hideProof = false
 	mu.Unlock()
@@ -479,6 +481,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 	mu.Unlock()
 	zeroA, zeroB := aCycle, bCycle
 	exec(t, db, `UPDATE monitoring_config SET stale_after_seconds=$1 WHERE singleton`, policy.StaleAfterSeconds)
+	exec(t, db, `UPDATE monitoring_worker SET background_results=background_results-'weekly_wallet_preflight'`)
 	zeroA.Gross, zeroB.Gross = "0", "0"
 	zeroCutoff := time.Now().UTC().Truncate(time.Microsecond)
 	exec(t, db, `INSERT INTO weekly_wallet_groups(participant_id,binding_id,pool_ids,phase,period_end,recorded_at,basis,snapshot)
@@ -500,9 +503,8 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 	if len(noWrite.Issuance.Contributions) == 0 || noWrite.Issuance.Contributions[0].Tail == "0" {
 		t.Fatalf("sub-cent entitlement lost its rounding tail: %+v", noWrite.Issuance)
 	}
-	if _, err = s.ApplyWeeklyWallet(ctx, token, zeroInput); !errors.Is(err, auth.ErrConflict) {
-		t.Fatal("zero-delta plan was accepted twice", err)
-	}
+	_, err = s.ApplyWeeklyWallet(ctx, token, zeroInput)
+	requireWeeklyIssuanceBlock(t, err, "ISSUANCE_PLAN_UNAVAILABLE")
 	mu.Lock()
 	defer mu.Unlock()
 	if writes != 1 || math.Abs(balance-114.33) > 1e-10 || settingsReads < settingsBeforeDispatch+1 || settingsReads > settingsBeforeDispatch+2 {

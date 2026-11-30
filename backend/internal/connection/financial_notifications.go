@@ -25,14 +25,14 @@ func (s *Service) FinancialNotificationSupport(ctx context.Context, tx pgx.Tx) (
 }
 
 func nativeFinancialSource(c storedConfig) string {
-	if c.SourceID == nil || !c.CredentialSet || !c.SecretStorageAvailable || c.reverificationRequired || c.Diagnostic == nil || c.Diagnostic.Version == nil {
+	if c.SourceID == nil || !c.CredentialSet || !c.SecretStorageAvailable || c.reverificationRequired || c.Diagnostic == nil {
 		return ""
 	}
 	if !c.Diagnostic.Saved || c.Diagnostic.SourceID == nil || *c.Diagnostic.SourceID != *c.SourceID || c.Diagnostic.Revision != c.Revision {
 		return ""
 	}
-	check := c.Diagnostic.capability("version.read")
-	if check == nil || check.State != "available" || keyModeProbeForVersion(*c.Diagnostic.Version) == "" {
+	check := c.Diagnostic.capability("management_auth")
+	if check == nil || check.State != "available" {
 		return ""
 	}
 	return *c.SourceID

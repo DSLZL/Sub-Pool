@@ -156,21 +156,39 @@ func makeWeeklyIssuanceIntent(ctx context.Context, tx pgx.Tx, actor string, c st
 	return out, err
 }
 
-func (s *Service) weeklyWalletWriteAvailable(ctx context.Context, c storedConfig, kind, secret string, credit bool) bool {
-	mode, _ := s.upstream.readRunMode(ctx, c.BaseURL, kind, secret)
-	if mode == nil || *mode != "standard" {
-		return false
+func (s *Service) weeklyWalletWriteBlocker(ctx context.Context, c storedConfig, kind, secret string, credit bool) weeklyIssuanceBlock {
+	mode, check := s.upstream.readRunMode(ctx, c.BaseURL, kind, secret)
+	return s.weeklyWalletSettingsBlocker(ctx, c, kind, secret, credit, mode, check)
+}
+
+func (s *Service) weeklyWalletSettingsBlocker(ctx context.Context, c storedConfig, kind, secret string, credit bool, mode *string, check Check) weeklyIssuanceBlock {
+	if mode == nil {
+		if check.Reason == "MODE_PROBE_EMPTY" {
+			return "MODE_PROBE_EMPTY"
+		}
+		return "WRITE_MODE_UNVERIFIED"
+	}
+	if *mode != "standard" {
+		return "WRITE_MODE_SIMPLE"
 	}
 	if !credit {
-		return true
+		return ""
 	}
 	body, check := s.upstream.get(ctx, c.BaseURL, "/api/v1/admin/settings", kind, secret, "settings.read", true)
 	var fields struct {
 		Affiliate *bool `json:"affiliate_enabled"`
 		Rebate    *bool `json:"affiliate_admin_recharge_enabled"`
 	}
-	return check.State == "available" && decode(body, &fields) == nil &&
-		(fields.Affiliate != nil && !*fields.Affiliate || fields.Rebate != nil && !*fields.Rebate)
+	if check.State != "available" || decode(body, &fields) != nil {
+		return "SETTINGS_UNREADABLE"
+	}
+	if fields.Affiliate != nil && !*fields.Affiliate || fields.Rebate != nil && !*fields.Rebate {
+		return ""
+	}
+	if fields.Affiliate != nil && fields.Rebate != nil {
+		return "AFFILIATE_REBATE_ACTIVE"
+	}
+	return "AFFILIATE_SETTINGS_UNVERIFIED"
 }
 
 func equalStringPtr(left, right *string) bool {

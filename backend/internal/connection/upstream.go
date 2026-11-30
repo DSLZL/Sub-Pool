@@ -448,7 +448,15 @@ func (s *Service) Test(ctx context.Context, token string, input TestInput) (Diag
 	if err = s.finish(ctx, tx, token, true); err != nil {
 		return Diagnostic{}, err
 	}
+	started := s.monitoringNow()
 	result := s.upstream.diagnose(allowUpstreamWait(ctx), base, kind, secret)
+	var walletBlocker weeklyIssuanceBlock
+	checkWallet := base == c.BaseURL && input.Credential == "" && secret != ""
+	if checkWallet {
+		network, cancel := context.WithTimeout(allowUpstreamWait(ctx), 3*time.Second)
+		walletBlocker = s.weeklyWalletSettingsBlocker(network, c, kind, secret, true, result.RunMode, *result.capability("run_mode"))
+		cancel()
+	}
 	tx, actor, err := s.begin(ctx, token, true)
 	if err != nil {
 		return Diagnostic{}, err
@@ -500,6 +508,11 @@ func (s *Service) Test(ctx context.Context, token string, input TestInput) (Diag
 		if _, err = tx.Exec(ctx, `UPDATE connection_config SET diagnostic=$1,reverification_required=CASE WHEN $2 THEN false ELSE reverification_required END WHERE singleton`, body, verified); err != nil {
 			return Diagnostic{}, err
 		}
+		if checkWallet {
+			if err = saveWeeklyWalletPreflight(ctx, tx, c, started, walletBlocker); err != nil {
+				return Diagnostic{}, err
+			}
+		}
 		if err = s.projectWriteCapabilities(ctx, tx, c, &result); err != nil {
 			return Diagnostic{}, err
 		}
@@ -522,14 +535,11 @@ func (u *upstreamClient) diagnose(ctx context.Context, base, kind, secret string
 	var wg sync.WaitGroup
 	modeCheck := unknown("run_mode", "NOT_CONFIGURED")
 	var pricingCheck Check
-	if kind != "api_key" {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			result.RunMode, modeCheck = u.readRunMode(ctx, base, kind, secret)
-		}()
-	}
-	wg.Add(1)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		result.RunMode, modeCheck = u.readRunMode(ctx, base, kind, secret)
+	}()
 	go func() {
 		defer wg.Done()
 		pricingCheck = u.diagnosePricing(ctx, base, kind, secret)
@@ -547,9 +557,6 @@ func (u *upstreamClient) diagnose(ctx context.Context, base, kind, secret string
 				probeKind, probeSecret = "", ""
 			}
 			data[i], result.Checks[i] = u.get(ctx, base, paths[i], probeKind, probeSecret, ids[i], i != 0)
-			if i == 1 && kind == "api_key" {
-				result.RunMode, modeCheck = u.readKeyRunMode(ctx, base, secret, data[i], result.Checks[i])
-			}
 		}(i)
 	}
 	wg.Wait()
@@ -609,7 +616,8 @@ func (u *upstreamClient) diagnose(ctx context.Context, base, kind, secret string
 		}
 	}
 	authenticated := unknown("management_auth", "NO_VERIFIED_ADMIN_READ")
-	for _, check := range result.Checks[1:5] {
+	result.Checks = append(result.Checks, modeCheck)
+	for _, check := range result.Checks[1:] {
 		if check.State == "available" || check.Reason == "NO_VISIBLE_RESOURCE" {
 			authenticated.State, authenticated.Reason = "available", "VERIFIED_READ"
 			break
@@ -618,10 +626,9 @@ func (u *upstreamClient) diagnose(ctx context.Context, base, kind, secret string
 			authenticated.State, authenticated.Reason = "denied", "UNAUTHORIZED"
 		}
 	}
-	result.Checks = append(result.Checks, modeCheck, authenticated,
+	result.Checks = append(result.Checks, authenticated,
 		unknown("quota.read", "ACCOUNT_CHECK_REQUIRED"), unknown("wallet.write", "WRITE_NOT_PROBED"),
 		unknown("scheduling.write", "WRITE_NOT_PROBED"), unknown("pricing.write", "WRITE_NOT_PROBED"), pricingCheck)
-	result.projectVersionCompatibility()
 	if result.Version != nil && *result.Version == "0.2.23" &&
 		(result.Checks[3].State == "available" || result.Checks[3].Reason == "NO_VISIBLE_RESOURCE") {
 		result.UsagePageSize = u.probeUsagePageSize(ctx, base, kind, secret, usageItemBytes)
@@ -658,8 +665,7 @@ func (u *upstreamClient) readRunMode(ctx context.Context, base, kind, secret str
 		return nil, unknown("run_mode", "NOT_CONFIGURED")
 	}
 	if kind == "api_key" {
-		body, check := u.get(ctx, base, "/api/v1/admin/system/version", kind, secret, "version.read", true)
-		return u.readKeyRunMode(ctx, base, secret, body, check)
+		return u.readKeyRunMode(ctx, base, secret)
 	}
 	if kind != "bearer" {
 		return nil, unknown("run_mode", "MODE_REQUIRES_JWT")
@@ -676,63 +682,17 @@ func (u *upstreamClient) readRunMode(ctx context.Context, base, kind, secret str
 	return &mode, check
 }
 
-type sub2APIVersion [3]uint64
-
-var verifiedSub2APIProbes = [...]struct {
-	min, limit  sub2APIVersion
-	keyModePath string
-}{
-	{min: sub2APIVersion{0, 2, 23}, limit: sub2APIVersion{0, 2, 24}, keyModePath: keyRunModePath},
-}
-
-func keyModeProbeForVersion(raw string) string {
-	parts := strings.Split(raw, ".")
-	var version sub2APIVersion
-	if len(parts) != len(version) {
-		return ""
+func (d *Diagnostic) projectLegacyModeChecks() {
+	if check := d.capability("version.read"); check != nil && check.State == "available" && check.Reason == "VERSION_UNVERIFIED" {
+		check.Reason = "VERIFIED_READ"
 	}
-	for i, part := range parts {
-		value, err := strconv.ParseUint(part, 10, 64)
-		if err != nil || strconv.FormatUint(value, 10) != part {
-			return ""
-		}
-		version[i] = value
-	}
-	for _, probe := range verifiedSub2APIProbes {
-		if slices.Compare(version[:], probe.min[:]) >= 0 && slices.Compare(version[:], probe.limit[:]) < 0 {
-			return probe.keyModePath
-		}
-	}
-	return ""
-}
-
-func (d *Diagnostic) projectVersionCompatibility() {
-	check := d.capability("version.read")
-	if d.Version == nil || check == nil || check.State != "available" {
-		return
-	}
-	check.Reason = "VERIFIED_READ"
-	if keyModeProbeForVersion(*d.Version) == "" {
-		check.Reason = "VERSION_UNVERIFIED"
+	if check := d.capability("run_mode"); check != nil && check.State == "unverified" && check.Reason == "MODE_REQUIRES_JWT" {
+		check.Reason = "MODE_PROBE_REQUIRED"
 	}
 }
 
-func (u *upstreamClient) readKeyRunMode(ctx context.Context, base, secret string, body json.RawMessage, check Check) (*string, Check) {
-	const id, kind = "run_mode", "api_key"
-	check.ID = id
-	if check.State != "available" {
-		return nil, check
-	}
-	fields, ok := usageObject(body)
-	var version string
-	if !ok || decode(fields["version"], &version) != nil || version == "" {
-		return nil, invalid(check)
-	}
-	path := keyModeProbeForVersion(version)
-	if path == "" {
-		return nil, unknown(id, "MODE_REQUIRES_JWT")
-	}
-	body, check = u.get(ctx, base, path, kind, secret, id, true)
+func (u *upstreamClient) readKeyRunMode(ctx context.Context, base, secret string) (*string, Check) {
+	body, check := u.get(ctx, base, keyRunModePath, "api_key", secret, "run_mode", true)
 	if check.State != "available" {
 		return nil, check
 	}
@@ -740,10 +700,15 @@ func (u *upstreamClient) readKeyRunMode(ctx context.Context, base, secret string
 		mode := "simple"
 		return &mode, check
 	}
-	fields, ok = usageObject(body)
+	fields, ok := usageObject(body)
 	var models []string
-	if !ok || decode(fields["models"], &models) != nil || len(models) == 0 || slices.Contains(models, "") {
+	if !ok || decode(fields["models"], &models) != nil || models == nil ||
+		slices.ContainsFunc(models, func(model string) bool { return strings.TrimSpace(model) == "" }) {
 		return nil, invalid(check)
+	}
+	if len(models) == 0 {
+		check.State, check.Reason = "failed", "MODE_PROBE_EMPTY"
+		return nil, check
 	}
 	mode := "standard"
 	return &mode, check

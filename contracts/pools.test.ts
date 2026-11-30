@@ -67,6 +67,14 @@ test("weekly issuance validates positive split, optional balances and first-week
   const proposal = { basis: "a".repeat(64), period_end: end, delta: issuance.amount, issuance };
   const recommendation = { participant_id: id(3), pool: { id: id(5), name: "Local pool" }, state: "ready", proposal };
   assert.ok(poolsOutputs.weeklyWalletRecommendation.safeParse(recommendation).success);
+  const blocked = { ...proposal, basis: null, blocked_reason: "WRITE_PREFLIGHT_STALE" };
+  assert.deepEqual(poolsOutputs.weeklyWalletRecommendation.parse({ ...recommendation, proposal: blocked }).proposal, blocked);
+  assert.equal(poolsOutputs.weeklyWalletRecommendation.safeParse({
+    ...recommendation, proposal: { ...blocked, basis: proposal.basis },
+  }).success, false);
+  assert.equal(poolsOutputs.weeklyWalletRecommendation.safeParse({
+    ...recommendation, proposal: { ...blocked, blocked_reason: "unrecognized" },
+  }).success, false);
   const legacyAmount = "80.00000001";
   const legacyIssuance = { ...issuance, amount: legacyAmount, contributions: [{ ...issuance.contributions[0], amount: legacyAmount }] };
   assert.ok(poolsOutputs.weeklyWallet.safeParse({ ...settings, issuances: [{ ...receipt, issuance: legacyIssuance }] }).success);
@@ -111,6 +119,22 @@ test("pool writes validate locally and never replay a lost acknowledgement", asy
   assert.equal(calls, 0);
   await assert.rejects(client.create(input));
   assert.equal(calls, 1);
+});
+
+test("the weekly application client preserves the declared preflight conflict without replay", async () => {
+  const reason = "BASIS_CHANGED";
+  let requests = 0;
+  const client = createPoolsClient("http://127.0.0.1:3000", (async () => {
+    requests++;
+    return Response.json({
+      defined: true, code: "WEEKLY_ISSUANCE_BLOCKED", status: 409,
+      message: "Request could not be completed.", data: { retry_at: null, reason },
+    }, { status: 409 });
+  }) as typeof fetch);
+  await assert.rejects(client.applyWeeklyWallet({ pool_id: id(5), participant_id: id(3), basis: "a".repeat(64) }),
+    error => error instanceof ORPCError && error.defined && error.status === 409 && error.code === "WEEKLY_ISSUANCE_BLOCKED" &&
+      error.data?.reason === reason);
+  assert.equal(requests, 1);
 });
 
 test("real Go PostgreSQL pools, immutable shares and scoped member pages through oRPC", {

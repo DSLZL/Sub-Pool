@@ -19,7 +19,7 @@ func TestSub2APIFixtureConnectionAndUsage(t *testing.T) {
 	at := time.Date(2026, 11, 1, 1, 0, 0, 0, time.UTC)
 	// Keep page 2 full so both totals describe a valid page.
 	fixture := fakesub2api.New(fakesub2api.Options{
-		At: at, UsageRows: 202,
+		At: at, Version: "0.2.23", UsageRows: 202,
 		Faults: []fakesub2api.Fault{
 			{Method: http.MethodGet, Path: "/api/v1/admin/system/version", Request: 1, Delay: 3 * time.Second},
 			{Method: http.MethodGet, Path: "/api/v1/admin/usage", Request: 1, Status: http.StatusBadGateway},

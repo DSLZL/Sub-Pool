@@ -1,6 +1,7 @@
 import { oc } from "@orpc/contract";
 import { z } from "zod";
 import { authErrorData, session } from "./auth";
+import { walletWriteBlockReason } from "./connection";
 import { objectID, revision } from "./users";
 import { usageNanos } from "./usage";
 import { quotaWindow } from "./monitoring";
@@ -148,7 +149,10 @@ const weeklyWallet = z.object({
 }).strict().refine(value => (value.enabled || value.auto_allocate) === (value.state === "enabled" || value.state === "paused")
   && value.entries.every((item, i) => i === 0 || increasing(item.id, value.entries[i - 1]!.id)));
 const weeklyWalletBasis = z.string().regex(/^[0-9a-f]{64}$/);
-const weeklyWalletProposalFields = { basis: weeklyWalletBasis.nullable(), period_end: timestamp, delta: weeklyBalance };
+const weeklyWalletProposalFields = {
+  basis: weeklyWalletBasis.nullable(), period_end: timestamp, delta: weeklyBalance,
+  blocked_reason: walletWriteBlockReason.optional(),
+};
 const weeklyWalletIssue = z.object({
   pool_id: objectID, account_id: z.union([objectID, z.literal("")]),
   reason: z.enum(["account_unavailable", "waiting_estimate", "waiting_actual_cost", "contract_changed", "usage_unavailable", "usage_conflict", "balance_mismatch", "amount_precision_unverified", "legacy_credit_unverified"]),
@@ -181,6 +185,7 @@ const weeklyWalletRecommendation = z.object({
   reference: weeklyWalletReference.optional(),
   generated_at: timestamp.nullable().optional(), recalculation_queued: z.boolean().optional(),
 }).strict().refine(value => (value.state === "ready") === (value.proposal !== null) && (value.state === "unavailable" || value.pool !== null)
+  && (!value.proposal?.blocked_reason || value.proposal.basis === null)
   && (value.state !== "waiting_evidence" || value.issues !== undefined)
   && (value.reference === undefined || ["waiting_estimate", "waiting_actual_cost", "waiting_evidence"].includes(value.state))
   && (!value.proposal || !("plan" in value.proposal) || value.proposal.plan.estimate_id !== null && value.proposal.plan.share_percent !== undefined));
@@ -211,6 +216,22 @@ export const poolsOutputs = {
     .refine(v => v.records.every((r, i) => i === 0 || increasing(v.records[i - 1]!.upstream_id, r.upstream_id)))
     .refine(v => v.next_after === null || v.records.at(-1)?.upstream_id === v.next_after),
 };
+export const weeklyWalletApplyErrors = {
+  WEEKLY_ISSUANCE_BLOCKED: { status: 409, data: authErrorData.extend({
+    reason: walletWriteBlockReason.exclude(["UPSTREAM_BUSY", "WRITE_PREFLIGHT_REQUIRED", "WRITE_PREFLIGHT_STALE", "SECRET_STORAGE_UNAVAILABLE"]),
+  }) },
+  WEEKLY_ISSUANCE_UNAVAILABLE: { status: 503, data: authErrorData.extend({ reason: z.literal("UPSTREAM_BUSY") }) },
+};
+
+export const weeklyWalletRecalculationErrors = {
+  RECALCULATION_UNAVAILABLE: { status: 409, data: authErrorData.extend({
+    reason: walletWriteBlockReason.extract([
+      "MONITORING_DISABLED", "CONNECTION_NOT_CONFIGURED", "CONNECTION_REVERIFICATION_REQUIRED",
+      "SECRET_STORAGE_UNAVAILABLE", "PARTICIPANT_OR_POOL_UNAVAILABLE",
+    ]),
+  }) },
+};
+
 export const poolsContract = {
   create: base.route({ method: "POST", path: "/api/v1/pools/create" }).input(poolCreateInput).output(poolContract),
   update: base.route({ method: "POST", path: "/api/v1/pools/update" }).input(poolUpdateInput).output(poolContract),
@@ -224,8 +245,9 @@ export const poolsContract = {
   weeklyWallet: base.route({ method: "POST", path: "/api/v1/pools/weekly-wallet" }).input(z.object({ id: objectID }).strict()).output(weeklyWallet),
   configureWeeklyWallet: base.route({ method: "POST", path: "/api/v1/pools/weekly-wallet/configure" }).input(weeklyWalletInput).output(weeklyWallet),
   weeklyWalletRecommendation: base.route({ method: "POST", path: "/api/v1/pools/weekly-wallet/recommendation" }).input(z.object({ id: objectID }).strict()).output(weeklyWalletRecommendation),
-  recalculateWeeklyWallet: base.route({ method: "POST", path: "/api/v1/pools/weekly-wallet/recommendation/recalculate" }).input(z.object({ id: objectID }).strict()).output(weeklyWalletRecalculation),
-  applyWeeklyWallet: base.route({ method: "POST", path: "/api/v1/pools/weekly-wallet/apply" })
+  recalculateWeeklyWallet: base.errors(weeklyWalletRecalculationErrors)
+    .route({ method: "POST", path: "/api/v1/pools/weekly-wallet/recommendation/recalculate" }).input(z.object({ id: objectID }).strict()).output(weeklyWalletRecalculation),
+  applyWeeklyWallet: base.errors(weeklyWalletApplyErrors).route({ method: "POST", path: "/api/v1/pools/weekly-wallet/apply" })
     .input(z.object({ pool_id: objectID, participant_id: objectID, basis: weeklyWalletBasis, cutoff: timestamp.optional() }).strict()).output(weeklyWalletSettlement),
 };
 export type PoolContract = z.infer<typeof poolContract>;

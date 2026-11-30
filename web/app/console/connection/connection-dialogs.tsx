@@ -1,4 +1,5 @@
 import { glossary } from "@/lib/glossary";
+import { weeklyWalletBlockText } from "@/lib/connection-data";
 import { Button, Callout, ConfirmModal, Field, Input, KV, Modal, Mono, Val } from "@/components/ui";
 import { grantNames, type ConnectionConsole } from "./use-connection-console";
 
@@ -8,6 +9,7 @@ export function ConnectionDialogs({ view }: { view: ConnectionConsole["dialogs"]
     urlConfirm, closeAddressChange, saveConnection, impact, url, time,
     clearConfirm, closeCredentialClear, addOpen, closeAccount, editingName, pending, addName, adopt, setAddName,
   } = view;
+  const preflight = grantView?.wallet_preflight;
   return (
     <>
     <ConfirmModal
@@ -20,6 +22,12 @@ export function ConnectionDialogs({ view }: { view: ConnectionConsole["dialogs"]
       confirmLabel={enablingGrant ? "确认开启" : "确认撤销"}
     >
       <p className="break-all">当前来源 <Mono>{saved?.base_url}</Mono></p>
+      {grantConfirm === "wallet" && enablingGrant && <Callout tone={!preflight || preflight.blocked_reason ? "warn" : "info"}>
+        <div>周额度发放预检{preflight?.checked_at && ` · ${time(preflight.checked_at)}`}</div>
+        {pending === "wallet-preflight" ? "正在检查已保存的连接…"
+          : preflight?.blocked_reason ? weeklyWalletBlockText(preflight.blocked_reason)
+          : preflight ? "已核验运行模式及充值返利设置。" : "暂无本次预检结果。"}
+      </Callout>}
       <p>{grantView?.confirmation_text}</p>
       {!enablingGrant && <p>撤销后停止新写入，已发送的请求须核对。</p>}
       <Field label="本人密码">

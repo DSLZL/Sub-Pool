@@ -18,7 +18,7 @@ func TestBackgroundSevenDaysAfterAPILogout(t *testing.T) {
 	s, db, token := setup(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
 	defer cancel()
-	fixture, event := fakesub2api.NewBrowserSmoke(time.Now())
+	fixture, event := fakesub2api.NewBrowserSmoke(time.Now(), "")
 	if _, err := event(fakesub2api.BrowserEvent{Kind: "reset_weekly_data"}); err != nil {
 		t.Fatal(err)
 	}

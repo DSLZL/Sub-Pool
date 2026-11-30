@@ -67,12 +67,13 @@ type weeklyWalletRef struct {
 }
 
 type weeklyWalletProposal struct {
-	Basis     *string                `json:"basis"`
-	PeriodEnd time.Time              `json:"period_end"`
-	Plan      *weeklyWalletPlan      `json:"plan,omitempty"`
-	Delta     string                 `json:"delta"`
-	Group     *weeklyWalletGroupPlan `json:"group,omitempty"`
-	Issuance  *weeklyIssuancePlan    `json:"issuance,omitempty"`
+	Basis         *string                `json:"basis"`
+	PeriodEnd     time.Time              `json:"period_end"`
+	Plan          *weeklyWalletPlan      `json:"plan,omitempty"`
+	Delta         string                 `json:"delta"`
+	Group         *weeklyWalletGroupPlan `json:"group,omitempty"`
+	Issuance      *weeklyIssuancePlan    `json:"issuance,omitempty"`
+	BlockedReason weeklyIssuanceBlock    `json:"blocked_reason,omitempty"`
 }
 
 type WeeklyWalletRecommendation struct {

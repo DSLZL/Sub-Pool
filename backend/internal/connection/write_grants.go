@@ -41,12 +41,13 @@ type WriteGrantStatus struct {
 }
 
 type WriteGrantView struct {
-	SourceID               *string            `json:"source_id"`
-	ConnectionRevision     string             `json:"connection_revision"`
-	UpstreamWritesDisabled bool               `json:"upstream_writes_disabled"`
-	ConfirmationText       string             `json:"confirmation_text"`
-	ConfirmationSHA256     string             `json:"confirmation_sha256"`
-	Grants                 []WriteGrantStatus `json:"grants"`
+	SourceID               *string              `json:"source_id"`
+	ConnectionRevision     string               `json:"connection_revision"`
+	UpstreamWritesDisabled bool                 `json:"upstream_writes_disabled"`
+	ConfirmationText       string               `json:"confirmation_text"`
+	ConfirmationSHA256     string               `json:"confirmation_sha256"`
+	Grants                 []WriteGrantStatus   `json:"grants"`
+	WalletPreflight        walletWritePreflight `json:"wallet_preflight"`
 }
 
 type WriteGrantUpdate struct {
@@ -127,7 +128,12 @@ func (s *Service) writeGrantView(ctx context.Context, tx pgx.Tx, c storedConfig)
 	for _, capability := range writeCapabilities {
 		out.Grants = append(out.Grants, WriteGrantStatus{Capability: capability, Grant: latest[capability]})
 	}
-	return out, nil
+	policy, err := readMonitoringConfig(ctx, tx, false)
+	if err != nil {
+		return out, err
+	}
+	out.WalletPreflight, err = s.weeklyWalletPreflightView(ctx, tx, c, policy)
+	return out, err
 }
 
 func (s *Service) GetWriteGrants(ctx context.Context, token string) (WriteGrantView, error) {

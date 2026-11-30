@@ -321,6 +321,25 @@ export function useConnectionConsole() {
     setGrantConfirm(capability);
     setGrantPassword("");
     setNotice(null);
+    if (capability !== "wallet" || !saved || !grantView?.source_id ||
+        grantView.grants.some(({ capability, grant }) => capability === "wallet" && grant?.revoked_at === null)) return;
+    const { revision, base_url, source_id } = saved;
+    setWriteGrants(previous => previous && { ...previous, wallet_preflight: undefined });
+    void operate("wallet-preflight", async signal => {
+      const client = createConnectionClient(window.location.origin);
+      const diagnostic = await client.test({ revision, base_url, credential: "" }, { signal });
+      if (!diagnostic.saved || diagnostic.source_id !== source_id || diagnostic.revision !== revision) {
+        throw new Error("unexpected wallet preflight connection");
+      }
+      const grants = await client.writeGrants({}, { signal });
+      if (grants.source_id !== source_id || grants.connection_revision !== revision) {
+        throw new Error("unexpected wallet preflight scope");
+      }
+      return grants.wallet_preflight;
+    }, result => {
+      setWriteGrants(previous => previous && previous.source_id === source_id && previous.connection_revision === revision
+        ? { ...previous, wallet_preflight: result } : previous);
+    }, false);
   };
   const closeGrant = () => {
     setGrantConfirm(null);

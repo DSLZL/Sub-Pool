@@ -81,7 +81,7 @@ export const estimateStates = {
   not_configured: { tone: "unk", label: "未配置", reason: "缺估算设置" },
   invalid_evidence: { tone: "bad", label: "证据无效", reason: "比例或费用有误" },
   insufficient_samples: { tone: "unk", label: "样本不足", reason: "样本不足" },
-  condition_changed: { tone: "warn", label: "条件已变", reason: "条件已变" },
+  condition_changed: { tone: "warn", label: "估算依据失效", reason: "估算的来源或绑定已变化，请重新读取。" },
   evidence_incomplete: { tone: "unk", label: "费用不足", reason: "费用缺项" },
   non_identifying_delta: { tone: "unk", label: "区间待核对", reason: "无有效差值" },
   period_unknown: { tone: "unk", label: "周期未知", reason: "周期未知" },
