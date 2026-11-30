@@ -5,9 +5,16 @@ name: Build and publish
 # - 前端只构建一次。Next standalone 是纯 JS，6 个平台和容器共用同一份产物。
 # - 各操作系统的 runner 只下载打好的包做冒烟测试，不再安装 Go/Bun，也不再编译。
 # - 容器镜像使用 Dockerfile 的 release 目标，直接装入已打好的 Linux 包，不在镜像里重新构建。
-# - Go 缓存的 key 由 go.sum 和全部 .go 文件的哈希组成，并带逐级 restore-keys：
+# - Go 测试分片：internal/connection 一个包就有 243 个串行测试、约 6–7 分钟，
+#   按上次 main 记录的耗时拆到 4 个 runner；backups（约 1.3 分钟）单独一个；其余包和 go vet 一个。
+#   每个 runner 有自己的 PostgreSQL（测试会用整库范围的 advisory lock，不能共用一个库并行）。
+# - 测试结果缓存：main 推送不再加 -count=1，测试结果会写进 GOCACHE；
+#   PR 读取 main 的缓存，未改动的包直接复用结果。只有 v* tag 强制全量重跑。
+#   分片方案按测试名集合缓存，测试名不变时 main 与 PR 的 -run 参数完全一致，结果才能命中。
+# - Go 缓存的 key 由 go.sum 和全部 .go/.sql 文件的哈希组成，并带逐级 restore-keys：
 #   源码一变也能命中上一次的编译缓存，只增量编译改动的包。
 #   缓存只在 main/tag 推送时保存；PR 读取 main 的缓存，不写入，避免互相挤占。
+# - 浏览器测试分两个 job：功能用例并行跑；700 万条数据的性能用例单独一个 runner。
 
 on:
   push:
@@ -29,11 +36,112 @@ env:
   SAVE_CACHE: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
 
 jobs:
-  # ---------------------------------------------------------------- Go：测试
-  go-test:
-    name: Go vet and integration tests
+  # ---------------------------------------------------------------- Go：测试分片方案
+  # 不装 Go，只扫描 *_test.go 的测试名（与 go test -list 结果一致，分片 1 会再核对一次）。
+  go-test-plan:
+    name: Plan Go test shards
     runs-on: ubuntu-26.04
-    timeout-minutes: 25
+    timeout-minutes: 5
+    env:
+      SHARDS: '4'
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      connection-tests: ${{ steps.plan.outputs.connection-tests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: List connection tests
+        id: names
+        run: |
+          mkdir -p "$RUNNER_TEMP/go-shards"
+          python3 - <<'PY'
+          import glob, hashlib, json, os, re
+          pattern = re.compile(r'^func ((?:Test|Fuzz)\w*)\(\w+ \*testing\.[TF]\)|^func (Example\w*)\(\)', re.M)
+          names = set()
+          for path in sorted(glob.glob('backend/internal/connection/*_test.go')):
+              with open(path, encoding='utf-8') as source:
+                  for match in pattern.finditer(source.read()):
+                      name = match.group(1) or match.group(2)
+                      if name != 'TestMain':
+                          names.add(name)
+          names = sorted(names)
+          plan_dir = os.path.join(os.environ['RUNNER_TEMP'], 'go-shards')
+          with open(os.path.join(plan_dir, 'names.json'), 'w') as out:
+              json.dump(names, out)
+          digest = hashlib.sha256(('\n'.join(names) + '\nshards=' + os.environ['SHARDS']).encode()).hexdigest()
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f'digest={digest}\n')
+          print(f'{len(names)} connection tests')
+          PY
+      # 测试名集合不变就沿用同一份分片：main 与 PR 的 -run 参数一致，测试结果缓存才能命中。
+      - name: Restore shard plan
+        id: plan-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/go-shards/plan.json
+          key: go-test-plan-${{ steps.names.outputs.digest }}
+      - name: Restore last recorded test timings
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/go-shards/timings.json
+          key: go-test-timings-${{ github.run_id }}
+          restore-keys: go-test-timings-
+      - name: Assign tests to shards
+        id: plan
+        run: |
+          python3 - <<'PY'
+          import json, os
+          plan_dir, shards = os.path.join(os.environ['RUNNER_TEMP'], 'go-shards'), int(os.environ['SHARDS'])
+          names = json.load(open(os.path.join(plan_dir, 'names.json')))
+          plan_path, timings_path = os.path.join(plan_dir, 'plan.json'), os.path.join(plan_dir, 'timings.json')
+          timings = json.load(open(timings_path)) if os.path.exists(timings_path) else {}
+          plan, source = None, 'cached plan'
+          if os.path.exists(plan_path):
+              saved = json.load(open(plan_path))
+              if len(saved) == shards and sorted(n for shard in saved for n in shard) == names:
+                  plan = saved
+          if plan is None:
+              # 最长处理时间优先（LPT）装箱；没有记录的新测试按中位数估算。
+              known = sorted(timings[n] for n in names if n in timings)
+              default = known[len(known) // 2] if known else 1.0
+              weight = {n: timings.get(n, default) for n in names}
+              bins, load = [[] for _ in range(shards)], [0.0] * shards
+              for name in sorted(names, key=lambda n: (-weight[n], n)):
+                  i = min(range(shards), key=lambda i: (load[i], i))
+                  bins[i].append(name)
+                  load[i] += weight[name]
+              plan = [sorted(b) for b in bins]
+              source = 'recorded timings' if timings else 'no timings yet, equal weights'
+              with open(plan_path, 'w') as out:
+                  json.dump(plan, out)
+          matrix = [{'id': 'other', 'name': 'vet + other packages', 'run': ''},
+                    {'id': 'backups', 'name': 'backups', 'run': ''}]
+          for i, shard in enumerate(plan, 1):
+              if shard:
+                  matrix.append({'id': f'connection-{i}', 'name': f'connection {i}/{shards}', 'run': '^(' + '|'.join(shard) + ')$'})
+              estimate = sum(timings.get(n, 0) for n in shard)
+              print(f'connection {i}/{shards}: {len(shard)} tests, ~{estimate:.0f}s by last timings')
+          print(f'plan source: {source}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('matrix=' + json.dumps(matrix, separators=(',', ':')) + '\n')
+              out.write('connection-tests=' + ' '.join(names) + '\n')
+          PY
+      - name: Save shard plan
+        if: env.SAVE_CACHE == 'true' && steps.plan-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/go-shards/plan.json
+          key: go-test-plan-${{ steps.names.outputs.digest }}
+
+  # ---------------------------------------------------------------- Go：分片测试
+  go-test:
+    name: Go tests (${{ matrix.shard.name }})
+    needs: [go-test-plan]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.go-test-plan.outputs.matrix) }}
     services:
       postgres:
         image: postgres:18-bookworm
@@ -46,6 +154,13 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U sub_pool -d subpool_test_ci"
           --health-interval 5s --health-timeout 5s --health-retries 12
+    defaults:
+      run:
+        shell: bash
+        working-directory: backend
+    env:
+      SHARD: ${{ matrix.shard.id }}
+      SUB_POOL_TEST_DATABASE_URL: postgres://sub_pool:isolated-ci-only@127.0.0.1:5432/subpool_test_ci?sslmode=disable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -56,6 +171,7 @@ jobs:
         run: |
           echo "GOCACHE=$RUNNER_TEMP/go-build" >> "$GITHUB_ENV"
           echo "GOMODCACHE=$RUNNER_TEMP/go-mod" >> "$GITHUB_ENV"
+      # 每个分片各存一份：测试结果缓存在 GOCACHE 里，只存一份会丢掉其他分片的结果。
       - name: Restore Go cache
         id: go-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -63,25 +179,104 @@ jobs:
           path: |
             ${{ runner.temp }}/go-build
             ${{ runner.temp }}/go-mod
-          key: go-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-${{ hashFiles('backend/**/*.go', 'backend/**/*.sql') }}
+          key: go-test-${{ matrix.shard.id }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-${{ hashFiles('backend/**/*.go', 'backend/**/*.sql') }}
           restore-keys: |
-            go-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-
-            go-test-${{ runner.os }}-${{ runner.arch }}-
+            go-test-${{ matrix.shard.id }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-
+            go-test-${{ matrix.shard.id }}-${{ runner.os }}-${{ runner.arch }}-
       - name: Download modules
-        working-directory: backend
         run: go mod download
-      - name: Vet
-        working-directory: backend
-        run: go vet ./...
-      - name: Integration tests
-        working-directory: backend
-        env:
-          SUB_POOL_TEST_DATABASE_URL: postgres://sub_pool:isolated-ci-only@127.0.0.1:5432/subpool_test_ci?sslmode=disable
+      # 一次性测试库，不需要落盘保证；本地实测 connection 包快约 8%。
+      - name: Tune throwaway PostgreSQL
         run: |
-          docker exec "${{ job.services.postgres.id }}" psql -X -U sub_pool -d subpool_test_ci -c "SELECT current_setting('jit') AS jit, pg_jit_available() AS jit_available;"
-          # PR 上允许复用未改动包的测试结果；main 和 tag 强制全量重跑。
-          if [ "$SAVE_CACHE" = "true" ]; then count="-count=1"; else count=""; fi
-          go test -p 1 $count ./...
+          docker exec "${{ job.services.postgres.id }}" psql -X -q -U sub_pool -d subpool_test_ci \
+            -c "ALTER SYSTEM SET fsync = off" -c "ALTER SYSTEM SET synchronous_commit = off" \
+            -c "ALTER SYSTEM SET full_page_writes = off" -c "SELECT pg_reload_conf()"
+          docker exec "${{ job.services.postgres.id }}" psql -X -U sub_pool -d subpool_test_ci \
+            -c "SELECT current_setting('fsync') AS fsync, current_setting('jit') AS jit, pg_jit_available() AS jit_available"
+      - name: Vet
+        if: matrix.shard.id == 'other'
+        run: go vet ./...
+      # 防止测试名扫描漏掉测试：编译出的测试必须全部出现在分片方案里。
+      - name: Check shard coverage
+        if: matrix.shard.id == 'connection-1'
+        env:
+          PLANNED: ${{ needs.go-test-plan.outputs.connection-tests }}
+        run: |
+          go test -list '.*' ./internal/connection | grep -E '^(Test|Fuzz|Example)' | sort > "$RUNNER_TEMP/compiled.txt"
+          tr ' ' '\n' <<< "$PLANNED" | sort > "$RUNNER_TEMP/planned.txt"
+          missing="$(comm -23 "$RUNNER_TEMP/compiled.txt" "$RUNNER_TEMP/planned.txt")"
+          if [ -n "$missing" ]; then
+            echo "::error::Tests not assigned to any shard: $(echo $missing)"
+            exit 1
+          fi
+          echo "$(wc -l < "$RUNNER_TEMP/compiled.txt") compiled tests are all assigned"
+      - name: Write test reporter
+        working-directory: .
+        run: |
+          cat > "$RUNNER_TEMP/go-test-report.py" <<'PY'
+          # 读 go test -json：逐个打印顶层测试结果，失败时打印该测试完整输出，最后列出最慢的测试并写出耗时。
+          import json, sys
+          timings_path = sys.argv[1]
+          buffered, timings, failed = {}, {}, []
+          for raw in sys.stdin:
+              try:
+                  event = json.loads(raw)
+              except ValueError:
+                  sys.stdout.write(raw)
+                  continue
+              action, package, test = event.get('Action'), event.get('Package') or event.get('ImportPath') or '', event.get('Test')
+              output = event.get('Output') or ''
+              short = package.removeprefix('sub-pool/backend/')
+              if action == 'build-output':
+                  sys.stdout.write(output)
+              elif action == 'output' and test:
+                  buffered.setdefault((package, test.split('/')[0]), []).append(output)
+              elif action == 'output':
+                  if output.strip() not in ('PASS', 'FAIL') and not output.startswith(('=== ', '--- ')):
+                      sys.stdout.write(output)
+              elif test and '/' not in test and action in ('pass', 'fail', 'skip'):
+                  elapsed = event.get('Elapsed') or 0
+                  timings[f'{short} {test}'] = elapsed
+                  lines = buffered.pop((package, test), [])
+                  label = {'pass': 'ok  ', 'fail': 'FAIL', 'skip': 'skip'}[action]
+                  print(f'{label} {short} {test} ({elapsed:.1f}s)', flush=True)
+                  if action == 'fail':
+                      failed.append(f'{short} {test}')
+                      print(f'::group::{short} {test} output')
+                      sys.stdout.write(''.join(lines))
+                      print('::endgroup::', flush=True)
+          slowest = sorted(timings.items(), key=lambda item: -item[1])[:10]
+          print('slowest tests:')
+          for name, elapsed in slowest:
+              print(f'  {elapsed:7.1f}s {name}')
+          if failed:
+              print('failed tests:\n  ' + '\n  '.join(failed))
+          with open(timings_path, 'w') as out:
+              json.dump(timings, out)
+          PY
+      - name: Integration tests
+        env:
+          RUN: ${{ matrix.shard.run }}
+        run: |
+          # PR 和 main 复用未改动包的测试结果；只有 v* tag 强制全量重跑。
+          count=()
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then count=(-count=1); fi
+          if [ "$SHARD" = other ]; then
+            mapfile -t packages < <(go list ./... | grep -vE '/internal/(connection|backups)$')
+            go test -p 1 "${count[@]}" -json "${packages[@]}" | python3 -u "$RUNNER_TEMP/go-test-report.py" "$RUNNER_TEMP/timings-$SHARD.json"
+          elif [ "$SHARD" = backups ]; then
+            go test -p 1 "${count[@]}" -json ./internal/backups | python3 -u "$RUNNER_TEMP/go-test-report.py" "$RUNNER_TEMP/timings-$SHARD.json"
+          else
+            go test -p 1 "${count[@]}" -json -run "$RUN" ./internal/connection | python3 -u "$RUNNER_TEMP/go-test-report.py" "$RUNNER_TEMP/timings-$SHARD.json"
+          fi
+      - name: Upload test timings
+        if: always() && env.SAVE_CACHE == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-test-timings-${{ matrix.shard.id }}
+          path: ${{ runner.temp }}/timings-${{ matrix.shard.id }}.json
+          if-no-files-found: ignore
+          retention-days: 1
       - name: Save Go cache
         if: always() && env.SAVE_CACHE == 'true' && steps.go-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -90,6 +285,43 @@ jobs:
             ${{ runner.temp }}/go-build
             ${{ runner.temp }}/go-mod
           key: ${{ steps.go-cache.outputs.cache-primary-key }}
+
+  # ---------------------------------------------------------------- Go：记录本次耗时，供下次重新分片
+  go-test-timings:
+    name: Record Go test timings
+    needs: [go-test]
+    # 只在全部分片成功时记录，避免用不完整的耗时重新分片。
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: go-test-timings-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/timings-in
+      - name: Merge connection timings
+        id: merge
+        run: |
+          mkdir -p "$RUNNER_TEMP/go-shards"
+          python3 - <<'PY'
+          import glob, json, os
+          merged = {}
+          for path in glob.glob(os.path.join(os.environ['RUNNER_TEMP'], 'timings-in', 'timings-*.json')):
+              for key, elapsed in json.load(open(path)).items():
+                  package, _, test = key.partition(' ')
+                  if package == 'internal/connection':
+                      merged[test] = elapsed
+          json.dump(merged, open(os.path.join(os.environ['RUNNER_TEMP'], 'go-shards', 'timings.json'), 'w'))
+          print(f'{len(merged)} connection test timings, {sum(merged.values()):.0f}s in total')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f'count={len(merged)}\n')
+          PY
+      - if: steps.merge.outputs.count != '0'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/go-shards/timings.json
+          key: go-test-timings-${{ github.run_id }}
 
   # ---------------------------------------------------------------- Go：交叉编译 6 个平台
   go-build:
@@ -227,11 +459,19 @@ jobs:
           key: ${{ steps.next-cache.outputs.cache-primary-key }}
 
   # ---------------------------------------------------------------- 浏览器端到端
+  # 每个用例在 beforeEach 里自建数据库、随机端口和临时目录，互不共享，可以按用例并行。
+  # functional：其余用例 3 个 worker 并行；performance：700 万条用量的预算用例单独跑。
   e2e:
-    name: Browser end-to-end tests
+    name: ${{ matrix.name }}
     needs: [web-build]
     runs-on: ubuntu-26.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { suite: functional, name: Browser end-to-end tests, workers: '3', grep: '', grep-invert: 'production fixture size', performance: '' }
+          - { suite: performance, name: Browser performance budget, workers: '1', grep: 'production fixture size', grep-invert: '', performance: '1' }
     services:
       postgres:
         image: postgres:18-bookworm
@@ -254,16 +494,31 @@ jobs:
         run: |
           echo "GOCACHE=$RUNNER_TEMP/go-build" >> "$GITHUB_ENV"
           echo "GOMODCACHE=$RUNNER_TEMP/go-mod" >> "$GITHUB_ENV"
-      # 只读复用 go-build 的缓存：e2e 自己编译 sub-pool 和 fakesub2api 时基本全部命中
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # 只读复用 go-test 分片的缓存，不用 go-build 的：go-build 带 -trimpath，
+      # 编译参数不同，e2e 里普通的 go build 一个包都命中不了。
+      # other 分片编过 cmd/sub-pool、cmd/fakesub2api 依赖的全部普通包。
+      - name: Restore Go cache (packages)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/go-build
             ${{ runner.temp }}/go-mod
-          key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-${{ hashFiles('backend/**/*.go', 'backend/**/*.sql') }}
+          key: go-test-other-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-${{ hashFiles('backend/**/*.go', 'backend/**/*.sql') }}
           restore-keys: |
-            go-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-
-            go-build-${{ runner.os }}-${{ runner.arch }}-
+            go-test-other-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-
+            go-test-other-${{ runner.os }}-${{ runner.arch }}-
+      # 性能用例用 go test 运行 TestSeedBrowserRecordedUsage 造数，需要 connection 的测试编译结果。
+      - name: Restore Go cache (connection tests)
+        if: matrix.suite == 'performance'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/go-build
+            ${{ runner.temp }}/go-mod
+          key: go-test-connection-1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-${{ hashFiles('backend/**/*.go', 'backend/**/*.sql') }}
+          restore-keys: |
+            go-test-connection-1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-
+            go-test-connection-1-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '26'
@@ -287,13 +542,25 @@ jobs:
         run: |
           mkdir -p web/.next
           tar -C web/.next -xzf web-build.tar.gz
+      - name: Tune throwaway PostgreSQL
+        run: |
+          docker exec "${{ job.services.postgres.id }}" psql -X -q -U sub_pool -d subpool_test_ci \
+            -c "ALTER SYSTEM SET fsync = off" -c "ALTER SYSTEM SET synchronous_commit = off" \
+            -c "ALTER SYSTEM SET full_page_writes = off" -c "SELECT pg_reload_conf()"
       - name: Run Playwright
+        shell: bash
         env:
           SUB_POOL_E2E_DATABASE_URL: postgres://sub_pool:isolated-ci-only@127.0.0.1:5432/subpool_test_ci?sslmode=disable
-          SUB_POOL_E2E_PERFORMANCE: '1'
+          SUB_POOL_E2E_PERFORMANCE: ${{ matrix.performance }}
+          WORKERS: ${{ matrix.workers }}
+          GREP: ${{ matrix.grep }}
+          GREP_INVERT: ${{ matrix.grep-invert }}
         run: |
           node node_modules/@playwright/test/cli.js install --with-deps --only-shell chromium
-          bun run test:e2e
+          args=(--config e2e/playwright.config.ts --fully-parallel --workers "$WORKERS")
+          if [ -n "$GREP" ]; then args+=(--grep "$GREP"); fi
+          if [ -n "$GREP_INVERT" ]; then args+=(--grep-invert "$GREP_INVERT"); fi
+          node node_modules/@playwright/test/cli.js test "${args[@]}"
 
   # ---------------------------------------------------------------- 打包 6 个平台
   package:
