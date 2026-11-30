@@ -1,0 +1,92 @@
+name: Hosted performance baseline
+
+on:
+  push:
+    branches: ['validation/hosted-performance-20261130']
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    name: Full fixture performance
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUNDLE: .github/validation/hosted-baseline
+      NEXT_TELEMETRY_DISABLED: '1'
+      SUB_POOL_TEST_DATABASE_URL: postgres://sub_pool:isolated-ci-only@127.0.0.1:5432/subpool_test_hosted?sslmode=disable
+      SUB_POOL_E2E_DATABASE_URL: postgres://sub_pool:isolated-ci-only@127.0.0.1:5432/subpool_test_hosted?sslmode=disable
+    services:
+      postgres:
+        image: postgres:18-bookworm
+        env:
+          POSTGRES_DB: subpool_test_hosted
+          POSTGRES_USER: sub_pool
+          POSTGRES_PASSWORD: isolated-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sub_pool -d subpool_test_hosted"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: backend/go.mod
+          cache: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.4'
+      - name: Record source and runner
+        run: |
+          printf 'run=%s attempt=%s sha=%s runner=%s arch=%s image=%s\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$RUNNER_NAME" "$RUNNER_ARCH" "${ImageVersion:-unknown}"
+          git log -3 --format='%H %s'
+          go version
+          node --version
+          bun --version
+          df -h "$RUNNER_TEMP"
+          psql -X -v ON_ERROR_STOP=1 --dbname "$SUB_POOL_TEST_DATABASE_URL" \
+            -c "SELECT version(), current_setting('jit') AS jit, pg_jit_available() AS jit_available, current_setting('fsync') AS fsync"
+      - name: Prepare Go probes
+        id: go-overlay
+        run: python3 "$BUNDLE/make-overlay.py" go > "$RUNNER_TEMP/perf-go-overlay.json"
+      - name: Measure first 50000-fact day
+        if: ${{ !cancelled() && steps.go-overlay.outcome == 'success' }}
+        run: >-
+          go -C backend test -count=1 -json -timeout=15m -vet=off
+          -overlay "$RUNNER_TEMP/perf-go-overlay.json" ./internal/connection -run '^TestP125FiveHundredProbe$'
+      - name: Measure background cycle and wallet database time
+        if: ${{ !cancelled() && steps.go-overlay.outcome == 'success' }}
+        run: >-
+          go -C backend test -count=1 -json -timeout=15m -vet=off
+          -overlay "$RUNNER_TEMP/perf-go-overlay.json" ./internal/connection -run '^TestR456WarmCycle$'
+      - name: Build frontend and install Chromium
+        id: browser-setup
+        if: ${{ !cancelled() && steps.go-overlay.outcome == 'success' }}
+        run: |
+          bun install --frozen-lockfile --linker hoisted
+          bun run --cwd web build
+          node node_modules/@playwright/test/cli.js install --with-deps --only-shell chromium
+      - name: Measure recorded usage and overview budgets
+        if: ${{ !cancelled() && steps.browser-setup.outcome == 'success' }}
+        env:
+          SUB_POOL_E2E_PERFORMANCE: '1'
+        run: >-
+          bun run test:e2e --grep 'production fixture size|setup, usage, attribution, wallets, access and console navigation'
+      - name: Measure twenty-account estimates page
+        if: ${{ !cancelled() && steps.browser-setup.outcome == 'success' }}
+        run: |
+          python3 "$BUNDLE/make-overlay.py" capacity > "$RUNNER_TEMP/perf-capacity-overlay.json"
+          GOFLAGS="-overlay=$RUNNER_TEMP/perf-capacity-overlay.json" \
+            node node_modules/@playwright/test/cli.js test --config "$BUNDLE/capacity.playwright.config.ts"
