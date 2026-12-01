@@ -70,6 +70,7 @@ RUN cd /out && rm -rf $FRONTEND_PRUNE && test -f web/server.js
 # ---------------------------------------------------------------- Node 运行时
 # 只取 node 可执行文件（不带 npm、corepack、yarn、头文件），strip 掉调试符号。
 # node 额外依赖 libatomic.so.1，distroless/cc 不带，按当前架构的真实路径一起复制。
+FROM ${RUNTIME_IMAGE} AS runtime-os
 FROM ${NODE_IMAGE} AS node-runtime
 RUN apt-get update && apt-get install -y --no-install-recommends binutils \
     && rm -rf /var/lib/apt/lists/* \
@@ -81,11 +82,41 @@ RUN apt-get update && apt-get install -y --no-install-recommends binutils \
     && cp "$lib" "/out$(dirname "$lib")/libatomic.so.1" \
     && /out/usr/local/bin/node -e "process.exit(0)"
 
+# 容器升级可能沿用旧镜像的 USER node。为 UID/GID 1000 保留这个名称。
+COPY --from=runtime-os /etc/passwd /etc/group /tmp/runtime-etc/
+RUN mkdir -p /out/etc \
+    && awk -F: '$1 != "node" { print } END { print "node:x:1000:1000:Node.js:/tmp:/sbin/nologin" }' /tmp/runtime-etc/passwd > /out/etc/passwd \
+    && awk -F: '$1 != "node" { print } END { print "node:x:1000:" }' /tmp/runtime-etc/group > /out/etc/group
+
+# 兼容升级时保留的旧 Node 镜像入口。
+COPY --chmod=0755 <<'ENTRYPOINT' /out/usr/local/bin/docker-entrypoint.sh
+#!/usr/local/bin/node
+const { accessSync, constants, statSync } = require("node:fs");
+const { delimiter, resolve } = require("node:path");
+const args = process.argv.slice(2);
+const [command] = args;
+
+if (command && !command.startsWith("-")) {
+  const candidates = command.includes("/")
+    ? [resolve(command)]
+    : (process.env.PATH ?? "").split(delimiter).map(directory => resolve(directory, command));
+  for (const executable of candidates) {
+    try {
+      if (!statSync(executable).isFile()) continue;
+      accessSync(executable, constants.X_OK);
+    } catch {
+      continue;
+    }
+    process.execve(executable, args);
+  }
+}
+process.execve(process.execPath, ["node", ...args]);
+ENTRYPOINT
+
 # ---------------------------------------------------------------- 共用运行环境
-FROM ${RUNTIME_IMAGE} AS runtime-base
+FROM runtime-os AS runtime-base
 COPY --from=node-runtime /out/ /
 WORKDIR /app
-# distroless 没有 /etc/passwd 里的 node 用户；沿用原来 node 用户的 UID/GID 1000，已有数据卷的属主不变。
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 SUB_POOL_HOST=0.0.0.0 SUB_POOL_PORT=3000 HOME=/tmp
 EXPOSE 3000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=5 \

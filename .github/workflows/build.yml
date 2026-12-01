@@ -795,6 +795,8 @@ jobs:
           IMAGE_TAG: ci-${{ matrix.arch }}
         shell: bash
         run: |
+          docker run --rm --user node --entrypoint docker-entrypoint.sh "${SUB_POOL_IMAGE}:${IMAGE_TAG}" node \
+            -e 'require("node:assert/strict").deepEqual([process.getuid(), process.getgid()], [1000, 1000])'
           docker compose up -d --no-build --wait --wait-timeout 120
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict';
