@@ -42,6 +42,7 @@ export function PoolsDialogs({ view }: { view: PoolsConsole["dialogs"] }) {
         <div className="space-y-3">
           {poolForm && <>
             <Field label="池名称"><Input disabled={pending || blocked || stale} value={poolForm.name} onChange={e => setPoolForm({ ...poolForm, name: e.target.value })} /></Field>
+            {!editPool && <p className="text-sm text-muted">新池默认校准钱包余额，到期时自动回收超出应保留额度的余额。</p>}
             <Card title={uiCopy.account} desc="一账号一池。">
               <div className="space-y-3">
                 {editAccounts.map(account => <Checkbox key={account.id} label={`${account.name} · ${account.upstream_id}`} checked={poolForm.accountIDs.includes(account.id)} disabled={pending || blocked || stale}

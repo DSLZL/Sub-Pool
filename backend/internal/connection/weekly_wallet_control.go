@@ -20,6 +20,7 @@ type weeklyWalletControl struct {
 	Revision           string            `json:"revision"`
 	Enabled            bool              `json:"enabled"`
 	AutoAllocate       bool              `json:"auto_allocate"`
+	CalibrateBalance   bool              `json:"calibrate_balance,omitempty"`
 	AccountID          string            `json:"account_id"`
 	SourceID           string            `json:"source_id"`
 	ConnectionRevision string            `json:"connection_revision"`
@@ -45,6 +46,7 @@ type WeeklyWalletStatus struct {
 	Revision          string              `json:"revision"`
 	Enabled           bool                `json:"enabled"`
 	AutoAllocate      bool                `json:"auto_allocate"`
+	CalibrateBalance  bool                `json:"calibrate_balance"`
 	State             string              `json:"state"`
 	Entries           []weeklyWalletEntry `json:"entries"`
 	Groups            []weeklyWalletEntry `json:"groups,omitempty"`
@@ -58,6 +60,7 @@ type WeeklyWalletInput struct {
 	Revision          string             `json:"revision"`
 	Enabled           bool               `json:"enabled"`
 	AutoAllocate      bool               `json:"auto_allocate"`
+	CalibrateBalance  *bool              `json:"calibrate_balance,omitempty"`
 	FirstWeekCapacity *map[string]string `json:"first_week_capacity,omitempty"`
 }
 
@@ -67,13 +70,14 @@ type weeklyWalletRef struct {
 }
 
 type weeklyWalletProposal struct {
-	Basis         *string                `json:"basis"`
-	PeriodEnd     time.Time              `json:"period_end"`
-	Plan          *weeklyWalletPlan      `json:"plan,omitempty"`
-	Delta         string                 `json:"delta"`
-	Group         *weeklyWalletGroupPlan `json:"group,omitempty"`
-	Issuance      *weeklyIssuancePlan    `json:"issuance,omitempty"`
-	BlockedReason weeklyIssuanceBlock    `json:"blocked_reason,omitempty"`
+	Basis               *string                `json:"basis"`
+	PeriodEnd           time.Time              `json:"period_end"`
+	Plan                *weeklyWalletPlan      `json:"plan,omitempty"`
+	Delta               string                 `json:"delta"`
+	Group               *weeklyWalletGroupPlan `json:"group,omitempty"`
+	Issuance            *weeklyIssuancePlan    `json:"issuance,omitempty"`
+	BlockedReason       weeklyIssuanceBlock    `json:"blocked_reason,omitempty"`
+	ReclaimConfirmation string                 `json:"reclaim_confirmation,omitempty"`
 }
 
 type WeeklyWalletRecommendation struct {
@@ -88,10 +92,11 @@ type WeeklyWalletRecommendation struct {
 }
 
 type WeeklyWalletApplyInput struct {
-	PoolID        string     `json:"pool_id"`
-	ParticipantID string     `json:"participant_id"`
-	Basis         string     `json:"basis"`
-	Cutoff        *time.Time `json:"cutoff,omitempty"`
+	PoolID              string     `json:"pool_id"`
+	ParticipantID       string     `json:"participant_id"`
+	Basis               string     `json:"basis"`
+	Cutoff              *time.Time `json:"cutoff,omitempty"`
+	ReclaimConfirmation string     `json:"reclaim_confirmation,omitempty"`
 }
 
 func (s *Service) ApplyWeeklyWallet(ctx context.Context, token string, input WeeklyWalletApplyInput) (weeklyWalletEntry, error) {
@@ -101,7 +106,7 @@ func (s *Service) ApplyWeeklyWallet(ctx context.Context, token string, input Wee
 	if _, err := hex.DecodeString(input.Basis); err != nil {
 		return weeklyWalletEntry{}, auth.ErrInput
 	}
-	return s.applyWeeklyWallet(ctx, input.PoolID, input.ParticipantID, &weeklyWalletManual{token: token, basis: input.Basis, cutoff: input.Cutoff})
+	return s.applyWeeklyWallet(ctx, input.PoolID, input.ParticipantID, &weeklyWalletManual{token: token, basis: input.Basis, cutoff: input.Cutoff, reclaimConfirmation: input.ReclaimConfirmation})
 }
 
 func (s *Service) readWeeklyWalletPool(ctx context.Context, tx pgx.Tx, c storedConfig, id string) (weeklyWalletPool, error) {
@@ -142,8 +147,12 @@ func (s *Service) readWeeklyWalletPool(ctx context.Context, tx pgx.Tx, c storedC
 	return out, nil
 }
 
+func (control weeklyWalletControl) active() bool {
+	return control.Enabled || control.AutoAllocate || control.CalibrateBalance
+}
+
 func (p weeklyWalletPool) current(c storedConfig) bool {
-	return p.Eligible && (p.Control.Enabled || p.Control.AutoAllocate) && p.Control.AccountID == strings.Join(p.AccountIDs, ",") && c.SourceID != nil &&
+	return p.Eligible && p.Control.active() && p.Control.AccountID == strings.Join(p.AccountIDs, ",") && c.SourceID != nil &&
 		p.Control.SourceID == *c.SourceID && (p.Control.SourceContinuity || p.legacyContractCurrent && p.Control.ConnectionRevision == c.Revision)
 }
 
@@ -155,20 +164,20 @@ func retainWeeklyWalletControls(ctx context.Context, tx pgx.Tx, c storedConfig) 
 	  AND pc.source_id=$1 AND pc.connection_revision=$2::text::bigint
 	  AND p.weekly_wallet->>'source_id'=$1 AND p.weekly_wallet->>'connection_revision'=$2
 	  AND NOT (p.weekly_wallet @> '{"source_continuity":true}')
-	  AND (p.weekly_wallet @> '{"enabled":true}' OR p.weekly_wallet @> '{"auto_allocate":true}')`, c.SourceID, c.Revision)
+	  AND (p.weekly_wallet @> '{"enabled":true}' OR p.weekly_wallet @> '{"auto_allocate":true}' OR p.weekly_wallet @> '{"calibrate_balance":true}')`, c.SourceID, c.Revision)
 	return err
 }
 
 func (s *Service) weeklyWalletStatus(ctx context.Context, tx pgx.Tx, c storedConfig, p weeklyWalletPool) (WeeklyWalletStatus, error) {
 	out := WeeklyWalletStatus{
 		PoolID: p.ID, PoolRevision: p.Revision, Revision: p.Control.Revision, Enabled: p.Control.Enabled,
-		AutoAllocate: p.Control.AutoAllocate, State: "unavailable", Entries: []weeklyWalletEntry{},
+		AutoAllocate: p.Control.AutoAllocate, CalibrateBalance: p.Control.CalibrateBalance, State: "unavailable", Entries: []weeklyWalletEntry{},
 		FirstWeekCapacity: p.Control.FirstWeekCapacity,
 	}
 	if p.Eligible {
 		out.State = "disabled"
 	}
-	if p.Control.Enabled || p.Control.AutoAllocate {
+	if p.Control.active() {
 		out.State = "paused"
 		if p.current(c) {
 			_, err := s.auth.AuthorizeBackgroundAdmin(ctx, tx, p.Control.ActorID, p.Control.ActorRevision)
@@ -220,12 +229,14 @@ func (s *Service) weeklyWalletControl(ctx context.Context, token string, input W
 		return WeeklyWalletStatus{}, err
 	}
 	if save {
-		active := input.Enabled || input.AutoAllocate
-		if input.PoolRevision != p.Revision || input.Revision != p.Control.Revision || active && !p.Eligible {
-			return WeeklyWalletStatus{}, auth.ErrConflict
-		}
 		next := p.Control
 		next.Enabled, next.AutoAllocate = input.Enabled, input.AutoAllocate
+		if input.CalibrateBalance != nil {
+			next.CalibrateBalance = *input.CalibrateBalance
+		}
+		if input.PoolRevision != p.Revision || input.Revision != p.Control.Revision || next.active() && !p.Eligible {
+			return WeeklyWalletStatus{}, auth.ErrConflict
+		}
 		if input.FirstWeekCapacity != nil {
 			next.FirstWeekCapacity = make(map[string]string, len(*input.FirstWeekCapacity))
 			for account, capacity := range *input.FirstWeekCapacity {
@@ -242,7 +253,7 @@ func (s *Service) weeklyWalletControl(ctx context.Context, token string, input W
 				next.FirstWeekCapacity[account] = usageDecimal(n)
 			}
 		}
-		if active {
+		if next.active() {
 			next.AccountID, next.SourceID, next.ConnectionRevision = strings.Join(p.AccountIDs, ","), *c.SourceID, c.Revision
 			next.SourceContinuity = true
 			next.ActorID, next.ActorRevision = actor.ID, actor.Revision
@@ -311,6 +322,7 @@ type weeklyWalletEntry struct {
 	Issuance       *weeklyIssuancePlan    `json:"issuance,omitempty"`
 	basis          string
 	issuanceRecord weeklyIssuanceRecord
+	calibration    *weeklyCalibration
 }
 
 func (entry weeklyWalletEntry) MarshalJSON() ([]byte, error) {

@@ -16,10 +16,13 @@ import (
 )
 
 type nativeWalletAdjustment struct {
-	BalanceBefore  *string `json:"balance_before"`
-	BalanceAfter   *string `json:"balance_after"`
-	LedgerID       string  `json:"ledger_id,omitempty"`
-	WeeklyIssuance bool    `json:"weekly_issuance,omitempty"`
+	BalanceBefore        *string `json:"balance_before"`
+	BalanceAfter         *string `json:"balance_after"`
+	LedgerID             string  `json:"ledger_id,omitempty"`
+	WeeklyIssuance       bool    `json:"weekly_issuance,omitempty"`
+	WeeklyTarget         string  `json:"weekly_target,omitempty"`
+	WeeklyReclaim        string  `json:"weekly_reclaim,omitempty"`
+	WeeklyAvailableAfter *string `json:"weekly_available_after,omitempty"`
 }
 
 var nativeDeltaPattern = regexp.MustCompile(`^-?(0|[1-9][0-9]{0,11})(\.[0-9]{1,8})?$`)
@@ -118,9 +121,13 @@ func (s *Service) observeNativeWalletApplication(ctx context.Context, c storedCo
 	if check.State != "available" || !found {
 		return
 	}
-	after := s.nativeWalletBalance(ctx, c, kind, secret, user)
+	after, frozen := s.nativeWalletFields(ctx, c, kind, secret, user)
 	if after != nil || out.Details.NativeAdjustment.WeeklyIssuance {
 		out.Details.NativeAdjustment.LedgerID, out.Details.NativeAdjustment.BalanceAfter = id, after
+		if out.Details.NativeAdjustment.WeeklyTarget != "" && after != nil && frozen != nil {
+			available := usageDecimal(new(big.Rat).Sub(weeklyWalletAmount(*after), weeklyWalletAmount(*frozen)))
+			out.Details.NativeAdjustment.WeeklyAvailableAfter = &available
+		}
 		out.State, out.DispatchState, out.Reason = "applied", "confirmed", "NATIVE_WALLET_ADJUSTED"
 	}
 }

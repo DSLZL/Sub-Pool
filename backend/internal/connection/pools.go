@@ -277,6 +277,21 @@ func (s *Service) SavePool(ctx context.Context, token string, input PoolUpdate) 
 	if err != nil {
 		return PoolContract{}, accountFailure(err)
 	}
+	if creating {
+		ids := make([]string, 0, len(accounts))
+		for _, account := range accounts {
+			ids = append(ids, account.ID)
+		}
+		slices.Sort(ids)
+		control := weeklyWalletControl{
+			Revision: "1", CalibrateBalance: true, AccountID: strings.Join(ids, ","),
+			SourceID: input.SourceID, ConnectionRevision: c.Revision, SourceContinuity: true,
+			ActorID: actor.ID, ActorRevision: actor.Revision,
+		}
+		if _, err = tx.Exec(ctx, `UPDATE pools SET weekly_wallet=$2 WHERE id=$1`, input.ID, control); err != nil {
+			return PoolContract{}, err
+		}
+	}
 	result, err := readPoolContract(ctx, tx, id, c, auth.Access{AllData: true})
 	if err == nil {
 		err = s.finish(ctx, tx, token, true)

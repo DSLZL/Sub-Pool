@@ -92,14 +92,16 @@ func (s *Service) readSavedWeeklyWalletRecommendation(ctx context.Context, tx pg
 			return out, nil
 		}
 		proposal.Basis, proposal.BlockedReason = nil, ""
-		if proposal.Issuance.Amount != "0" {
-			proposal.BlockedReason, err = s.weeklyWalletFundedBlocker(ctx, tx, env, saved.Basis.WalletGrant, now)
+		funded := proposal.Issuance.Amount != "0" || saved.Basis.Calibration != nil
+		if funded {
+			credit := weeklyWalletAmount(proposal.Issuance.nativeDelta()).Sign() > 0
+			proposal.BlockedReason, err = s.weeklyWalletFundedBlocker(ctx, tx, env, saved.Basis.WalletGrant, now, credit)
 			if err != nil {
 				return out, err
 			}
 		}
 		if proposal.BlockedReason == "" && (connectionRevision != env.config.Revision ||
-			proposal.Issuance.Amount == "0" && saved.Basis.WalletGrant != "") {
+			!funded && saved.Basis.WalletGrant != "") {
 			proposal.BlockedReason = "BASIS_CHANGED"
 		}
 		if proposal.BlockedReason == "" && len(saved.Basis.Authority) == 0 {
@@ -115,6 +117,13 @@ func (s *Service) readSavedWeeklyWalletRecommendation(ctx context.Context, tx pg
 				return out, err
 			}
 			proposal.Basis = &basis
+			if reclaim := proposal.Issuance.Reclaim; reclaim != nil && reclaim.Amount != "0" {
+				expires := generated.Add(time.Duration(env.policy.StaleAfterSeconds) * time.Second)
+				proposal.ReclaimConfirmation, err = s.sealWeeklyReclaim(env.member.Binding.SourceID, basis, reclaim.Amount, saved.LastIssuance, expires)
+				if err != nil {
+					return out, err
+				}
+			}
 		}
 	}
 	saved.Result.GeneratedAt, saved.Result.Queued = out.GeneratedAt, out.Queued
@@ -122,7 +131,16 @@ func (s *Service) readSavedWeeklyWalletRecommendation(ctx context.Context, tx pg
 	return saved.Result, nil
 }
 
-func (s *Service) weeklyWalletFundedBlocker(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, savedGrant string, now time.Time) (weeklyIssuanceBlock, error) {
+func weeklyWalletCreditOnlyBlock(reason weeklyIssuanceBlock) bool {
+	switch reason {
+	case "AFFILIATE_REBATE_ACTIVE", "AFFILIATE_SETTINGS_UNVERIFIED", "SETTINGS_UNREADABLE":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) weeklyWalletFundedBlocker(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, savedGrant string, now time.Time, credit bool) (weeklyIssuanceBlock, error) {
 	grant, reason, err := s.writeGrant(ctx, tx, env.config, writeWallet, false)
 	if err != nil || reason != "" {
 		return weeklyIssuanceBlock(reason), err
@@ -131,7 +149,7 @@ func (s *Service) weeklyWalletFundedBlocker(ctx context.Context, tx pgx.Tx, env 
 	if err != nil {
 		return "", err
 	}
-	if preflight.BlockedReason != nil {
+	if preflight.BlockedReason != nil && (credit || !weeklyWalletCreditOnlyBlock(*preflight.BlockedReason)) {
 		return *preflight.BlockedReason, nil
 	}
 	if grant != savedGrant {
@@ -151,12 +169,19 @@ func (s *Service) weeklyWalletFundedBlocker(ctx context.Context, tx pgx.Tx, env 
 }
 
 func weeklyWalletProposalCurrent(ctx context.Context, tx pgx.Tx, now time.Time, proposal *weeklyWalletProposal, proof []weeklyIssuanceAuthority) (bool, error) {
-	if proposal.Issuance == nil || now.After(proposal.PeriodEnd) {
+	if proposal.Issuance == nil || len(proposal.Issuance.Contributions) != 0 && now.After(proposal.PeriodEnd) {
 		return false, nil
 	}
 	for _, item := range proposal.Issuance.Contributions {
 		if now.Before(item.Start) || !now.Before(item.End) {
 			return false, nil
+		}
+	}
+	if proposal.Issuance.Reclaim != nil {
+		for _, cycle := range proposal.Issuance.Reclaim.Cycles {
+			if now.Before(cycle.Start) || !now.Before(cycle.End) {
+				return false, nil
+			}
 		}
 	}
 	// A proposal can be shown without the write grant. The caller only binds a

@@ -137,8 +137,10 @@ func TestBackgroundSevenDaysAfterAPILogout(t *testing.T) {
 	}, nil)
 	var control WeeklyWalletStatus
 	post("/pools/weekly-wallet", map[string]string{"id": pool.PoolID}, &control)
+	calibrateBalance := false
 	post("/pools/weekly-wallet/configure", WeeklyWalletInput{
 		ID: pool.PoolID, PoolRevision: pool.Revision, Revision: control.Revision, AutoAllocate: true,
+		CalibrateBalance: &calibrateBalance,
 	}, &control)
 	if control.State != "enabled" {
 		t.Fatalf("automatic issuance not enabled: %+v", control)

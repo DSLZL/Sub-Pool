@@ -78,12 +78,14 @@ func (h *PoolsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		names = []string{"id"}
 	case "/api/v1/pools/weekly-wallet/configure":
 		names = []string{"id", "pool_revision", "revision", "enabled", "auto_allocate"}
-		optional = []string{"first_week_capacity"}
+		optional = []string{"first_week_capacity", "calibrate_balance"}
+	case "/api/v1/pools/weekly-wallet/calibration-preview":
+		names = []string{"id", "after", "limit"}
 	case "/api/v1/pools/weekly-wallet/recommendation", "/api/v1/pools/weekly-wallet/recommendation/recalculate":
 		names = []string{"id"}
 	case "/api/v1/pools/weekly-wallet/apply":
 		names = []string{"pool_id", "participant_id", "basis"}
-		optional = []string{"cutoff"}
+		optional = []string{"cutoff", "reclaim_confirmation"}
 	default:
 		h.Boundary.HandleJSON(w, r, r.Method, nil, func(context.Context, string, map[string]json.RawMessage) (any, error) { return nil, auth.ErrNotFound })
 		return
@@ -108,19 +110,21 @@ func (h *PoolsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/pools/weekly-wallet":
 			return h.Service.GetWeeklyWallet(ctx, token, input.ID)
+		case "/api/v1/pools/weekly-wallet/calibration-preview":
+			return h.Service.PreviewWeeklyWalletCalibration(ctx, token, input.ID, input.After, input.Limit)
 		case "/api/v1/pools/weekly-wallet/recommendation":
 			return h.Service.GetWeeklyWalletRecommendation(ctx, token, input.ID)
 		case "/api/v1/pools/weekly-wallet/recommendation/recalculate":
 			return h.Service.QueueWeeklyWalletRecommendation(ctx, token, input.ID)
 		case "/api/v1/pools/weekly-wallet/apply":
 			var application WeeklyWalletApplyInput
-			if json.Unmarshal(body, &application) != nil {
+			if json.Unmarshal(body, &application) != nil || fields["reclaim_confirmation"] != nil && application.ReclaimConfirmation == "" {
 				return nil, auth.ErrInput
 			}
 			return h.Service.ApplyWeeklyWallet(ctx, token, application)
 		case "/api/v1/pools/weekly-wallet/configure":
 			var control WeeklyWalletInput
-			if json.Unmarshal(body, &control) != nil {
+			if json.Unmarshal(body, &control) != nil || fields["calibrate_balance"] != nil && control.CalibrateBalance == nil {
 				return nil, auth.ErrInput
 			}
 			if raw := fields["first_week_capacity"]; raw != nil {

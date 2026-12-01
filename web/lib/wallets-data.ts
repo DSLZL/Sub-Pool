@@ -95,9 +95,11 @@ export function walletOperation(row: WalletApplication) {
     participant: row.participant_id, participantName: row.participant_name,
     rec: native?.native_adjustment.weekly_issuance ? "周额度发放" : row.details?.input.recommendation_id === "0" ? "未生成" : row.details?.input.recommendation_id ?? "—",
     before: row.unit === "simulated_wallet_usd" ? row.details?.simulation_write?.before.balance ?? null : native?.native_adjustment.balance_before ?? null,
-    target: row.target === null ? null : row.details?.simulation_write?.request.target ?? estimateAmountText(row.target),
+    target: native?.native_adjustment.weekly_target ?? (row.target === null ? null : row.details?.simulation_write?.request.target ?? estimateAmountText(row.target)),
     adjustment: native?.input.native_delta ?? null,
-    after: row.unit === "simulated_wallet_usd" && ["applied", "failed"].includes(row.state) ? row.details?.simulation_proof?.after.balance ?? null : native?.native_adjustment.balance_after ?? null,
+    reclaim: native?.native_adjustment.weekly_reclaim ?? null,
+    after: row.unit === "simulated_wallet_usd" && ["applied", "failed"].includes(row.state) ? row.details?.simulation_proof?.after.balance ?? null
+      : native?.native_adjustment.weekly_available_after ?? native?.native_adjustment.balance_after ?? null,
     outcome: row.state === "applied" ? "confirmed" : row.state,
     note: row.state === "applied" ? row.unit === "native_wallet" ? `已确认流水${native?.native_adjustment.ledger_id ? " #" + native.native_adjustment.ledger_id : ""}及余额。` : "旧模拟调整已确认。"
       : row.state === "failed" ? "旧模拟调整被拒。"

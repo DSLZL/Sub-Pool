@@ -4,7 +4,7 @@ import { glossary, uiCopy } from "@/lib/glossary";
 import { Timestamp } from "@/components/timestamp";
 import { useEffect, useRef, useState } from "react";
 import { createPoolsClient } from "@sub-pool/contracts/client";
-import type { WeeklyWallet, WeeklyWalletRecommendation } from "@sub-pool/contracts/pools";
+import type { WeeklyWallet, WeeklyWalletCalibrationPreview, WeeklyWalletRecommendation } from "@sub-pool/contracts/pools";
 import { Badge, Button, Callout, Checkbox, Input, Modal, Table } from "@/components/ui";
 import { connectionFailure, weeklyWalletBlockText } from "@/lib/connection-data";
 import { useApp } from "@/lib/store";
@@ -15,6 +15,7 @@ const states = {
 } as const;
 const entryStates = { applied: "已确认", pending: "待确认", unknown: uiCopy.pendingReview, rejected: "未派发", failed: "失败" } as const;
 const recommendationStates = {
+  reclaim_ready: "可回收过期余额。",
   unavailable: "启用池并绑定。", waiting_estimate: "等待估算。",
   waiting_actual_cost: "等待实付估算。", balance_unavailable: "核对钱包读数。",
   write_unavailable: "核对写入授权。", pending: `上一笔${glossary.balanceAdjustment}待确认，请到${glossary.adjustmentRecords}核对。`,
@@ -61,15 +62,30 @@ function UsageAnomalies({ usage }: { usage?: IssuancePlan["contributions"][numbe
     ? <> · 归属不明 {usage.unattributed_rows} 条 · 费用异常 {usage.cost_issue_rows} 条 · <Timestamp short value={usage.observed_at} /></> : null;
 }
 function WeeklyIssuanceBreakdown({ issuance, confirmed }: { issuance: IssuancePlan; confirmed?: boolean }) {
+  const reclaim = issuance.reclaim;
   return <>
-    <Table rows={issuance.contributions} rowKey={row => row.pool_id + ":" + row.account_id} cols={[
+    {reclaim && <>
+      <Callout tone={reclaim.amount === "0" ? "info" : "warn"}>
+        当前可用 {moneyText(reclaim.balance_before)} · 有效期内已发未用 {moneyText(reclaim.protected)} · <strong>回收 {moneyText(reclaim.amount)}</strong>
+        {" · "}本次发放 {moneyText(issuance.amount)} · 调整后 {moneyText(issuance.target)}
+        {reclaim.conservative && <p>部分用量待齐，回收按可核实金额计算。</p>}
+      </Callout>
+      {reclaim.cycles.length > 0 && <Table rows={reclaim.cycles} rowKey={row => row.pool_id + ":" + row.account_id} cols={[
+        { key: "account", label: uiCopy.account, render: row => row.name },
+        { key: "end", label: "重置", render: row => <Timestamp short value={row.period_end} /> },
+        { key: "issued", label: "已发", render: row => moneyText(row.issued) },
+        { key: "spent", label: "已用", render: row => moneyText(row.spent) },
+      ]} />}
+      {reclaim.repayments?.map(item => <p key={item.origin} className="text-sm text-muted">回收偿还旧欠额 {moneyText(item.amount)} · {item.origin}</p>)}
+    </>}
+    {issuance.contributions.length > 0 && <Table rows={issuance.contributions} rowKey={row => row.pool_id + ":" + row.account_id} cols={[
       { key: "account", label: uiCopy.account, render: row => row.name },
       { key: "end", label: "重置", render: row => <Timestamp short value={row.period_end} /> },
       { key: "gross", label: "应得", render: row => <span title={"合同 #" + row.contract_id}>{confirmed ? row.gross : moneyText(row.gross)} · {row.share_percent}%</span> },
       { key: "prior", label: "本周期已到账", render: row => row.prior_issued },
       { key: "amount", label: confirmed ? "本次已到账" : "本次发放额", render: row => confirmed ? row.amount : moneyText(row.amount) },
       { key: "debt", label: "新增待抵扣", render: row => confirmed ? row.debt : moneyText(row.debt) },
-    ]} />
+    ]} />}
     {issuance.contributions.flatMap(row => row.offsets.map(offset => <p key={row.account_id + ":" + offset.origin} className="text-sm text-muted">
       {row.name} 抵扣 {offset.amount} · {offset.origin} · <Timestamp short value={offset.cycle.period_end} />
     </p>))}
@@ -110,6 +126,8 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
   const [applyNeedsReview, setApplyNeedsReview] = useState(false);
   const [historyID, setHistoryID] = useState<string | null>(null);
   const [enabled, setEnabled] = useState(false), [autoAllocate, setAutoAllocate] = useState(false);
+  const [calibrateBalance, setCalibrateBalance] = useState(false);
+  const [calibrationPreview, setCalibrationPreview] = useState<WeeklyWalletCalibrationPreview | null>(null);
   const [accounts, setAccounts] = useState<WeeklyWalletSubject[]>([]);
   const [capacities, setCapacities] = useState<Record<string, string>>({});
   const invalidCapacity = accounts.some(({ id }) => {
@@ -134,6 +152,8 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
   const group = proposal && "group" in proposal ? proposal.group : null;
   const plan = proposal && "plan" in proposal ? proposal.plan : null;
   const issuance = proposal && "issuance" in proposal ? proposal.issuance : null;
+  const onlyReclaim = issuance?.amount === "0" && issuance.reclaim !== undefined && issuance.reclaim.amount !== "0";
+  const needsPreview = calibrateBalance && saved?.calibrate_balance !== true && calibrationPreview === null;
   const entries = saved ? [...(saved.issuances ?? []), ...(saved.groups ?? []), ...saved.entries] : [];
   const entryKey = (row: (typeof entries)[number]) => ("issuance" in row ? "issuance:" : "group" in row ? "wallet:" : "account:") + row.id;
   const history = entries.find(entry => entryKey(entry) === historyID);
@@ -159,6 +179,8 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
         if (abort.signal.aborted || sequence !== readSequence.current) return;
         if (result.pool_id !== id || contract.pool_id !== id || result.pool_revision !== contract.revision) throw new Error("unexpected weekly pool");
         setSaved(result); setEnabled(result.enabled); setAutoAllocate(result.auto_allocate);
+        setCalibrateBalance(result.calibrate_balance === true);
+        setCalibrationPreview(null);
         setAccounts(contract.accounts); setCapacities(result.first_week_capacity ?? {});
       } catch (error) {
         if (abort.signal.aborted || sequence !== readSequence.current) return;
@@ -219,7 +241,7 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
   }, [memberID, settings, queued, version, refreshSession]);
 
   function readAgain() {
-    setSaved(null); setRecommendation(null); setConfirmed(false); setHistoryID(null); refresh(value => value + 1);
+    setSaved(null); setRecommendation(null); setConfirmed(false); setHistoryID(null); setCalibrationPreview(null); refresh(value => value + 1);
   }
 
   async function recalculate() {
@@ -246,7 +268,7 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
   }
 
   async function save() {
-    if (!saved || !target || invalidCapacity || busy.current || !request.current) return;
+    if (!saved || !target || invalidCapacity || needsPreview || busy.current || !request.current) return;
     busy.current = true; setSaving(true); setFeedback(null);
     const signal = request.current.signal;
     const client = createPoolsClient(window.location.origin);
@@ -256,13 +278,13 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
       const normalized = amount.includes(".") ? amount.replace(/0+$/, "").replace(/\.$/, "") : amount;
       return [[account.id, normalized]];
     }));
-    const input = { id: target.id, pool_revision: saved.pool_revision, revision: saved.revision, enabled, auto_allocate: autoAllocate, first_week_capacity };
+    const input = { id: target.id, pool_revision: saved.pool_revision, revision: saved.revision, enabled, auto_allocate: autoAllocate, calibrate_balance: calibrateBalance, first_week_capacity };
     try {
       const result = await client.configureWeeklyWallet(input, { signal });
       if (signal.aborted) return;
       if (result.pool_id !== input.id || result.pool_revision !== input.pool_revision ||
         BigInt(result.revision) !== BigInt(input.revision) + 1n ||
-        result.enabled !== input.enabled || result.auto_allocate !== input.auto_allocate ||
+        result.enabled !== input.enabled || result.auto_allocate !== input.auto_allocate || (result.calibrate_balance === true) !== input.calibrate_balance ||
         accounts.some(({ id }) => result.first_week_capacity?.[id] !== first_week_capacity[id])) {
         throw new Error("unexpected weekly wallet receipt");
       }
@@ -288,6 +310,7 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
       const receipt = await createPoolsClient(window.location.origin).applyWeeklyWallet({
         pool_id: target.id, participant_id: memberID, basis,
         ...(group ? { cutoff: group.cutoff } : {}),
+        ...("reclaim_confirmation" in proposal && proposal.reclaim_confirmation ? { reclaim_confirmation: proposal.reclaim_confirmation } : {}),
       }, { signal });
       if (signal.aborted) return;
       const samePlan = "issuance" in receipt
@@ -297,12 +320,14 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
         : "group" in receipt
         ? group && JSON.stringify(receipt.group) === JSON.stringify(group)
         : plan && JSON.stringify(receipt.plan) === JSON.stringify(plan);
-      if (receipt.participant_id !== memberID || receipt.period_end !== proposal.period_end || !samePlan) {
+      if (receipt.participant_id !== memberID || receipt.phase !== "reclaim" && receipt.period_end !== proposal.period_end || !samePlan) {
         throw new Error("unexpected weekly settlement receipt");
       }
       const operation = receipt.application_id ? `（${glossary.balanceAdjustment} #${receipt.application_id}）` : "";
       if (receipt.state === "pending" || receipt.state === "unknown") setApplyNeedsReview(true);
-      setFeedback(`正式结算${entryStates[receipt.state]}${operation}。`);
+      const action = onlyReclaim ? "回收" : "正式结算";
+      const noAdjustment = "issuance" in receipt && receipt.issuance.reclaim && receipt.issuance.delta === "0";
+      setFeedback(noAdjustment && receipt.state === "applied" ? "已校准，无需调整。" : `${action}${entryStates[receipt.state]}${operation}。`);
       onApplied?.();
       readAgain();
     } catch (error) {
@@ -333,6 +358,26 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
     }
   }
 
+  async function previewCalibration(after = "") {
+    if (!saved || !target || busy.current || !request.current) return;
+    busy.current = true; setSaving(true); setFeedback(null);
+    const signal = request.current.signal;
+    try {
+      const result = await createPoolsClient(window.location.origin).previewWeeklyWalletCalibration({ id: target.id, after, limit: 25 }, { signal });
+      if (signal.aborted) return;
+      if (result.pool_id !== target.id || result.pool_revision !== saved.pool_revision) throw new Error("unexpected calibration preview");
+      setCalibrationPreview(result);
+    } catch (error) {
+      if (signal.aborted) return;
+      const failure = connectionFailure(error);
+      setFeedback(failure.text);
+      if ([401, 403].includes(failure.status)) void refreshSession();
+    } finally {
+      busy.current = false;
+      if (!signal.aborted) setSaving(false);
+    }
+  }
+
   const title = member ? `${settings ? "周额度设置" : uiCopy.weeklyRecommendation} · ${member.name}` : `周额度发放 · ${pool?.name}`;
   return <Modal open onClose={() => { if (!busy.current) close(); }} title={title} footer={<>
     {(settings || queued || feedback || proposal?.blocked_reason) && <Button disabled={saving} onClick={() => {
@@ -341,8 +386,8 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
       else refresh(value => value + 1);
     }}>{settings ? uiCopy.reload : "读取结果"}</Button>}
     {!settings && <Button disabled={saving || !memberID || queued && !queueTimedOut} onClick={() => void recalculate()}>重新计算</Button>}
-    {settings && target && <Button disabled={!saved || saving || invalidCapacity || saved.state === "unavailable"} onClick={() => void save()}>保存设置</Button>}
-    {basis && <Button variant="primary" disabled={saving || !confirmed || queued} onClick={() => void apply()}>{issuance ? "确认发放" : "应用建议余额"}</Button>}
+    {settings && target && <Button disabled={!saved || saving || invalidCapacity || needsPreview || saved.state === "unavailable"} onClick={() => void save()}>保存设置</Button>}
+    {basis && <Button variant="primary" disabled={saving || !confirmed || queued} onClick={() => void apply()}>{onlyReclaim ? "回收过期余额" : issuance ? "确认发放" : "应用建议余额"}</Button>}
   </>}>
     <div className="space-y-3">
       {feedback && <Callout tone="info">{feedback}</Callout>}
@@ -377,7 +422,7 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
         <WeeklyWalletBreakdown group={group} time={time} />
       </>}
       {issuance && <>
-        <Callout tone="info">本次发放 {moneyText(issuance.amount)} · 当前余额 {moneyText(issuance.balance) ?? "未报告"} · 冻结 {moneyText(issuance.frozen) ?? "未报告"} · 待抵扣余额 {moneyText(issuance.outstanding_debt)}</Callout>
+        {!issuance.reclaim && <Callout tone="info">本次发放 {moneyText(issuance.amount)} · 当前余额 {moneyText(issuance.balance) ?? "未报告"} · 冻结 {moneyText(issuance.frozen) ?? "未报告"} · 待抵扣余额 {moneyText(issuance.outstanding_debt)}</Callout>}
         <WeeklyIssuanceBreakdown issuance={issuance} />
         {recommendation?.issues?.map(issue => <p key={issue.account_id + issue.reason} className="text-sm text-muted">
           {issue.account_id || issue.pool_id} · {issueLabels[issue.reason]}<UsageAnomalies usage={issue.usage} />
@@ -394,6 +439,21 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
         {entries.some(row => row.state === "unknown" || row.state === "pending") && <Callout tone="warn">待核对 · 查{glossary.adjustmentRecords}</Callout>}
         <Checkbox label="开启半额预发" checked={enabled} disabled={saving || saved.state === "unavailable"} onChange={setEnabled} />
         <Checkbox label="自动正式发放" checked={autoAllocate} disabled={saving || saved.state === "unavailable"} onChange={setAutoAllocate} />
+        <p className="text-sm text-muted">开启校准后，周额度发放会同步回收超出应保留额度的余额，包括到期余额和外部充值。周期到期也会自动回收。</p>
+        <Checkbox label="按应有余额校准" checked={calibrateBalance} disabled={saving || saved.state === "unavailable"} onChange={setCalibrateBalance} />
+        <Button disabled={saving} onClick={() => void previewCalibration()}>校准预演</Button>
+        {calibrationPreview && <>
+          <Table rows={calibrationPreview.rows} rowKey={row => row.participant_id} cols={[
+            { key: "name", label: uiCopy.participant, render: row => row.name },
+            { key: "balance", label: "当前可用", render: row => moneyText(row.balance_before) ?? "—" },
+            { key: "protected", label: "已发未用", render: row => moneyText(row.protected) ?? "—" },
+            { key: "reclaim", label: "回收", render: row => moneyText(row.reclaim) ?? "—" },
+            { key: "target", label: "调整后", render: row => moneyText(row.target) ?? "—" },
+            { key: "read", label: "读数时间", render: row => <Timestamp short value={row.read_at} /> },
+            { key: "state", label: uiCopy.status, render: row => ({ ready: "就绪", conservative: "部分用量待齐", pending: "调整待确认", unavailable: "校准未就绪" }[row.state]) },
+          ]} />
+          {calibrationPreview.next_after && <Button disabled={saving} onClick={() => void previewCalibration(calibrationPreview.next_after ?? "")}>下一页</Button>}
+        </>}
         {accounts.map(account => <label key={account.id} className="block space-y-1 text-sm">
           <span>{account.name}   · 首周容量 </span>
           <Input inputMode="decimal" placeholder="等待正式估算" value={capacities[account.id] ?? ""} disabled={saving || saved.state === "unavailable"}
@@ -403,7 +463,7 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
         <Table rows={memberID ? entries.filter(row => row.participant_id === memberID) : entries} rowKey={entryKey} cols={[
           { key: "member", label: uiCopy.participant, render: row => row.name },
           { key: "time", label: "重置", render: row => <Timestamp short value={row.period_end} /> },
-          { key: "phase", label: "阶段", render: row => row.phase === "advance" ? "预发" : "正式分配" },
+          { key: "phase", label: "阶段", render: row => row.phase === "advance" ? "预发" : row.phase === "reclaim" ? "回收" : "正式分配" },
           { key: "gross", label: "应得", render: row => "issuance" in row
             ? row.issuance.contributions.filter(source => source.pool_id === saved.pool_id).map(source => `${source.name} ${source.gross}`).join(" · ") : "group" in row
             ? row.group.contributions.filter(source => source.pool_id === saved.pool_id).map(source => `${source.name} ${source.gross}`).join(" · ") : row.plan.gross },

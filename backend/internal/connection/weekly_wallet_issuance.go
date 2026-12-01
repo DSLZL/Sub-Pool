@@ -100,7 +100,7 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 	if err != nil {
 		return entry, err
 	}
-	if manual == nil && entry.State != "ready" {
+	if manual == nil && entry.State != "ready" && entry.State != "reclaim_ready" {
 		return entry, nil
 	}
 	c := env.config
@@ -112,30 +112,55 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 	if blocker := s.weeklyIssuanceCandidateBlocker(entry, basis); blocker != "" {
 		return entry, blocker
 	}
+	var protection *weeklyIssuanceReclaim
+	if entry.calibration != nil {
+		protection, err = entry.calibration.readProtection(ctx, tx, env, entry.RecordedAt)
+		if err != nil {
+			return entry, err
+		}
+	}
 	if err = tx.Commit(ctx); err != nil {
 		return entry, err
 	}
 	network := allowUpstreamWait(ctx)
 	var kind, secret string
-	if entry.Issuance.Amount != "0" {
+	var creditBlocker weeklyIssuanceBlock
+	if entry.Issuance.Amount != "0" || entry.calibration != nil {
 		kind, secret, err = s.decrypt(c)
 		if err != nil {
 			return entry, err
 		}
-		attemptedAt := s.monitoringNow().Truncate(time.Microsecond)
-		before, frozen, verified := s.nativeWalletUserFields(network, c, kind, secret, env.member.Binding.UpstreamUserID)
-		if !verified {
-			if ctx.Err() == nil {
-				s.recordWeeklyWalletReadFailure(ctx, env, attemptedAt)
+		readBalance := func() weeklyIssuanceBlock {
+			attemptedAt := s.monitoringNow().Truncate(time.Microsecond)
+			before, frozen, verified := s.nativeWalletUserFields(network, c, kind, secret, env.member.Binding.UpstreamUserID)
+			if !verified {
+				if ctx.Err() == nil {
+					s.recordWeeklyWalletReadFailure(ctx, env, attemptedAt)
+				}
+				return "WALLET_FIELDS_UNVERIFIED"
 			}
-			return entry, weeklyIssuanceBlock("WALLET_FIELDS_UNVERIFIED")
+			entry.Issuance.Balance, entry.Issuance.Frozen = before, frozen
+			return ""
+		}
+		if entry.calibration == nil {
+			if blocker := readBalance(); blocker != "" {
+				return entry, blocker
+			}
 		}
 		checked := s.monitoringNow()
-		if blocker := s.weeklyWalletWriteBlocker(network, c, kind, secret, true); blocker != "" {
-			if ctx.Err() == nil {
-				s.recordWeeklyWalletPreflight(ctx, c, checked, blocker)
+		if blocker := s.weeklyWalletWriteBlocker(network, c, kind, secret, entry.Issuance.Amount != "0"); blocker != "" {
+			if entry.calibration == nil || !weeklyWalletCreditOnlyBlock(blocker) {
+				if ctx.Err() == nil {
+					s.recordWeeklyWalletPreflight(ctx, c, checked, blocker)
+				}
+				return entry, blocker
 			}
-			return entry, blocker
+			creditBlocker = blocker
+		}
+		if entry.calibration != nil {
+			if blocker := readBalance(); blocker != "" {
+				return entry, blocker
+			}
 		}
 		wait, cancel := context.WithTimeout(ctx, s.upstream.readTimeout)
 		err = s.upstream.waitToWrite(wait, c.BaseURL)
@@ -146,10 +171,11 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 			}
 			return entry, weeklyIssuanceBlock("UPSTREAM_BUSY")
 		}
-		defer s.recordWeeklyWalletPreflight(ctx, c, checked, "")
-		entry.Issuance.Balance, entry.Issuance.Frozen = before, frozen
+		if entry.Issuance.Amount != "0" {
+			defer s.recordWeeklyWalletPreflight(ctx, c, checked, creditBlocker)
+		}
 	}
-	intent, err := s.persistWeeklyIssuance(ctx, pool, participant, manual, &entry, kind, secret)
+	intent, err := s.persistWeeklyIssuance(ctx, pool, participant, manual, &entry, protection, creditBlocker, kind, secret)
 	if err != nil || intent == nil {
 		return entry, err
 	}
@@ -170,7 +196,7 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 	return entry, nil
 }
 
-func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant string, manual *weeklyWalletManual, entry *weeklyWalletEntry, kind, secret string) (*WalletApplication, error) {
+func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant string, manual *weeklyWalletManual, entry *weeklyWalletEntry, protection *weeklyIssuanceReclaim, creditBlocker weeklyIssuanceBlock, kind, secret string) (*WalletApplication, error) {
 	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
 		return nil, err
@@ -211,12 +237,30 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 	if blocker := s.weeklyIssuanceCandidateBlocker(current, entry.basis); blocker != "" {
 		return nil, blocker
 	}
-	current.Issuance.Balance, current.Issuance.Frozen = entry.Issuance.Balance, entry.Issuance.Frozen
+	if current.Issuance.Amount != "0" || current.calibration != nil {
+		cap, err := s.weeklyReclaimCap(ctx, tx, env.member, manual)
+		if err != nil {
+			return nil, err
+		}
+		if current.State == "reclaim_ready" && cap != nil && cap.Sign() == 0 {
+			return nil, weeklyIssuanceBlock("ISSUANCE_PLAN_UNAVAILABLE")
+		}
+		current.Issuance.Balance, current.Issuance.Frozen = entry.Issuance.Balance, entry.Issuance.Frozen
+		if current.calibration != nil && !current.Issuance.applyReclaim(current.calibration, protection, cap) && current.State == "reclaim_ready" {
+			if current.Issuance.Balance == nil || current.Issuance.Frozen == nil {
+				return nil, weeklyIssuanceBlock("WALLET_FIELDS_UNVERIFIED")
+			}
+			return nil, weeklyIssuanceBlock("ISSUANCE_PLAN_UNAVAILABLE")
+		}
+	}
+	if creditBlocker != "" && weeklyWalletAmount(current.Issuance.nativeDelta()).Sign() > 0 {
+		return nil, creditBlocker
+	}
 	*entry = current
 	c := env.config
 	var intent *WalletApplication
 	entry.State = "applied"
-	if entry.Issuance.Amount != "0" {
+	if entry.Issuance.nativeDelta() != "0" {
 		out, err := makeWeeklyIssuanceIntent(ctx, tx, actor, c, env.member, *entry)
 		if err != nil {
 			return nil, err
@@ -310,6 +354,13 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 						return false, nil
 					}
 				}
+				if entry.Issuance.Reclaim != nil {
+					for _, cycle := range entry.Issuance.Reclaim.Cycles {
+						if !now.Before(cycle.End) {
+							return false, nil
+						}
+					}
+				}
 				return true, nil
 			})
 			if err != nil {
@@ -360,7 +411,7 @@ func weeklyIssuanceEnvironmentBlocker(env weeklyWalletGroupEnvironment) weeklyIs
 
 func (s *Service) weeklyIssuanceCandidateBlocker(entry weeklyWalletEntry, expectedBasis string) weeklyIssuanceBlock {
 	switch {
-	case entry.State != "ready":
+	case entry.State != "ready" && entry.State != "reclaim_ready":
 		return "ISSUANCE_PLAN_UNAVAILABLE"
 	case entry.basis == "" && s.UpstreamWritesDisabled:
 		return writesDisabled

@@ -9,6 +9,24 @@ import { createAccountsClient, createAuthClient, createConnectionClient, createP
 
 const id = (n: number) => Buffer.alloc(16, n).toString("base64url");
 const stamp = "2026-11-01T00:00:00Z";
+
+test("weekly calibration retains distinct signed deltas and positive issuance", () => {
+  const issuance = {
+    amount: "0", balance: "50", frozen: "20", outstanding_debt: "0", contributions: [],
+    target: "5", delta: "-25", reclaim: {
+      balance_before: "30", protected: "0", amount: "25", usage_cutoff: stamp, cycles: [], pools: [id(5)],
+      confirmed_limit: "25", conservative: false,
+    },
+  };
+  const receipt = {
+    id: "1", participant_id: id(3), name: "Member", phase: "reclaim", period_end: stamp, recorded_at: stamp,
+    application_id: "1", state: "applied", issuance,
+  };
+  assert.equal(poolsOutputs.weeklyWalletSettlement.safeParse(receipt).success, true);
+  assert.equal(poolsOutputs.weeklyWalletSettlement.safeParse({ ...receipt, application_id: null }).success, false);
+  assert.equal(poolsOutputs.weeklyWalletSettlement.safeParse({ ...receipt, issuance: { ...issuance, delta: "-30" } }).success, false);
+});
+
 const input = { source_id: id(1), connection_revision: "1", name: "Local pool", enabled: true,
   accounts: [{ id: id(2), revision: "1" }], participants: [{ id: id(3), revision: "1", share_percent: "99.999999" }, { id: id(4), revision: "1", share_percent: "0.000001" }] };
 const contract = { id: "1", pool_id: id(5), revision: "1", name: "Local pool", enabled: true, source_id: id(1), connection_revision: "1",

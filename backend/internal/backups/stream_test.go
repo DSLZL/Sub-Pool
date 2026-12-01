@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -247,10 +248,38 @@ func TestRestoreArchivesBeforeBackgroundMonitoring(t *testing.T) {
 	t.Run("042", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 42) })
 	t.Run("044", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 44) })
 	t.Run("045", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 45) })
+	t.Run("046", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 46) })
+}
+
+func dropWeeklyCalibrationForTest(t *testing.T, tx pgx.Tx, shape schema) schema {
+	t.Helper()
+	if _, exists := shape.Migrations[weeklyCalibrationMigration]; !exists {
+		return shape
+	}
+	previous, err := schemaBeforeWeeklyCalibration(shape)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.ReadFile("../database/migrations/039_weekly_wallet_issuance.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := bytes.Index(original, []byte("ALTER TABLE wallet_application_results DROP CONSTRAINT"))
+	end := bytes.Index(original, []byte("CREATE UNIQUE INDEX"))
+	if start < 0 || end <= start {
+		t.Fatal("missing the original receipt constraint")
+	}
+	if _, err = tx.Exec(context.Background(), `ALTER TABLE weekly_wallet_issuance_phases DROP CONSTRAINT weekly_wallet_issuance_phases_phase_check,
+		ADD CONSTRAINT weekly_wallet_issuance_phases_phase_check CHECK (phase IN ('advance','settlement'));
+		DELETE FROM schema_migrations WHERE name='migrations/047_weekly_wallet_calibration.sql';`+string(original[start:end])); err != nil {
+		t.Fatal(err)
+	}
+	return previous
 }
 
 func dropScheduledWalletsForTest(t *testing.T, tx pgx.Tx, shape schema) schema {
 	t.Helper()
+	shape = dropWeeklyCalibrationForTest(t, tx, shape)
 	previous, err := schemaBeforeScheduledWallets(shape)
 	if err != nil {
 		t.Fatal(err)
@@ -302,7 +331,10 @@ func testRestorePreviousWorkerCatalog(t *testing.T, migration int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous := dropScheduledWalletsForTest(t, tx, current)
+	previous := dropWeeklyCalibrationForTest(t, tx, current)
+	if migration < 46 {
+		previous = dropScheduledWalletsForTest(t, tx, previous)
+	}
 	if migration < 45 {
 		previous, err = schemaBeforeUsageSegments(previous)
 		if err != nil {

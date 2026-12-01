@@ -130,6 +130,19 @@ func compatibleSnapshot(shape schema, data snapshot) (snapshot, error) {
 	if data.SchemaFingerprint == shape.Fingerprint && reflect.DeepEqual(data.Migrations, shape.Migrations) {
 		return data, nil
 	}
+	if _, present := shape.Migrations[weeklyCalibrationMigration]; present {
+		previous, err := schemaBeforeWeeklyCalibration(shape)
+		if err != nil {
+			return snapshot{}, err
+		}
+		upgraded, err := compatibleSnapshot(previous, data)
+		if err != nil || !reflect.DeepEqual(upgraded.Migrations, previous.Migrations) ||
+			!reflect.DeepEqual(upgraded.Excluded, archiveExclusions(previous)) {
+			return snapshot{}, ErrSchema
+		}
+		upgraded.SchemaFingerprint, upgraded.Migrations = shape.Fingerprint, shape.Migrations
+		return upgraded, nil
+	}
 	if _, present := shape.Migrations[scheduledWalletMigration]; present {
 		return compatibleScheduledWalletSnapshot(shape, data)
 	}

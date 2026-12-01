@@ -69,8 +69,8 @@ func TestWeeklyWalletWorkerNativeAdvanceSettlementAndNoReplay(t *testing.T) {
 			name = "version route unavailable"
 		}
 		t.Run(name, func(t *testing.T) {
-			t.Run("automatic without prepay enabled", func(t *testing.T) { testWeeklyWalletSettlement(t, false, version, false) })
-			t.Run("manual recommendation without automation", func(t *testing.T) { testWeeklyWalletSettlement(t, true, version, false) })
+			t.Run("automatic without prepay enabled", func(t *testing.T) { testWeeklyWalletSettlement(t, false, version, false, false) })
+			t.Run("manual recommendation without automation", func(t *testing.T) { testWeeklyWalletSettlement(t, true, version, false, false) })
 		})
 	}
 }
@@ -104,10 +104,14 @@ func weeklyWalletApplyResponse(t *testing.T, s *Service, token string, input Wee
 }
 
 func TestWeeklyWalletRecommendationConnectionRevision(t *testing.T) {
-	testWeeklyWalletSettlement(t, true, "0.2.24", true)
+	testWeeklyWalletSettlement(t, true, "0.2.24", true, false)
 }
 
-func testWeeklyWalletSettlement(t *testing.T, manual bool, version string, reviseConnection bool) {
+func TestWeeklyWalletCalibrationReclaimsWithoutIssuance(t *testing.T) {
+	testWeeklyWalletSettlement(t, true, "0.2.23", false, true)
+}
+
+func testWeeklyWalletSettlement(t *testing.T, manual bool, version string, reviseConnection, calibrate bool) {
 	s, db, token := setup(t)
 	ctx := context.Background()
 	start := time.Now().UTC().Truncate(24 * time.Hour).Add(-12 * time.Hour)
@@ -117,7 +121,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version string, revis
 	balance, writes := 0, 0
 	hideProof, blockAccount, hideBalance := false, false, false
 	var preflightBlocker string
-	frozen := 0
+	frozen, concurrentDebit := 0, 0
 	var ledger []map[string]any
 	var walletReads, versionReads, upstreamCalls int
 	var walletReadStarted, allowWalletRead chan struct{}
@@ -203,12 +207,16 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version string, revis
 				}
 			}
 			respond(w, map[string]bool{"affiliate_enabled": true, "affiliate_admin_recharge_enabled": preflightBlocker == "AFFILIATE_REBATE_ACTIVE"})
-		case "/api/v1/admin/accounts/8":
+		case "/api/v1/admin/accounts/8", "/api/v1/admin/accounts/9":
 			if blockAccount {
 				http.Error(w, "account read failed", http.StatusForbidden)
 				return
 			}
-			a := fullManagedAccount(8, "weekly-allocation-test")
+			accountID := 8
+			if r.URL.Path == "/api/v1/admin/accounts/9" {
+				accountID = 9
+			}
+			a := fullManagedAccount(accountID, "weekly-allocation-test-"+strconv.Itoa(accountID))
 			a["extra"] = map[string]any{"codex_usage_updated_at": point, "codex_5h_window_minutes": 0,
 				"codex_7d_window_minutes": 10080, "codex_7d_used_percent": percent, "codex_7d_reset_at": reset}
 			respond(w, a)
@@ -269,7 +277,8 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version string, revis
 			if !waitRead(r, &writeStarted, allowWrite) {
 				return
 			}
-			balance += delta
+			balance += delta - concurrentDebit
+			concurrentDebit = 0
 			writes++
 			ledger = append([]map[string]any{{"id": writes, "notes": in.Notes, "type": "admin_balance", "status": "used", "used_by": 21, "value": delta}}, ledger...)
 			if interruptDispatch != nil {
@@ -338,9 +347,165 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version string, revis
 		}
 		return got
 	}
-	if out := status(); out.State != "disabled" || out.Enabled {
+	if out := status(); !out.CalibrateBalance || out.Enabled || out.AutoAllocate {
 		t.Fatal("unexpected initial control", out)
 	}
+	if calibrate {
+		mu.Lock()
+		balance = 50
+		point, percent = start.Add(time.Minute), 0
+		mu.Unlock()
+		collectObservation(t, s, db, token, c, a)
+		setTestWriteGrant(t, s, token, writeWallet, true)
+		if ok, err := s.processScheduledWallet(ctx); err != nil || !ok {
+			t.Fatal("failed to sample the wallet", err)
+		}
+		preview, err := s.PreviewWeeklyWalletCalibration(ctx, token, pool.PoolID, "", 25)
+		if err != nil || len(preview.Rows) != 1 || preview.Rows[0].Reclaim == nil || *preview.Rows[0].Reclaim != "50" || preview.Rows[0].ReadAt == nil {
+			t.Fatalf("unexpected preview: %+v %v", preview, err)
+		}
+		quote, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
+		if err != nil || quote.State != "reclaim_ready" || quote.Proposal == nil || quote.Proposal.Basis == nil ||
+			quote.Proposal.ReclaimConfirmation == "" || quote.Proposal.Delta != "-50" {
+			t.Fatalf("unexpected reclaim suggestion: %+v %v", quote, err)
+		}
+		input := WeeklyWalletApplyInput{PoolID: pool.PoolID, ParticipantID: member.ID, Basis: *quote.Proposal.Basis, ReclaimConfirmation: "incorrect"}
+		_, err = s.ApplyWeeklyWallet(ctx, token, input)
+		requireWeeklyIssuanceBlock(t, err, "BASIS_CHANGED")
+		mu.Lock()
+		balance = 52
+		mu.Unlock()
+		input.ReclaimConfirmation = quote.Proposal.ReclaimConfirmation
+		applied, err := s.ApplyWeeklyWallet(ctx, token, input)
+		if err != nil || applied.State != "applied" || applied.ApplicationID == nil ||
+			applied.Issuance.Delta != "-50" || applied.Issuance.Target != "2" {
+			t.Fatalf("manual recovery was not capped and confirmed: %+v %v", applied, err)
+		}
+		mu.Lock()
+		if balance != 2 || writes != 1 {
+			t.Error("manual recovery changed more than the confirmed amount", balance, writes)
+		}
+		balance = 50
+		mu.Unlock()
+		_, err = s.ApplyWeeklyWallet(ctx, token, input)
+		requireWeeklyIssuanceBlock(t, err, "BASIS_CHANGED")
+
+		quote, err = recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
+		if err != nil || quote.Proposal == nil || quote.Proposal.Basis == nil || quote.Proposal.Delta != "-50" {
+			t.Fatalf("unexpected second quote: %+v %v", quote, err)
+		}
+		mu.Lock()
+		balance, frozen, concurrentDebit = 50, 20, 5
+		mu.Unlock()
+		input.Basis, input.ReclaimConfirmation = *quote.Proposal.Basis, quote.Proposal.ReclaimConfirmation
+		applied, err = s.ApplyWeeklyWallet(ctx, token, input)
+		if err != nil || applied.State != "applied" || applied.ApplicationID == nil ||
+			applied.Issuance.Delta != "-30" || applied.Issuance.Target != "0" {
+			t.Fatalf("manual recovery ignored the lower live balance: %+v %v", applied, err)
+		}
+		receipt, err := s.GetWalletApplication(ctx, token, *applied.ApplicationID)
+		if err != nil || receipt.Details == nil || receipt.Details.NativeAdjustment == nil {
+			t.Fatalf("missing wallet receipt: %+v %v", receipt, err)
+		}
+		actual := receipt.Details.NativeAdjustment
+		if actual.BalanceAfter == nil || *actual.BalanceAfter != "15" ||
+			actual.WeeklyAvailableAfter == nil || *actual.WeeklyAvailableAfter != "-5" {
+			t.Fatalf("receipt lost the concurrent spend: %+v", actual)
+		}
+
+		mu.Lock()
+		balance, frozen, preflightBlocker = 100, 0, "AFFILIATE_REBATE_ACTIVE"
+		mu.Unlock()
+		firstCapacity = &map[string]string{a.ID: "100"}
+		configure(true, false)
+		if _, err = s.processWeeklyWallet(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		if got := status(); len(got.Issuances) != 3 || got.Issuances[0].Phase != "advance" ||
+			got.Issuances[0].State != "applied" || got.Issuances[0].Issuance.Delta != "-80" ||
+			got.Issuances[0].Issuance.Target != "20" {
+			t.Fatalf("advance and reclaim did not dispatch as one debit: %+v", got.Issuances)
+		}
+
+		for i, used := range []int{8, 16, 24} {
+			mu.Lock()
+			point, percent = start.Add(time.Duration(i+1)*time.Hour), used
+			mu.Unlock()
+			collectObservation(t, s, db, token, c, a)
+			for range 4 {
+				collectWeeklyTestRound(t, s, ctx, "")
+			}
+		}
+		configure(true, true)
+		if _, err = s.processWeeklyWallet(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		if got := status(); len(got.Issuances) != 4 || got.Issuances[0].Phase != "settlement" ||
+			got.Issuances[0].State != "applied" || got.Issuances[0].Issuance.Delta != "-2" ||
+			got.Issuances[0].Issuance.Target != "18" || got.Issuances[0].Issuance.Reclaim == nil ||
+			len(got.Issuances[0].Issuance.Reclaim.Cycles) != 1 || got.Issuances[0].Issuance.Reclaim.Cycles[0].Spent != "12" {
+			t.Fatalf("settlement lost spend from the beginning of the cycle: %+v", got.Issuances)
+		}
+		configure(false, false)
+		otherAccount := passiveManaged(t, s, token, c, 9)
+		collectObservation(t, s, db, token, c, otherAccount)
+		otherInput := poolInput(c, []ManagedAccount{otherAccount}, []Participant{member}, []string{share})
+		otherInput.Name = "Other wallet pool"
+		otherPool := savePool(t, s, token, PoolUpdate{PoolInput: otherInput})
+		exec(t, db, `UPDATE pools SET weekly_wallet=weekly_wallet-'calibrate_balance' WHERE id=$1`, otherPool.PoolID)
+		mu.Lock()
+		if balance != 18 || writes != 4 {
+			t.Errorf("wallet after advance and settlement: balance=%d writes=%d", balance, writes)
+		}
+		balance = 50
+		mu.Unlock()
+		s.clock = func() time.Time { return reset.Add(time.Minute) }
+		assertNoRecovery := func(reason string) {
+			t.Helper()
+			if _, err := s.processWeeklyWallet(ctx, ""); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if balance != 50 || writes != 4 {
+				t.Errorf("unexpected adjustment with %s: balance=%d writes=%d", reason, balance, writes)
+			}
+		}
+		assertNoRecovery("calibration disabled in another active pool")
+		otherStatus, err := s.GetWeeklyWallet(ctx, token, otherPool.PoolID)
+		if err != nil || otherStatus.CalibrateBalance {
+			t.Fatalf("existing pool was enabled by default: %+v %v", otherStatus, err)
+		}
+		calibrateBalance := true
+		_, err = s.ConfigureWeeklyWallet(ctx, token, WeeklyWalletInput{
+			ID: otherPool.PoolID, Revision: otherStatus.Revision, PoolRevision: otherStatus.PoolRevision, CalibrateBalance: &calibrateBalance,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		setTestWriteGrant(t, s, token, writeWallet, false)
+		assertNoRecovery("wallet grant revoked")
+		setTestWriteGrant(t, s, token, writeWallet, true)
+		if _, err = s.processWeeklyWallet(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		if got := status(); len(got.Issuances) != 5 || got.Issuances[0].State != "applied" || got.Issuances[0].Issuance.Delta != "-50" {
+			t.Fatalf("automatic expiry collection did not confirm: %+v", got)
+		}
+		mu.Lock()
+		balance = 10
+		mu.Unlock()
+		if _, err = s.processWeeklyWallet(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		if balance != 10 || writes != 5 {
+			t.Error("a processed expiry was applied twice", balance, writes)
+		}
+		mu.Unlock()
+		return
+	}
+	exec(t, db, `UPDATE pools SET weekly_wallet=weekly_wallet-'calibrate_balance' WHERE id=$1`, pool.PoolID)
 	if manual {
 		point, percent = start.Add(time.Minute), 0
 	} else {

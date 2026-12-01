@@ -25,9 +25,11 @@ type weeklyWalletPlan struct {
 }
 
 type weeklyWalletManual struct {
-	token, basis string
-	cutoff       *time.Time
-	preview      bool
+	token, basis        string
+	cutoff              *time.Time
+	preview             bool
+	reclaimConfirmation string
+	previewPool         string
 }
 
 func weeklyWalletAmount(value string) *big.Rat {
@@ -95,7 +97,7 @@ func previousWeeklyWallet(ctx context.Context, tx pgx.Tx, p weeklyWalletPool, me
 	return &out, err
 }
 
-const weeklyWalletWorkerPools = `p.enabled AND (p.weekly_wallet->>'enabled'='true' OR p.weekly_wallet->>'auto_allocate'='true')`
+const weeklyWalletWorkerPools = `p.enabled AND (p.weekly_wallet->>'enabled'='true' OR p.weekly_wallet->>'auto_allocate'='true' OR p.weekly_wallet->>'calibrate_balance'='true')`
 
 // Round robin keeps a blocked wallet from delaying the other members.
 func (s *Service) processWeeklyWallet(ctx context.Context, after string) (string, error) {
@@ -141,14 +143,18 @@ func makeWeeklyIssuanceIntent(ctx context.Context, tx pgx.Tx, actor string, c st
 	input := WalletApplicationInput{
 		WalletExpected: WalletExpected{ParticipantID: member.ID, ParticipantRevision: member.Revision,
 			BindingID: member.Binding.ID, SourceID: *c.SourceID, ConnectionRevision: c.Revision, LatestID: "0"},
-		RequestID: key, RecommendationID: "0", NativeDelta: entry.Issuance.Amount,
+		RequestID: key, RecommendationID: "0", NativeDelta: entry.Issuance.nativeDelta(),
+	}
+	adjustment := &nativeWalletAdjustment{BalanceBefore: entry.Issuance.Balance, WeeklyIssuance: true}
+	if entry.Issuance.Reclaim != nil {
+		adjustment.WeeklyTarget, adjustment.WeeklyReclaim = entry.Issuance.Target, entry.Issuance.Reclaim.Amount
 	}
 	out := WalletApplication{ParticipantID: member.ID, AttemptedAt: entry.RecordedAt, Visibility: "administrator", WalletApplicationSnapshot: WalletApplicationSnapshot{
 		ParticipantName: member.Name, State: "pending", DispatchState: "pending", Reason: "NATIVE_WALLET_ADJUST_PENDING",
 		Unit: "native_wallet", UpdatedAt: &entry.RecordedAt,
 		Details: &WalletApplicationDetails{ActorID: actor, Input: input, UpstreamUserID: member.Binding.UpstreamUserID,
 			EvaluatedBasisHash: entry.basis, Reasons: []string{"NATIVE_WALLET_ADJUST_PENDING"},
-			NativeAdjustment: &nativeWalletAdjustment{BalanceBefore: entry.Issuance.Balance, WeeklyIssuance: true}},
+			NativeAdjustment: adjustment},
 	}}
 	err := tx.QueryRow(ctx, `INSERT INTO wallet_application_requests(actor_id,request_id,request_digest,participant_id,binding_id,attempted_at,snapshot)
 	 VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id::text`, actor, key, entry.basis, member.ID, member.Binding.ID,

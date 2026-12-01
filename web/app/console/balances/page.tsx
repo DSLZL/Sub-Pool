@@ -175,10 +175,12 @@ export default function BalancesPage() {
               { key: "p", label: uiCopy.participant, render: (o) => o.participantName },
               { key: "rec", label: "依据建议", render: (o) => <Mono>{o.rec}</Mono> },
               { key: "b", label: "应用前", align: "right", render: (o) => <Val v={o.before} /> },
-              { key: "g", label: "目标或增减额", align: "right", render: (o) => <Val v={o.adjustment ?? o.target} /> },
+              { key: "g", label: "目标或增减额", align: "right", render: (o) => o.reclaim === null
+                ? <Val v={o.adjustment ?? o.target} />
+                : <span>目标 <Val v={o.target} />（增减 <Val v={o.adjustment} />）</span> },
               { key: "af", label: "读回", align: "right", render: (o) => <Val v={o.after} /> },
               { key: "o", label: uiCopy.result, render: (o) => <Outcome k={o.outcome} /> },
-              { key: "n", label: "说明", render: (o) => <span className="text-[12px] text-muted">{o.note || "—"}</span> },
+              { key: "n", label: "说明", render: (o) => <span className="text-[12px] text-muted">{o.note || "—"}{o.reclaim !== null && <> 回收 <Val v={o.reclaim} /></>}</span> },
               {
                 key: "x",
                 label: "",

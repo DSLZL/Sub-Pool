@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -33,13 +34,22 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 		return entry, nil, "", "", err
 	}
 	var authority []weeklyIssuanceAuthority
-	plan := &weeklyIssuancePlan{}
+	plan := &weeklyIssuancePlan{Contributions: []weeklyIssuanceContribution{}}
+	var calibrationPools []weeklyCalibrationPool
+	calibrate := true
 	anchorFound := false
 	for _, ref := range env.pools {
 		p, err := s.readWeeklyWalletPool(ctx, tx, env.config, ref.ID)
 		if err != nil {
 			return entry, nil, "", "", err
 		}
+		if manual != nil && manual.preview && manual.previewPool == p.ID && p.Eligible {
+			p.Control.CalibrateBalance = true
+			p.Control.AccountID = strings.Join(p.AccountIDs, ",")
+			p.Control.SourceID = env.member.Binding.SourceID
+			p.Control.SourceContinuity = true
+		}
+		calibrate = calibrate && p.Control.CalibrateBalance && p.current(env.config)
 		actor := identity
 		if manual == nil {
 			if !p.current(env.config) {
@@ -47,6 +57,7 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 			}
 			actor, err = s.auth.AuthorizeBackgroundAdmin(ctx, tx, p.Control.ActorID, p.Control.ActorRevision)
 			if auth.BackgroundAuthorityLost(err) {
+				calibrate = false
 				continue
 			}
 			if err != nil {
@@ -59,6 +70,7 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 		 FROM pool_contract_participants WHERE contract_id=$1 AND participant_id=$2 AND binding_id=$3`,
 			p.ContractID, env.member.ID, env.member.Binding.ID).Scan(&units, &total)
 		if errors.Is(err, pgx.ErrNoRows) {
+			calibrate = false
 			continue
 		}
 		if err != nil {
@@ -66,6 +78,14 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 		}
 		if p.ID == anchor {
 			anchorFound, actorID = true, actor.ID
+		}
+		actorRevision := actor.Revision
+		if manual == nil {
+			actorRevision = p.Control.ActorRevision
+		}
+		calibrate = calibrate && total <= shareTotal
+		if calibrate {
+			calibrationPools = append(calibrationPools, weeklyCalibrationPool{p, units, actor.ID, actorRevision})
 		}
 		for _, id := range p.AccountIDs {
 			key := weeklyWalletAccountKey{p.ID, id}
@@ -97,10 +117,6 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 			}
 			if item != nil && item.Phase != "" {
 				plan.Contributions = append(plan.Contributions, *item)
-				actorRevision := actor.Revision
-				if manual == nil {
-					actorRevision = p.Control.ActorRevision
-				}
 				authority = append(authority, weeklyIssuanceAuthority{
 					PoolID: p.ID, PoolRevision: p.Revision, ContractID: p.ContractID, ControlRevision: p.Control.Revision,
 					AccountID: id, AccountRevision: account.Revision, ActorID: actor.ID, ActorRevision: actorRevision,
@@ -111,12 +127,22 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 	if !anchorFound {
 		return entry, issues, "", "", nil
 	}
+	if calibrate && len(calibrationPools) == len(env.pools) {
+		cal, err := s.weeklyCalibrationScope(ctx, tx, env, calibrationPools, book, now)
+		if err != nil {
+			return entry, issues, "", "", err
+		}
+		if cal != nil && (manual != nil || len(cal.scope.Expired) != 0 || len(plan.Contributions) != 0) {
+			entry.calibration = cal
+			authority = append(authority, cal.authority...)
+		}
+	}
 	issues = append(issues, book.apply(plan)...)
 	if len(issues) > 500 {
 		issues = issues[:500]
 	}
 	entry.State = "not_due"
-	if len(plan.Contributions) == 0 {
+	if len(plan.Contributions) == 0 && entry.calibration == nil {
 		if len(issues) != 0 {
 			entry.State = "waiting_estimate"
 			for _, issue := range issues {
@@ -139,8 +165,14 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 	entry.State, entry.Issuance = "ready", plan
 	summarizeWeeklyIssuance(&entry)
 	entry.issuanceRecord = weeklyIssuanceRecord{Authority: authority, PolicyRevision: env.policy.Revision}
+	if entry.calibration != nil {
+		entry.issuanceRecord.Calibration = &entry.calibration.scope
+		if len(plan.Contributions) == 0 {
+			entry.State = "reclaim_ready"
+		}
+	}
 	var grantID string
-	if plan.Amount != "0" {
+	if plan.Amount != "0" || entry.calibration != nil {
 		id, reason, err := s.writeGrant(ctx, tx, env.config, writeWallet, false)
 		if err != nil {
 			return entry, issues, "", "", err
@@ -170,11 +202,15 @@ func weeklyIssuanceBasis(env weeklyWalletGroupEnvironment, anchor string, record
 			contributions[i].Usage = nil
 		}
 	}
-	basis, err := json.Marshal([]any{
+	terms := []any{
 		env.member.ID, env.member.Revision, env.member.Binding.ID, env.member.Binding.UpstreamUserID,
 		env.config.SourceID, env.config.Revision, env.policy.Revision, anchor, record.Authority, record.WalletGrant, contributions,
 		plan.OutstandingDebt, estimation.MoneyScale,
-	})
+	}
+	if record.Calibration != nil {
+		terms = append(terms, record.Calibration)
+	}
+	basis, err := json.Marshal(terms)
 	if err != nil {
 		return "", err
 	}
@@ -205,18 +241,8 @@ func weeklyIssuanceDue(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvi
 			lastFormal = item
 		}
 	}
-	if previous != nil {
-		drift := cycle.End.Sub(previous.End)
-		switch {
-		case drift >= -nativeResetDrift && drift <= nativeResetDrift && view.Observation.At.Before(previous.End):
-			cycle = previous.weeklyWalletCycle
-		case drift <= nativeResetDrift || view.Observation.At.Before(previous.End) || cycle.Start.Before(previous.End.Add(-nativeResetDrift)):
-			return nil, "waiting_estimate", nil
-		default:
-			cycle.Start = maxTime(cycle.Start, previous.End)
-		}
-	}
-	if now.Before(cycle.Start) || !now.Before(cycle.End) {
+	cycle, verified := normalizeWeeklyIssuanceCycle(cycle, view.Observation.At, previous)
+	if !verified || now.Before(cycle.Start) || !now.Before(cycle.End) {
 		return nil, "waiting_estimate", nil
 	}
 	advanced := false

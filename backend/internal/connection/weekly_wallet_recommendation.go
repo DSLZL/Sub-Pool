@@ -207,12 +207,40 @@ func (s *Service) computeWeeklyWalletRecommendation(ctx context.Context, tx pgx.
 		}
 		return out, err
 	}
-	out.Result.Proposal = &weeklyWalletProposal{PeriodEnd: entry.PeriodEnd, Delta: entry.Issuance.Amount, Issuance: entry.Issuance}
-	out.Basis = entry.issuanceRecord
-	read, err := latestWalletRead(ctx, tx, env.member.ID, env.member.Binding.ID, false)
-	if err == nil && read != nil && currentWalletSample(*read, env.config, env.member) && read.ReadAt != nil &&
-		s.monitoringNow().Sub(*read.ReadAt) <= time.Duration(env.policy.StaleAfterSeconds)*time.Second {
-		entry.Issuance.Balance, entry.Issuance.Frozen = read.Balance.Value, read.FrozenBalance.Value
+	proposal, err := s.weeklyIssuanceProposal(ctx, tx, env, entry)
+	if err != nil {
+		return out, err
 	}
-	return out, err
+	if entry.State == "reclaim_ready" && (proposal.Issuance.Reclaim == nil || proposal.Issuance.Reclaim.Amount == "0") {
+		out.Result.State = "not_due"
+		if proposal.Issuance.Reclaim == nil {
+			out.Result.State = "balance_unavailable"
+		}
+		if len(issues) != 0 {
+			out.Result.State = "waiting_estimate"
+			out.Result.Reference, err = s.readWeeklyWalletReference(ctx, tx, env.config, env.policy, env.member, env.pools)
+		}
+		return out, err
+	}
+	out.Result.Proposal, out.Basis = proposal, entry.issuanceRecord
+	return out, nil
+}
+
+func (s *Service) weeklyIssuanceProposal(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, entry weeklyWalletEntry) (*weeklyWalletProposal, error) {
+	read, err := latestWalletRead(ctx, tx, env.member.ID, env.member.Binding.ID, false)
+	if err != nil {
+		return nil, err
+	}
+	if read != nil && currentWalletSample(*read, env.config, env.member) && read.ReadAt != nil &&
+		!entry.RecordedAt.Before(*read.ReadAt) && entry.RecordedAt.Sub(*read.ReadAt) <= time.Duration(env.policy.StaleAfterSeconds)*time.Second {
+		entry.Issuance.Balance, entry.Issuance.Frozen = read.Balance.Value, read.FrozenBalance.Value
+		if entry.calibration != nil && entry.Issuance.Balance != nil && entry.Issuance.Frozen != nil {
+			proof, err := entry.calibration.readProtection(ctx, tx, env, *read.ReadAt)
+			if err != nil {
+				return nil, err
+			}
+			entry.Issuance.applyReclaim(entry.calibration, proof, nil)
+		}
+	}
+	return &weeklyWalletProposal{PeriodEnd: entry.PeriodEnd, Delta: entry.Issuance.nativeDelta(), Issuance: entry.Issuance}, nil
 }

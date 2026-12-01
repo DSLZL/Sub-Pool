@@ -149,6 +149,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 
 	pool := savePool(t, s, token, PoolUpdate{PoolInput: poolInput(c, []ManagedAccount{a, b}, []Participant{member, other, third}, []string{"25", "0.001", "40"})})
 	second := savePool(t, s, token, PoolUpdate{PoolInput: poolInput(c, []ManagedAccount{accountC}, []Participant{member}, []string{"100"})})
+	exec(t, db, `UPDATE pools SET weekly_wallet=weekly_wallet-'calibrate_balance' WHERE id IN ($1,$2)`, pool.PoolID, second.PoolID)
 	aCycle := walletTestCycle(pool.PoolID, a.ID, starts[8], "50")
 	bCycle := walletTestCycle(pool.PoolID, b.ID, starts[9], "30")
 	cCycle := walletTestCycle(second.PoolID, accountC.ID, starts[10], "2")

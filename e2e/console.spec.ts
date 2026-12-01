@@ -1371,7 +1371,7 @@ test("周额度原生链路从可信估算到次周预发", async ({ page }) => 
   const configure = async (autoAllocate: boolean) => {
     const { revision, pool_revision } = await status();
     expect(await post("pools/weekly-wallet/configure", {
-      id: contract.pool_id, revision, pool_revision, enabled: true, auto_allocate: autoAllocate,
+      id: contract.pool_id, revision, pool_revision, enabled: true, auto_allocate: autoAllocate, calibrate_balance: false,
     })).toMatchObject({ state: "enabled", auto_allocate: autoAllocate });
   };
   const estimate = () => post<{ native_weekly: {
@@ -1709,5 +1709,49 @@ test("周额度原生链路从可信估算到次周预发", async ({ page }) => 
     } finally {
       await view.close();
     }
+  });
+  await test.step("C6 启用校准后预演、自动回收和手动确认", async () => {
+    const previous = await ledger();
+    await page.goto(app.origin + "/console/pools");
+    await tab(page, "额度池与份额").click();
+    await button(page, "周额度发放").click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("checkbox", { name: "开启半额预发" }).uncheck();
+    await dialog.getByRole("checkbox", { name: "按应有余额校准" }).check();
+    const save = dialog.getByRole("button", { name: "保存设置", exact: true });
+    await expect(save).toBeDisabled();
+    await dialog.getByRole("button", { name: "校准预演", exact: true }).click();
+    await expect(dialog.getByRole("columnheader", { name: "回收", exact: true })).toBeVisible();
+    await expect(dialog.getByRole("row").filter({ has: page.getByText(member, { exact: true }) }).first()).toBeVisible();
+    expect(await ledger()).toEqual(previous);
+    const [saved] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith("/api/v1/pools/weekly-wallet/configure") && r.request().method() === "POST"),
+      save.click(),
+    ]);
+    expect(await json(saved)).toMatchObject({ calibrate_balance: true, enabled: false, auto_allocate: false });
+    await expect.poll(async () => (await ledger()).length, { timeout: 20_000 }).toBe(previous.length + 1);
+    expect((await ledger())[0]).toEqual(expect.objectContaining({ value: expect.any(Number), notes: expect.stringMatching(/^sub-pool-wallet-/) }));
+    expect((await ledger())[0].value).toBeLessThan(0);
+
+    await adjustFixtureBalance("add", 5, "C6 top-up with calibration enabled");
+    await recalculate({ state: "reclaim_ready", proposal: { issuance: { amount: "0", reclaim: { amount: expect.any(String) } } } });
+    await page.goto(app.origin + "/console/balances");
+    await row(page, member).getByRole("button", { name: "周额度建议", exact: true }).click();
+    await expect(dialog.getByText(/回收 \d+\.\d{2}/)).toBeVisible();
+    await dialog.getByRole("checkbox", { name: "确认专用钱包" }).check();
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith("/api/v1/pools/weekly-wallet/apply") && r.request().method() === "POST"),
+      dialog.getByRole("button", { name: "回收过期余额", exact: true }).click(),
+    ]);
+    const result = await json<{ state: string; application_id: string; issuance: { target: string; delta: string } }>(response);
+    expect(result.state).toBe("applied");
+    expect(Number(result.issuance.delta)).toBeLessThan(0);
+    expect(await user()).toMatchObject({ balance: Number(result.issuance.target) });
+    await expect(dialog.getByText(/回收已确认/)).toBeVisible();
+    await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+    await tab(page, "调整记录").click();
+    const operation = page.getByRole("row").filter({ has: page.getByRole("cell", { name: result.application_id, exact: true }) }).filter({ hasText: member });
+    await expect(operation.getByText(/目标.*增减.*-/)).toBeVisible();
+    await expect(operation.getByText(/回收/)).toBeVisible();
   });
 });

@@ -142,6 +142,8 @@ const nativeAdjustmentReceipt = z.object({
     evaluated_basis_hash: hash, recommendation_basis_hash: hash.nullable(), reasons: z.array(z.enum(nativeAdjustmentReasons)).length(1),
     native_adjustment: z.object({
       balance_before: nativeMoney.nullable(), balance_after: nativeMoney.nullable(), ledger_id: revision.optional(), weekly_issuance: z.literal(true).optional(),
+      weekly_target: nativeMoney.optional(), weekly_reclaim: nativeMoney.refine(value => !value.startsWith("-")).optional(),
+      weekly_available_after: nativeMoney.optional(),
     }).strict(),
   }).strict().nullable(),
 }).strict().refine(value => {
@@ -154,8 +156,11 @@ const nativeAdjustmentReceipt = z.object({
   const detail = value.details;
   if (value.visibility === "participant_summary") return detail === null;
   if (!detail || detail.input.participant_id !== value.participant_id || detail.reasons[0] !== value.reason) return false;
-  const { ledger_id, balance_before, balance_after, weekly_issuance } = detail.native_adjustment;
-  if (weekly_issuance ? detail.input.native_delta.startsWith("-") : balance_before === null) return false;
+  const { ledger_id, balance_before, balance_after, weekly_issuance, weekly_target, weekly_reclaim, weekly_available_after } = detail.native_adjustment;
+  if ((weekly_target === undefined) !== (weekly_reclaim === undefined)) return false;
+  if (weekly_target !== undefined && (!weekly_issuance || balance_before === null)) return false;
+  if (weekly_available_after !== undefined && (weekly_target === undefined || value.state !== "applied" || balance_after === null)) return false;
+  if (weekly_issuance ? detail.input.native_delta.startsWith("-") && weekly_target === undefined : balance_before === null) return false;
   return value.state === "applied" ? ledger_id !== undefined && (weekly_issuance || balance_after !== null) : ledger_id === undefined && balance_after === null;
 });
 const reconciledApplication = z.union([simulatedApplication, nativeAdjustmentReceipt]);
