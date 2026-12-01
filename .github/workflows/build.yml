@@ -497,7 +497,9 @@ jobs:
       # 只读复用 go-test 分片的缓存，不用 go-build 的：go-build 带 -trimpath，
       # 编译参数不同，e2e 里普通的 go build 一个包都命中不了。
       # other 分片编过 cmd/sub-pool、cmd/fakesub2api 依赖的全部普通包。
+      # 每个分片的归档都包含只读的 Go 模块目录，每个浏览器作业只恢复一份。
       - name: Restore Go cache (packages)
+        if: matrix.suite == 'functional'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -547,6 +549,14 @@ jobs:
           docker exec "${{ job.services.postgres.id }}" psql -X -q -U sub_pool -d subpool_test_ci \
             -c "ALTER SYSTEM SET fsync = off" -c "ALTER SYSTEM SET synchronous_commit = off" \
             -c "ALTER SYSTEM SET full_page_writes = off" -c "SELECT pg_reload_conf()"
+      - name: Install Playwright Chromium
+        shell: bash
+        run: |
+          install_browser=(node node_modules/@playwright/test/cli.js install --with-deps --only-shell chromium)
+          if ! "${install_browser[@]}"; then
+            echo "::warning::Playwright installation failed. Retrying once."
+            "${install_browser[@]}"
+          fi
       - name: Run Playwright
         shell: bash
         env:
@@ -556,7 +566,6 @@ jobs:
           GREP: ${{ matrix.grep }}
           GREP_INVERT: ${{ matrix.grep-invert }}
         run: |
-          node node_modules/@playwright/test/cli.js install --with-deps --only-shell chromium
           args=(--config e2e/playwright.config.ts --fully-parallel --workers "$WORKERS")
           if [ -n "$GREP" ]; then args+=(--grep "$GREP"); fi
           if [ -n "$GREP_INVERT" ]; then args+=(--grep-invert "$GREP_INVERT"); fi

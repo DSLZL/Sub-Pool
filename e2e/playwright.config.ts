@@ -2,6 +2,7 @@ import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
   testDir: ".",
+  globalSetup: "./services.ts",
   workers: 1,
   timeout: 180_000,
   expect: { timeout: 12_000 },

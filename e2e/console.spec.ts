@@ -1732,6 +1732,10 @@ test("周额度原生链路从可信估算到次周预发", async ({ page }) => 
     await expect.poll(async () => (await ledger()).length, { timeout: 20_000 }).toBe(previous.length + 1);
     expect((await ledger())[0]).toEqual(expect.objectContaining({ value: expect.any(Number), notes: expect.stringMatching(/^sub-pool-wallet-/) }));
     expect((await ledger())[0].value).toBeLessThan(0);
+    // The upstream ledger can show the debit before Sub-Pool confirms its receipt.
+    await expect.poll(async () => (await status()).issuances, { timeout: 20_000 }).toEqual(expect.arrayContaining([
+      expect.objectContaining({ participant_id: participantId, phase: "reclaim", state: "applied", application_id: expect.any(String) }),
+    ]));
 
     await adjustFixtureBalance("add", 5, "C6 top-up with calibration enabled");
     await recalculate({ state: "reclaim_ready", proposal: { issuance: { amount: "0", reclaim: { amount: expect.any(String) } } } });

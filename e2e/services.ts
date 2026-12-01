@@ -10,6 +10,11 @@ import { promisify } from "node:util";
 export const fixtureKey = "adm_sc_test_only_secret";
 export const fixtureBearer = "Bearer fixture-admin-token";
 const exec = promisify(execFile);
+const standalone = resolve("web", ".next", "standalone", "web");
+
+export default async function prepareStandalone() {
+  await cp(resolve("web", ".next", "static"), join(standalone, ".next", "static"), { recursive: true });
+}
 
 type BrowserEvent =
   | { kind: "reset_weekly_data" | "lose_balance_reply" }
@@ -121,8 +126,6 @@ export async function startServices() {
   try {
     await run("go", ["-C", "backend", "build", "-o", goExe("fakesub2api"), "./cmd/fakesub2api"], "Build Sub2API fixture", 90_000);
     await run("go", ["-C", "backend", "build", "-o", goExe("sub-pool"), "./cmd/sub-pool"], "Build Go server", 90_000);
-    const standalone = join(root, "web", ".next", "standalone", "web");
-    await cp(join(root, "web", ".next", "static"), join(standalone, ".next", "static"), { recursive: true });
     await sql("CREATE DATABASE " + dbName);
     dbCreated = true;
 
