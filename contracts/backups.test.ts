@@ -17,8 +17,10 @@ const plan = () => ({
 });
 
 test("backups require complete current table counts, protected material and explicit runtime exclusions", () => {
-  assert.equal(backupsVersion, "backup-v2"); assert.equal(backupManifest.parse(manifest()).tables.length, 58);
-  const beforeIssuance = ["weekly_wallet_recommendations", "weekly_wallet_issuance_phases", "weekly_wallet_issuances"];
+  assert.equal(backupsVersion, "backup-v2"); assert.equal(backupManifest.parse(manifest()).tables.length, 59);
+  const beforeCycleResolutions = ["weekly_wallet_cycle_resolutions"];
+  const beforeRecommendations = [...beforeCycleResolutions, "weekly_wallet_recommendations"];
+  const beforeIssuance = [...beforeRecommendations, "weekly_wallet_issuance_phases", "weekly_wallet_issuances"];
   const beforeNativeFinancial = [...beforeIssuance, "native_wallet_financial_samples"];
   const beforeGroups = [...beforeNativeFinancial, "weekly_wallet_groups"];
   const beforeGrants = [...beforeGroups, "upstream_write_grants"];
@@ -26,7 +28,7 @@ test("backups require complete current table counts, protected material and expl
   const beforeWallet = [...beforeUsage, "weekly_wallet_allocations"];
   const beforeWeekly = [...beforeWallet, "native_weekly_estimates"];
   const temporary = [...beforeWeekly, "temporary_events", "temporary_exits", "temporary_rounds"];
-  for (const removed of [beforeIssuance, beforeNativeFinancial, beforeGroups, beforeGrants, beforeUsage, beforeWallet, beforeWeekly, ...[[], ["wallet_automation"], ["wallet_automation", "wallet_application_results"], ["wallet_automation", "wallet_application_results", "pricing_changes", "pricing_events"], ["wallet_automation", "wallet_application_results", "pricing_changes", "pricing_events", "dispatch_events", "dispatch_pauses"], ["wallet_automation", "wallet_application_results", "pricing_changes", "pricing_events", "dispatch_events", "dispatch_pauses", "announcement_reads"]].map(older => [...temporary, ...older])]) {
+  for (const removed of [beforeCycleResolutions, beforeRecommendations, beforeIssuance, beforeNativeFinancial, beforeGroups, beforeGrants, beforeUsage, beforeWallet, beforeWeekly, ...[[], ["wallet_automation"], ["wallet_automation", "wallet_application_results"], ["wallet_automation", "wallet_application_results", "pricing_changes", "pricing_events"], ["wallet_automation", "wallet_application_results", "pricing_changes", "pricing_events", "dispatch_events", "dispatch_pauses"], ["wallet_automation", "wallet_application_results", "pricing_changes", "pricing_events", "dispatch_events", "dispatch_pauses", "announcement_reads"]].map(older => [...temporary, ...older])]) {
     const legacy = { ...manifest(), tables: manifest().tables.filter(table => !removed.includes(table.name)) };
     assert.ok(backupManifest.safeParse(legacy).success);
     assert.ok(backupFile.safeParse({ archive: { ...archive(), ...legacy }, filename: `sub-pool-${id}.spbak`, content }).success);
@@ -40,12 +42,17 @@ test("backups require complete current table counts, protected material and expl
   assert.equal(backupsOutputs.list.safeParse({ version: backupsVersion, key_available: true, archives: [archive(), archive()], next_after: null }).success, false);
   const streamed = { ...archive(), format: "sub-pool-pg-v2", scope: "full", bytes: "500000000",
     excluded: ["auth_sessions", "backup_archives", "backup_blob_chunks", "backup_blobs", "monitoring_worker", "restore_plans"] };
+  assert.equal(streamed.tables.at(-1)?.name, "weekly_wallet_cycle_resolutions");
   assert.ok(backupFile.safeParse({ archive: streamed, filename: `sub-pool-${id}.spbak` }).success);
   const upgradeExcluded = ["auth_sessions", "background_work_claims", "backup_archives", "backup_blob_chunks", "backup_blobs", "monitoring_worker",
     "restore_plans", "upstream_request_budgets", "usage_fact_projections", "usage_projection_progress", "weekly_observation_checkpoints", "weekly_observation_projections"];
   assert.ok(backupArchive.safeParse({ ...streamed, excluded: upgradeExcluded }).success);
   assert.ok(backupArchive.safeParse({ ...streamed, excluded: [...upgradeExcluded, "weekly_wallet_recommendation_queue"] }).success);
-  assert.ok(backupArchive.safeParse({ ...streamed, excluded: upgradeExcluded, tables: streamed.tables.filter(table => table.name !== "weekly_wallet_recommendations") }).success);
+  assert.ok(backupArchive.safeParse({
+    ...streamed, excluded: [...upgradeExcluded, "weekly_wallet_recommendation_queue"],
+    tables: streamed.tables.filter(table => !beforeCycleResolutions.includes(table.name)),
+  }).success);
+  assert.ok(backupArchive.safeParse({ ...streamed, excluded: upgradeExcluded, tables: streamed.tables.filter(table => !beforeRecommendations.includes(table.name)) }).success);
   assert.equal(backupArchive.safeParse({ ...streamed, excluded: upgradeExcluded.slice(0, -1) }).success, false);
   assert.ok(backupArchive.safeParse({ ...streamed, tables: streamed.tables.filter(table => !beforeIssuance.includes(table.name)) }).success);
   assert.equal(backupFile.safeParse({ archive: streamed, filename: `sub-pool-${id}.spbak`, content }).success, false);
@@ -61,6 +68,27 @@ test("restore receipts distinguish before-image, completion and manual review fr
   assert.equal(restoreChecks.parse(checks).connection_state, "verification_required");
   assert.equal(restoreChecks.safeParse({ ...checks, connection_state: "assumed_verified" }).success, false);
   assert.equal(restoreChecks.safeParse({ ...checks, remote_effects: "replayed" }).success, false);
+});
+
+test("light restore receipts retain the clear counts issued before weekly cycle reviews", () => {
+  const light = new Set([
+    "auth_api_keys", "auth_users", "connection_config", "connection_sources", "estimate_config", "managed_accounts",
+    "monitoring_config", "notification_config", "observation_management", "participant_bindings", "participants",
+    "pool_contract_accounts", "pool_contract_participants", "pool_contracts", "pools", "security_config", "source_blocks",
+    "system_settings", "upstream_write_grants", "wallet_automation",
+  ]);
+  const base = manifest();
+  const receipt = { ...plan(), source_bytes: "500", source: {
+    ...base, format: "sub-pool-pg-v2", scope: "light", tables: base.tables.filter(table => light.has(table.name)),
+    excluded: ["auth_sessions", "backup_archives", "backup_blob_chunks", "backup_blobs", "monitoring_worker", "restore_plans"],
+  }, cleared_tables: base.tables.filter(table => !light.has(table.name)) };
+  assert.ok(restorePlan.safeParse(receipt).success);
+  assert.ok(restorePlan.safeParse({
+    ...receipt, cleared_tables: receipt.cleared_tables.filter(table => table.name !== "weekly_wallet_cycle_resolutions"),
+  }).success);
+  assert.equal(restorePlan.safeParse({
+    ...receipt, cleared_tables: receipt.cleared_tables.filter(table => table.name !== "notifications"),
+  }).success, false);
 });
 
 test("backup commands reject filename-only uploads, missing acknowledgement and oversized material before dispatch", async () => {

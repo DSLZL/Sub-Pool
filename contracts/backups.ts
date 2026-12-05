@@ -15,7 +15,7 @@ export const backupTables = [
   "source_blocks", "system_events", "system_settings", "temporary_events", "temporary_exits", "temporary_rounds", "upstream_write_grants",
   "usage_attributions", "usage_capture_facts", "usage_captures", "usage_day_jobs", "usage_events",
 	"wallet_application_requests", "wallet_application_results", "wallet_automation", "wallet_reads", "wallet_recommendations", "weekly_wallet_allocations", "weekly_wallet_groups",
-  "weekly_wallet_issuance_phases", "weekly_wallet_issuances", "weekly_wallet_recommendations",
+  "weekly_wallet_issuance_phases", "weekly_wallet_issuances", "weekly_wallet_recommendations", "weekly_wallet_cycle_resolutions",
 ] as const;
 const lightTableNames = new Set([
   "auth_users", "auth_api_keys", "connection_config", "connection_sources", "estimate_config", "managed_accounts",
@@ -24,11 +24,11 @@ const lightTableNames = new Set([
   "system_settings", "upstream_write_grants", "wallet_automation",
 ]);
 const lightTables = backupTables.filter(name => lightTableNames.has(name));
-const clearedTables = backupTables.filter(name => !lightTableNames.has(name));
 const scope = z.enum(["full", "light"]);
 export type BackupScope = z.infer<typeof scope>;
 // Keep protected files/receipts readable after an upgrade; Go alone decides restore compatibility.
-const beforeWeeklyRecommendations = backupTables.filter(name => name !== "weekly_wallet_recommendations");
+const beforeWeeklyCycleResolutions = backupTables.filter(name => name !== "weekly_wallet_cycle_resolutions");
+const beforeWeeklyRecommendations = beforeWeeklyCycleResolutions.filter(name => name !== "weekly_wallet_recommendations");
 const beforeWeeklyIssuance = beforeWeeklyRecommendations.filter(name => name !== "weekly_wallet_issuances" && name !== "weekly_wallet_issuance_phases");
 const beforeNativeFinancial = beforeWeeklyIssuance.filter(name => name !== "native_wallet_financial_samples");
 const beforeWeeklyWalletGroups = beforeNativeFinancial.filter(name => name !== "weekly_wallet_groups");
@@ -42,6 +42,8 @@ const beforeWalletResults = beforeWalletAutomation.filter(name => name !== "wall
 const beforePricing = beforeWalletResults.filter(name => name !== "pricing_changes" && name !== "pricing_events");
 const beforeDispatch = beforePricing.filter(name => name !== "dispatch_events" && name !== "dispatch_pauses");
 const legacyTables = [beforeNativeFinancial, beforeWeeklyWalletGroups, beforeWriteGrants, beforeUsageDays, beforeWeeklyWallet, beforeNativeWeekly, beforeTemporary, beforeWalletAutomation, beforeWalletResults, beforePricing, beforeDispatch, beforeDispatch.filter(name => name !== "announcement_reads")];
+const fullTableSets = [backupTables, beforeWeeklyCycleResolutions, beforeWeeklyRecommendations, beforeWeeklyIssuance];
+const clearedTableSets = [backupTables, beforeWeeklyCycleResolutions].map(tables => tables.filter(name => !lightTableNames.has(name)));
 const timestamp = session.shape.created_at.regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/);
 const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
 const count = z.union([z.literal("0"), revision]);
@@ -62,10 +64,10 @@ export const backupManifest = z.object({
   if (v.tables.reduce((sum, table) => sum + BigInt(table.rows), 0n) !== BigInt(v.rows)) return false;
   if (v.format === backupStreamFormat) {
     return v.excluded.length !== 4 && v.scope !== undefined && (v.scope === "light" ? matchingTables(v.tables, lightTables)
-      : [backupTables, beforeWeeklyRecommendations, beforeWeeklyIssuance].some(tables => matchingTables(v.tables, tables)));
+      : fullTableSets.some(tables => matchingTables(v.tables, tables)));
   }
   return v.scope !== "light" && BigInt(v.rows) <= 250000n && v.tables.every(table => BigInt(table.rows) <= 100000n)
-    && [backupTables, beforeWeeklyRecommendations, beforeWeeklyIssuance, ...legacyTables].some(tables => matchingTables(v.tables, tables));
+    && [...fullTableSets, ...legacyTables].some(tables => matchingTables(v.tables, tables));
 });
 export const backupArchive = backupManifest.safeExtend({
   id: objectID, kind: z.enum(["export", "pre_restore"]), created_at: timestamp, actor_username: z.string().min(1).max(256),
@@ -94,7 +96,7 @@ export const restorePlan = z.object({
   && (v.reviewed_at === null || v.state === "applied")
   && (v.state !== "blocked" || v.blockers.length > 0)
   && (v.source.format !== backupStreamFormat || v.source_bytes !== undefined)
-  && (v.source.scope === "light" ? matchingTables(v.cleared_tables ?? [], clearedTables) : !v.cleared_tables?.length)
+  && (v.source.scope === "light" ? clearedTableSets.some(tables => matchingTables(v.cleared_tables ?? [], tables)) : !v.cleared_tables?.length)
   && (!v.before_downloaded || v.state === "ready" && !!v.source_bytes && !!v.before_archive_id));
 export const restoreChecks = z.object({
   plan_id: objectID, applied_at: timestamp, source: backupManifest, sessions: z.literal("prior_sessions_removed"), active_api_keys: count,
