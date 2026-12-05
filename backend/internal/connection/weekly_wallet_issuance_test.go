@@ -9,8 +9,8 @@ import (
 func TestWeeklyIssuanceUsesConfirmedCreditAndCarriesExcessOnce(t *testing.T) {
 	start := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	key := weeklyWalletAccountKey{"pool", "account"}
-	cycle := weeklyWalletCycle{key, start, start.Add(nativeWeek)}
-	next := weeklyWalletCycle{key, cycle.End, cycle.End.Add(nativeWeek)}
+	cycle := weeklyWalletCycle{weeklyWalletAccountKey: key, Start: start, End: start.Add(nativeWeek)}
+	next := weeklyWalletCycle{weeklyWalletAccountKey: key, Start: cycle.End, End: cycle.End.Add(nativeWeek)}
 	advance := weeklyIssuancePosition{
 		weeklyIssuanceContribution: weeklyIssuanceContribution{weeklyWalletCycle: cycle, Phase: "advance", Gross: "50", Amount: "50"},
 		origin:                     "issuance:1:0",
@@ -43,15 +43,15 @@ func TestWeeklyIssuanceUsesConfirmedCreditAndCarriesExcessOnce(t *testing.T) {
 	request.State, request.DispatchState = "applied", "confirmed"
 	request.Details.NativeAdjustment.BalanceAfter, request.Details.NativeAdjustment.LedgerID = &oldTarget, "1"
 	result, _ := json.Marshal(request)
-	credited, proven := legacyWeeklyCredit(original, result, p)
+	credited, ledgerID, proven := legacyWeeklyCredit(original, result, p)
 	advance.Amount, advance.origin = credited, "legacy:single:1"
 	remaining := weeklyIssuancePlan{Contributions: []weeklyIssuanceContribution{{weeklyWalletCycle: cycle, Phase: "settlement", Gross: "100"}}}
-	if issues := (weeklyIssuanceBook{advance}).apply(&remaining); !proven || credited != "20" || remaining.Amount != "80" || len(issues) != 0 {
+	if issues := (weeklyIssuanceBook{advance}).apply(&remaining); !proven || credited != "20" || ledgerID != "1" || remaining.Amount != "80" || len(issues) != 0 {
 		t.Fatalf("expected credit 80 based on old native credit 20: %+v %v", remaining, issues)
 	}
 	request.Details.Input.NativeDelta = "-20"
 	mismatched, _ := json.Marshal(request)
-	if _, ok := legacyWeeklyCredit(original, mismatched, p); ok {
+	if _, _, ok := legacyWeeklyCredit(original, mismatched, p); ok {
 		t.Fatal("accepted a mismatched adjustment as legacy proof")
 	}
 }

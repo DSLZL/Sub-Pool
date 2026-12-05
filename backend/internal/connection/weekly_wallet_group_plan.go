@@ -13,8 +13,17 @@ type weeklyWalletAccountKey struct {
 
 type weeklyWalletCycle struct {
 	weeklyWalletAccountKey
-	Start time.Time `json:"period_start"`
-	End   time.Time `json:"period_end"`
+	Start      time.Time  `json:"period_start"`
+	End        time.Time  `json:"period_end"`
+	AnchorEnd  *time.Time `json:"anchor_end,omitempty"`
+	Resolution string     `json:"cycle_resolution,omitempty"`
+}
+
+func (cycle weeklyWalletCycle) phaseEnd() time.Time {
+	if cycle.AnchorEnd != nil {
+		return *cycle.AnchorEnd
+	}
+	return cycle.End
 }
 
 type weeklyWalletContribution struct {

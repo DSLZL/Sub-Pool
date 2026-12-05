@@ -41,17 +41,18 @@ type weeklyWalletPool struct {
 }
 
 type WeeklyWalletStatus struct {
-	PoolID            string              `json:"pool_id"`
-	PoolRevision      string              `json:"pool_revision"`
-	Revision          string              `json:"revision"`
-	Enabled           bool                `json:"enabled"`
-	AutoAllocate      bool                `json:"auto_allocate"`
-	CalibrateBalance  bool                `json:"calibrate_balance"`
-	State             string              `json:"state"`
-	Entries           []weeklyWalletEntry `json:"entries"`
-	Groups            []weeklyWalletEntry `json:"groups,omitempty"`
-	Issuances         []weeklyWalletEntry `json:"issuances,omitempty"`
-	FirstWeekCapacity map[string]string   `json:"first_week_capacity,omitempty"`
+	PoolID            string                      `json:"pool_id"`
+	PoolRevision      string                      `json:"pool_revision"`
+	Revision          string                      `json:"revision"`
+	Enabled           bool                        `json:"enabled"`
+	AutoAllocate      bool                        `json:"auto_allocate"`
+	CalibrateBalance  bool                        `json:"calibrate_balance"`
+	State             string                      `json:"state"`
+	Entries           []weeklyWalletEntry         `json:"entries"`
+	Groups            []weeklyWalletEntry         `json:"groups,omitempty"`
+	Issuances         []weeklyWalletEntry         `json:"issuances,omitempty"`
+	FirstWeekCapacity map[string]string           `json:"first_week_capacity,omitempty"`
+	CycleConflicts    []weeklyWalletCycleConflict `json:"cycle_conflicts,omitempty"`
 }
 
 type WeeklyWalletInput struct {
@@ -195,6 +196,9 @@ func (s *Service) weeklyWalletStatus(ctx context.Context, tx pgx.Tx, c storedCon
 	}
 	if err == nil {
 		out.Issuances, err = listWeeklyIssuances(ctx, tx, p.ID)
+	}
+	if err == nil {
+		out.CycleConflicts, err = s.weeklyWalletCycleConflicts(ctx, tx, c, p, out)
 	}
 	return out, err
 }

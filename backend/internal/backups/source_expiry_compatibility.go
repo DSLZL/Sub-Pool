@@ -130,6 +130,21 @@ func compatibleSnapshot(shape schema, data snapshot) (snapshot, error) {
 	if data.SchemaFingerprint == shape.Fingerprint && reflect.DeepEqual(data.Migrations, shape.Migrations) {
 		return data, nil
 	}
+	if _, present := shape.Migrations[weeklyWalletCycleResolutionMigration]; present {
+		previous, err := schemaBeforeWeeklyCycleResolutions(shape)
+		if err != nil {
+			return snapshot{}, err
+		}
+		upgraded, err := compatibleSnapshot(previous, data)
+		if err != nil || len(upgraded.Tables) != len(archiveBusinessTables(previous)) {
+			return snapshot{}, ErrSchema
+		}
+		upgraded.Tables = append(slices.Clone(upgraded.Tables), tableData{
+			Name: weeklyWalletCycleResolutionTable, Columns: names(shape.Tables[weeklyWalletCycleResolutionTable].Columns), Rows: []json.RawMessage{},
+		})
+		upgraded.SchemaFingerprint, upgraded.Migrations = shape.Fingerprint, shape.Migrations
+		return upgraded, nil
+	}
 	if _, present := shape.Migrations[weeklyCalibrationMigration]; present {
 		previous, err := schemaBeforeWeeklyCalibration(shape)
 		if err != nil {

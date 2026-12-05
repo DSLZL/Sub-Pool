@@ -179,7 +179,7 @@ func (s *Service) nativeWalletFinancialBasis(ctx context.Context, tx pgx.Tx, env
 				return nativeWalletFinancialSnapshot{}, nil
 			}
 			out.Cycles = append(out.Cycles, nativeWalletFinancialCycle{
-				weeklyWalletCycle: weeklyWalletCycle{key, start.UTC(), end.UTC()},
+				weeklyWalletCycle: weeklyWalletCycle{weeklyWalletAccountKey: key, Start: start.UTC(), End: end.UTC()},
 				ContractID:        pool.ContractID, AccountRevision: account.Revision, CostVersion: plan.CostVersion,
 			})
 			if advice {

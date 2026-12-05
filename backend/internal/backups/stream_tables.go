@@ -220,7 +220,7 @@ func (s *Service) loadStreamCandidate(ctx context.Context, tx pgx.Tx, shape sche
 		return footer, ErrInvalid
 	}
 	sourceShape := shape
-	for _, previous := range []func(schema) (schema, error){schemaBeforeWeeklyCalibration, schemaBeforeScheduledWallets, schemaBeforeUsageSegments, schemaBeforeReadProjections, schemaBeforeBackgroundWorkers, schemaBeforeBackgroundMonitoring, schemaBeforeBackgroundAuthority, schemaBeforeWeeklyIssuance, schemaBeforeSourceExpiry} {
+	for _, previous := range []func(schema) (schema, error){schemaBeforeWeeklyCycleResolutions, schemaBeforeWeeklyCalibration, schemaBeforeScheduledWallets, schemaBeforeUsageSegments, schemaBeforeReadProjections, schemaBeforeBackgroundWorkers, schemaBeforeBackgroundMonitoring, schemaBeforeBackgroundAuthority, schemaBeforeWeeklyIssuance, schemaBeforeSourceExpiry} {
 		if meta.SchemaFingerprint == sourceShape.Fingerprint && reflect.DeepEqual(meta.Migrations, sourceShape.Migrations) {
 			break
 		}

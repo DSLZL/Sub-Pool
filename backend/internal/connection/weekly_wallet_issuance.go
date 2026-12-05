@@ -118,6 +118,9 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 		if err != nil {
 			return entry, err
 		}
+		if entry.State == "reclaim_ready" && !protection.hasRecoverableCredit() {
+			return entry, weeklyIssuanceBlock("ISSUANCE_PLAN_UNAVAILABLE")
+		}
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return entry, err
@@ -246,11 +249,23 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 			return nil, weeklyIssuanceBlock("ISSUANCE_PLAN_UNAVAILABLE")
 		}
 		current.Issuance.Balance, current.Issuance.Frozen = entry.Issuance.Balance, entry.Issuance.Frozen
-		if current.calibration != nil && !current.Issuance.applyReclaim(current.calibration, protection, cap) && current.State == "reclaim_ready" {
-			if current.Issuance.Balance == nil || current.Issuance.Frozen == nil {
-				return nil, weeklyIssuanceBlock("WALLET_FIELDS_UNVERIFIED")
+		if current.calibration != nil {
+			proof, err := current.calibration.readProtection(ctx, tx, env, protection.Cutoff)
+			if err != nil {
+				return nil, err
 			}
-			return nil, weeklyIssuanceBlock("ISSUANCE_PLAN_UNAVAILABLE")
+			if err = s.verifyWeeklyReclaimLedger(ctx, tx, env.config, kind, secret, env.member, proof); err != nil {
+				return nil, err
+			}
+			if !current.Issuance.applyReclaim(current.calibration, proof, cap) {
+				if current.Issuance.Balance == nil || current.Issuance.Frozen == nil {
+					return nil, weeklyIssuanceBlock("WALLET_FIELDS_UNVERIFIED")
+				}
+				return nil, weeklyIssuanceBlock("ISSUANCE_PLAN_UNAVAILABLE")
+			}
+			if current.State == "reclaim_ready" && current.Issuance.Reclaim.Amount == "0" {
+				return nil, weeklyIssuanceBlock("ISSUANCE_PLAN_UNAVAILABLE")
+			}
 		}
 	}
 	if creditBlocker != "" && weeklyWalletAmount(current.Issuance.nativeDelta()).Sign() > 0 {
@@ -357,6 +372,28 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 				if entry.Issuance.Reclaim != nil {
 					for _, cycle := range entry.Issuance.Reclaim.Cycles {
 						if !now.Before(cycle.End) {
+							return false, nil
+						}
+					}
+					if entry.Issuance.Reclaim.Amount != "0" {
+						if current.calibration == nil {
+							return false, nil
+						}
+						balance, frozen, verified := s.nativeWalletUserFields(allowUpstreamWait(ctx), env.config, kind, secret, env.member.Binding.UpstreamUserID)
+						if !verified {
+							return false, nil
+						}
+						proof, err := current.calibration.readProtection(ctx, dispatch, env, s.monitoringNow().Truncate(time.Microsecond))
+						if err != nil {
+							return false, err
+						}
+						if err = s.verifyWeeklyReclaimLedger(ctx, dispatch, env.config, kind, secret, env.member, proof); err != nil {
+							return false, err
+						}
+						current.Issuance.Balance, current.Issuance.Frozen = balance, frozen
+						cap := weeklyWalletAmount(entry.Issuance.Reclaim.Amount)
+						if !current.Issuance.applyReclaim(current.calibration, proof, cap) || current.Issuance.nativeDelta() != entry.Issuance.nativeDelta() ||
+							!sameWeeklyRecoveries(current.Issuance.Reclaim.Recoveries, entry.Issuance.Reclaim.Recoveries) {
 							return false, nil
 						}
 					}

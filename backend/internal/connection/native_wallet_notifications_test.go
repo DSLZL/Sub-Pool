@@ -372,7 +372,7 @@ func TestNativeBalanceBaselineUsesIssuanceAndEffectiveCycles(t *testing.T) {
 		SampledAt: now.Add(-time.Minute), CheckedAt: now.Add(-time.Minute),
 		Snapshot: nativeWalletFinancialSnapshot{Balance: &threshold, Issuance: "100", ConfirmedID: "group:1", MonitoringRevision: "2",
 			Cycles: []nativeWalletFinancialCycle{{weeklyWalletCycle: weeklyWalletCycle{
-				weeklyWalletAccountKey{"p", "a"}, now.Add(-time.Hour), now.Add(nativeWeek - time.Hour)}, ContractID: "1", AccountRevision: "1"}}}}
+				weeklyWalletAccountKey: weeklyWalletAccountKey{"p", "a"}, Start: now.Add(-time.Hour), End: now.Add(nativeWeek - time.Hour)}, ContractID: "1", AccountRevision: "1"}}}}
 	current := previous
 	current.SampledAt, current.CheckedAt, current.Snapshot.Balance = now, now, &below
 	current.Snapshot.Cycles = append([]nativeWalletFinancialCycle{}, previous.Snapshot.Cycles...)

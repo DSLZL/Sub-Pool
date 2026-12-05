@@ -24,6 +24,7 @@ type weeklyLegacyDebt struct {
 
 func readLegacyWeeklyIssuanceBook(ctx context.Context, tx pgx.Tx, member Participant) (weeklyIssuanceBook, error) {
 	rows, err := tx.Query(ctx, `SELECT w.origin,w.pool_id,w.account_id,w.period_end,w.phase,w.recorded_at,w.snapshot,r.snapshot,`+walletApplicationSnapshotSQL+`,
+		(SELECT x.recorded_at FROM wallet_application_results x WHERE x.application_id=w.application_id ORDER BY x.id DESC LIMIT 1),
 		w.application_id IS NOT NULL AND count(*) OVER (PARTITION BY w.application_id)>1
 	 FROM (
 	  SELECT 'legacy:single:'||id::text AS origin,pool_id,account_id,period_end,phase,recorded_at,snapshot,binding_id,application_id
@@ -54,21 +55,22 @@ func readLegacyWeeklyIssuanceBook(ctx context.Context, tx pgx.Tx, member Partici
 		var pool, account *string
 		var end, recorded time.Time
 		var raw, request, result []byte
+		var confirmed *time.Time
 		var sharedReceipt bool
-		if err = rows.Scan(&origin, &pool, &account, &end, &phase, &recorded, &raw, &request, &result, &sharedReceipt); err != nil {
+		if err = rows.Scan(&origin, &pool, &account, &end, &phase, &recorded, &raw, &request, &result, &confirmed, &sharedReceipt); err != nil {
 			return nil, err
 		}
-		credited, proven := legacyWeeklyCredit(request, result, member)
+		credited, ledgerID, proven := legacyWeeklyCredit(request, result, member)
 		proven = proven && !sharedReceipt
 		if pool != nil && account != nil {
 			var old weeklyWalletPlan
 			if err = json.Unmarshal(raw, &old); err != nil {
 				return nil, err
 			}
-			cycle := weeklyWalletCycle{weeklyWalletAccountKey{*pool, *account}, end.UTC().Add(-7 * 24 * time.Hour), end.UTC()}
+			cycle := weeklyWalletCycle{weeklyWalletAccountKey: weeklyWalletAccountKey{*pool, *account}, Start: end.UTC().Add(-nativeWeek), End: end.UTC()}
 			position := weeklyIssuancePosition{weeklyIssuanceContribution: weeklyIssuanceContribution{
 				weeklyWalletCycle: cycle, Phase: phase, Gross: old.Gross, Amount: credited,
-			}, origin: origin, ambiguous: !proven}
+			}, origin: origin, ambiguous: !proven, recordedAt: recorded, confirmedAt: confirmed, ledgerID: ledgerID}
 			key := weeklyLegacyPhase{cycle.weeklyWalletAccountKey, cycle.End, phase}
 			used := weeklyWalletAmount(old.OpeningDebt)
 			if phase == "advance" && used != nil && used.Sign() > 0 {
@@ -102,9 +104,11 @@ func readLegacyWeeklyIssuanceBook(ctx context.Context, tx pgx.Tx, member Partici
 			if !found {
 				position := weeklyIssuancePosition{weeklyIssuanceContribution: weeklyIssuanceContribution{
 					weeklyWalletCycle: cycle, Phase: item.Phase, Gross: item.Gross, Amount: "0",
-				}, origin: fmt.Sprintf("%s:%d", origin, ordinal)}
+				}, origin: fmt.Sprintf("%s:%d", origin, ordinal), recordedAt: recorded}
 				if proven && len(group.Contributions) == 1 && len(group.Closed) == 0 {
 					position.Amount = credited
+					position.confirmedAt = confirmed
+					position.ledgerID = ledgerID
 				}
 				index = len(book)
 				phases[key] = index
@@ -139,9 +143,9 @@ func minWeeklyAmount(a, b *big.Rat) *big.Rat {
 	return a
 }
 
-func legacyWeeklyCredit(request, result []byte, member Participant) (string, bool) {
+func legacyWeeklyCredit(request, result []byte, member Participant) (string, string, bool) {
 	if request == nil && result == nil {
-		return "0", true
+		return "0", "", true
 	}
 	var original, confirmed WalletApplicationSnapshot
 	if json.Unmarshal(request, &original) != nil || json.Unmarshal(result, &confirmed) != nil ||
@@ -152,14 +156,14 @@ func legacyWeeklyCredit(request, result []byte, member Participant) (string, boo
 		!validRevision(confirmed.Details.NativeAdjustment.LedgerID) ||
 		original.Details.Input != confirmed.Details.Input || original.Details.UpstreamUserID != member.Binding.UpstreamUserID ||
 		confirmed.Details.UpstreamUserID != member.Binding.UpstreamUserID || original.Details.Input.SourceID != member.Binding.SourceID {
-		return "0", false
+		return "0", "", false
 	}
 	amount := weeklyWalletAmount(confirmed.Details.Input.NativeDelta)
 	if amount == nil || !validNativeDelta(confirmed.Details.Input.NativeDelta) {
-		return "0", false
+		return "0", "", false
 	}
 	if amount.Sign() <= 0 {
-		return "0", true
+		return "0", "", true
 	}
-	return usageDecimal(amount), true
+	return usageDecimal(amount), confirmed.Details.NativeAdjustment.LedgerID, true
 }

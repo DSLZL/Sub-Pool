@@ -423,7 +423,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 			}
 		}
 	} else {
-		response := weeklyWalletApplyResponse(t, s, token, in)
+		response := weeklyWalletPost(t, s, token, "apply", in)
 		if err = json.Unmarshal(response.Body.Bytes(), &receipt); response.Code != http.StatusOK || err != nil {
 			t.Fatalf("dispatch did not return its receipt: status=%d body=%s err=%v", response.Code, response.Body, err)
 		}

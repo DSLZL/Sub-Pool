@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -196,14 +197,15 @@ func (s *Service) computeWeeklyWalletRecommendation(ctx context.Context, tx pgx.
 		out.Result.State = "pending"
 		return out, nil
 	}
+	env.estimates = make(map[string]*weeklyWalletEstimate)
 	entry, issues, _, _, err := s.weeklyIssuanceCandidate(ctx, tx, env, out.Result.Pool.ID, &weeklyWalletManual{preview: true})
 	if err != nil {
 		return out, err
 	}
 	out.Result.State, out.Result.Issues = entry.State, issues
 	if entry.Issuance == nil {
-		if entry.State == "waiting_estimate" || entry.State == "waiting_actual_cost" {
-			out.Result.Reference, err = s.readWeeklyWalletReference(ctx, tx, env.config, env.policy, env.member, env.pools)
+		if entry.State == "waiting_estimate" || entry.State == "waiting_actual_cost" || entry.State == "cycle_conflict" {
+			out.Result.Reference, err = s.readWeeklyWalletReference(ctx, tx, env)
 		}
 		return out, err
 	}
@@ -218,12 +220,15 @@ func (s *Service) computeWeeklyWalletRecommendation(ctx context.Context, tx pgx.
 		}
 		if len(issues) != 0 {
 			out.Result.State = "waiting_estimate"
-			out.Result.Reference, err = s.readWeeklyWalletReference(ctx, tx, env.config, env.policy, env.member, env.pools)
+			out.Result.Reference, err = s.readWeeklyWalletReference(ctx, tx, env)
 		}
 		return out, err
 	}
 	out.Result.Proposal, out.Basis = proposal, entry.issuanceRecord
-	return out, nil
+	if slices.ContainsFunc(issues, func(issue weeklyIssuanceIssue) bool { return issue.CycleConflict != nil }) {
+		out.Result.Reference, err = s.readWeeklyWalletReference(ctx, tx, env)
+	}
+	return out, err
 }
 
 func (s *Service) weeklyIssuanceProposal(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, entry weeklyWalletEntry) (*weeklyWalletProposal, error) {

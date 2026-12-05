@@ -13,7 +13,11 @@ import (
 // Native row fixtures deliberately keep opaque business JSON intact instead of recalculating it.
 func seedEveryBusinessTable(t *testing.T, f fixture) {
 	t.Helper()
-	c := savedConnection(t, f)
+	seedBusinessTables(t, f, savedConnection(t, f))
+}
+
+func seedBusinessTables(t *testing.T, f fixture, c connection.Configuration) {
+	t.Helper()
 	prefix := `WITH f AS (SELECT $1::text actor,$2::text source,$3::text account,$4::text participant,$5::jsonb fact) `
 	fact := `{"upstream_id":9007199254740993,"actual_cost":12345678901234567890.1234567890123456789,"source_at":"2026-10-01T00:00:00.123456789Z","zero":0,"unknown":null}`
 	statements := []string{
@@ -26,6 +30,9 @@ func seedEveryBusinessTable(t *testing.T, f fixture) {
 		`INSERT INTO auth_api_keys(id,user_id,name,mode,digest,created_at) SELECT account,actor,'owned archive key','management',decode(repeat('cd',32),'hex'),clock_timestamp() FROM f`,
 		`INSERT INTO managed_accounts(id,source_id,upstream_id,name,monitoring,source_mode,identity_state,resource_fingerprint,snapshot,read_check,last_attempt_at,observed_at,observed_connection_revision,created_at,saved_at) SELECT account,source,9007199254740993,'owned native account',true,'passive','verified',decode(repeat('ef',32),'hex'),fact,'{}',clock_timestamp(),clock_timestamp(),2,clock_timestamp(),clock_timestamp() FROM f`,
 		`INSERT INTO account_events(occurred_at,actor_id,account_id,revision,action) SELECT clock_timestamp(),actor,account,1,'account.adopt' FROM f`,
+		`INSERT INTO weekly_wallet_cycle_resolutions(source_id,account_id,account_identity,previous_start,previous_end,window_start,window_end,anchor_end,decision,basis,actor_id,decided_at,evidence)
+		 SELECT source,account,repeat('a',64),'2026-12-02 18:18Z','2026-12-09 18:18Z','2026-12-03 15:27Z','2026-12-10 15:27Z',
+		 '2026-12-09 18:18Z','same_cycle',repeat('b',64),actor,'2026-12-05 00:00Z',fact FROM f`,
 		`INSERT INTO dispatch_pauses(account_id,actor_id,request_id,request_digest,source_id,connection_revision,account_revision,state,reason,previous_schedulable,native_updated_at,restore_at,created_at,updated_at) SELECT account,actor,account,repeat('d',64),source,2,1,'reviewed','MANUALLY_REVIEWED',false,clock_timestamp(),clock_timestamp(),clock_timestamp(),clock_timestamp() FROM f`,
 		`INSERT INTO dispatch_events(pause_id,account_id,actor,action,occurred_at,snapshot) SELECT (SELECT min(id) FROM dispatch_pauses),account,'worker','interrupted',clock_timestamp(),fact FROM f`,
 		`INSERT INTO pricing_changes(actor_id,request_id,request_digest,source_id,connection_revision,group_id,group_name,changes,native_before,native_target,state,reason,created_at,updated_at) SELECT actor,account,repeat('e',64),source,2,9007199254740993,'owned group','[]',fact,fact,'reviewed','MANUALLY_REVIEWED_RESULT_UNKNOWN',clock_timestamp(),clock_timestamp() FROM f`,
@@ -188,13 +195,40 @@ func TestEveryBusinessTableAndExactFactsRoundTrip(t *testing.T) {
 	}
 }
 
+func seedConfirmedWeeklyReclaim(t *testing.T, f fixture) {
+	t.Helper()
+	exec(t, f.pool, `WITH request AS (
+		INSERT INTO wallet_application_requests(actor_id,request_id,request_digest,participant_id,binding_id,attempted_at,snapshot)
+		SELECT $1,'AAAAAAAAAAAAAAAAAAAAAg',repeat('e',64),b.participant_id,b.id,'2026-12-02 14:38Z',
+		    jsonb_build_object('unit','native_wallet','state','pending','dispatch_state','pending','details',jsonb_build_object(
+		      'input',jsonb_build_object('source_id',b.source_id,'native_delta','-435.61'),'upstream_user_id',b.upstream_user_id::text,
+		      'native_adjustment',jsonb_build_object('weekly_issuance',true)))
+		FROM participant_bindings b RETURNING id,binding_id,snapshot
+	), confirmed AS (
+		INSERT INTO wallet_application_results(application_id,recorded_at,resolved,snapshot)
+		SELECT id,'2026-12-02 14:39Z',true,jsonb_set(snapshot || '{"state":"applied","dispatch_state":"confirmed"}',
+		 '{details,native_adjustment}', '{"weekly_issuance":true,"ledger_id":"1368","balance_after":"0.00217279"}')
+		FROM request RETURNING application_id
+	), issuance AS (
+		INSERT INTO weekly_wallet_issuances(binding_id,application_id,recorded_at,basis,snapshot)
+		SELECT r.binding_id,c.application_id,'2026-12-02 14:38Z',repeat('f',64),
+		 jsonb_build_object('amount','0','delta','-435.61','contributions','[]'::jsonb,
+		   'reclaim',jsonb_build_object('amount','435.61','balance_before','435.61217279','pools',jsonb_build_array(p.id)))
+		FROM request r JOIN confirmed c ON c.application_id=r.id CROSS JOIN pools p RETURNING id,binding_id
+	)
+	INSERT INTO weekly_wallet_issuance_phases(source_id,upstream_user_id,pool_id,account_id,period_end,phase,issuance_id)
+	SELECT b.source_id,b.upstream_user_id,p.id,a.id,'2026-12-02 14:38Z','reclaim',i.id
+	FROM issuance i JOIN participant_bindings b ON b.id=i.binding_id CROSS JOIN pools p CROSS JOIN managed_accounts a`, f.admin.ID)
+}
+
 func TestWeeklyWalletRestorePreservesDebtAndDisablesExecution(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
 	older := export(t, f, true)
 	seedEveryBusinessTable(t, f)
+	seedConfirmedWeeklyReclaim(t, f)
 	exec(t, f.pool, `UPDATE weekly_wallet_allocations SET phase='settlement',snapshot='{"debt":"5"}'`)
-	exec(t, f.pool, `UPDATE pools SET weekly_wallet='{"revision":"2","enabled":false,"auto_allocate":true}'`)
+	exec(t, f.pool, `UPDATE pools SET weekly_wallet='{"revision":"2","enabled":false,"auto_allocate":false,"calibrate_balance":true}'`)
 	blocked, err := f.s.Preflight(ctx, f.token, id(t), older.Content)
 	if err != nil || blocked.State != "blocked" || !slices.Contains(blocked.Blockers, "WEEKLY_WALLET_HISTORY_CHANGED") {
 		t.Fatal("restore would discard recorded weekly debt", blocked.State, blocked.Blockers, err)
@@ -210,17 +244,26 @@ func TestWeeklyWalletRestorePreservesDebtAndDisablesExecution(t *testing.T) {
 	if err != nil || out.State != "applied" {
 		t.Fatal("restore of equivalent weekly history failed", out.State, out.Reason, err)
 	}
-	var enabled, automatic, revision, debt string
-	err = f.pool.QueryRow(ctx, `SELECT p.weekly_wallet->>'enabled',p.weekly_wallet->>'auto_allocate',
+	var enabled, automatic, calibrate, revision, debt string
+	err = f.pool.QueryRow(ctx, `SELECT p.weekly_wallet->>'enabled',p.weekly_wallet->>'auto_allocate',p.weekly_wallet->>'calibrate_balance',
 	 p.weekly_wallet->>'revision',w.snapshot->>'debt' FROM pools p JOIN weekly_wallet_allocations w ON p.id=w.pool_id`).
-		Scan(&enabled, &automatic, &revision, &debt)
-	if err != nil || enabled != "false" || automatic != "false" || revision != "3" || debt != "5" {
-		t.Fatal("restore changed weekly debt or retained execution authority", enabled, automatic, revision, debt, err)
+		Scan(&enabled, &automatic, &calibrate, &revision, &debt)
+	if err != nil || enabled != "false" || automatic != "false" || calibrate != "false" || revision != "3" || debt != "5" {
+		t.Fatal("restore changed weekly debt or retained execution authority", enabled, automatic, calibrate, revision, debt, err)
 	}
 	var offset, target string
 	err = f.pool.QueryRow(ctx, `SELECT snapshot #>> '{offsets,0,amount}',snapshot->>'target' FROM weekly_wallet_groups`).Scan(&offset, &target)
 	if err != nil || offset != "3" || target != "25" {
 		t.Fatal("restore changed confirmed wallet offsets", offset, target, err)
+	}
+	var ledger, recovered, decision string
+	err = f.pool.QueryRow(ctx, `SELECT r.snapshot #>> '{details,native_adjustment,ledger_id}', w.snapshot #>> '{reclaim,amount}', d.decision
+		FROM weekly_wallet_issuance_phases k JOIN weekly_wallet_issuances w ON w.id=k.issuance_id
+		JOIN wallet_application_results r ON r.application_id=w.application_id AND r.resolved
+		JOIN weekly_wallet_cycle_resolutions d ON d.source_id=k.source_id AND d.account_id=k.account_id
+		WHERE k.phase='reclaim' AND k.period_end='2026-12-02 14:38Z'`).Scan(&ledger, &recovered, &decision)
+	if err != nil || ledger != "1368" || recovered != "435.61" || decision != "same_cycle" {
+		t.Fatal("restore lost the original debit, historical phase or review", ledger, recovered, decision, err)
 	}
 }
 
@@ -236,7 +279,7 @@ func TestHistoricalProtectedMetadataStaysDownloadableAcrossBusinessSchemaGrowth(
 	for _, table := range current.Tables {
 		switch table.Name {
 		case "announcement_reads", "dispatch_events", "dispatch_pauses", "native_weekly_estimates", "pricing_changes", "pricing_events",
-			"wallet_application_results", "wallet_automation", "temporary_rounds", "temporary_exits", "temporary_events", "weekly_wallet_allocations", "usage_day_jobs", "upstream_write_grants", "weekly_wallet_groups", nativeFinancialSamples, "weekly_wallet_issuances", "weekly_wallet_issuance_phases", "weekly_wallet_recommendations":
+			"wallet_application_results", "wallet_automation", "temporary_rounds", "temporary_exits", "temporary_events", "weekly_wallet_allocations", "usage_day_jobs", "upstream_write_grants", "weekly_wallet_groups", nativeFinancialSamples, "weekly_wallet_issuances", "weekly_wallet_issuance_phases", "weekly_wallet_recommendations", weeklyWalletCycleResolutionTable:
 		default:
 			old.Tables = append(old.Tables, table)
 		}
@@ -259,6 +302,7 @@ func TestHistoricalProtectedMetadataStaysDownloadableAcrossBusinessSchemaGrowth(
 	delete(old.Migrations, nativeFinancialMigration)
 	delete(old.Migrations, weeklyIssuanceMigration)
 	delete(old.Migrations, scheduledWalletMigration)
+	delete(old.Migrations, weeklyWalletCycleResolutionMigration)
 	old.SchemaFingerprint = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
 	tx, err := f.pool.Begin(context.Background())
 	if err != nil {

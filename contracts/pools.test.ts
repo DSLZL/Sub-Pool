@@ -130,6 +130,46 @@ test("a weekly reference preserves exact amounts and cannot represent a settleme
   assert.equal(parse({ ...recommendation, reference: { amount: null, accounts: [row], truncated: true } }).success, true);
 });
 
+test("cycle review preserves the qualified reference without a settlement basis", () => {
+  const previous = { pool_id: id(5), account_id: id(2), period_start: stamp, period_end: "2026-11-08T00:00:00Z" };
+  const current = { ...previous, period_start: "2026-11-02T00:00:00Z", period_end: "2026-11-09T00:00:00Z" };
+  const basis = "b".repeat(64);
+  const point = { observation_id: "2", source_at: "2026-11-03T00:00:00Z", used_percent: "28" };
+  const conflict = { previous, current, previous_origin: "issuance:13:0", previous_observation: null, current_observation: point, participant_id: id(3), basis };
+  assert.ok(poolsOutputs.weeklyWalletCycleConflict.safeParse(conflict).success);
+  assert.equal(poolsOutputs.weeklyWalletCycleConflict.safeParse({ ...conflict, current: { ...current, account_id: id(6) } }).success, false);
+  const input = { pool_id: id(5), account_id: id(2), participant_id: id(3), basis, decision: "same_cycle" };
+  assert.ok(poolsOutputs.weeklyWalletCycleInput.safeParse(input).success);
+  assert.equal(poolsOutputs.weeklyWalletCycleInput.safeParse({ ...input, decision: "assume" }).success, false);
+  const issue = { pool_id: id(5), account_id: id(2), reason: "cycle_conflict", cycle_conflict: conflict };
+  const row = { pool_id: id(5), account_id: id(2), name: "Account", share_percent: "50", amount: "681.37",
+    basis_at: point.source_at, used_percent: "28", samples: 3, reason: "ready" };
+  const recommendation = { participant_id: id(3), pool: { id: id(5), name: "Local pool" }, state: "cycle_conflict",
+    issues: [issue], proposal: null, reference: { amount: "681.37", accounts: [row] } };
+  assert.deepEqual(poolsOutputs.weeklyWalletRecommendation.parse(recommendation), recommendation);
+  assert.equal(poolsOutputs.weeklyWalletRecommendation.safeParse({ ...recommendation, issues: [{ ...issue, cycle_conflict: undefined }] }).success, false);
+});
+
+test("manual and automatic reclaim receipts identify the original credit", () => {
+  const cycle = { pool_id: id(5), account_id: id(2), period_start: stamp, period_end: "2026-11-08T00:00:00Z" };
+  const end = cycle.period_end;
+  const origin = "issuance:13:0";
+  for (const [before, prior, amount] of [["435.61", "0", "20"], ["415.61", "20", "15.61"]]) {
+    const reclaim = {
+      balance_before: before, protected: "0", amount, usage_cutoff: end, cycles: [], pools: [id(5)], expired: [cycle],
+      credits: [{ origin, cycle, issued: "50", spent: "14.39", recovered: prior, limit: prior === "0" ? "35.61" : "15.61", captures: ["2026-11-07:capture:9"], complete: true }],
+      recoveries: [{ origin, cycle, amount }], conservative: false,
+    };
+    const receipt = { id: "14", participant_id: id(3), name: "Member", phase: "reclaim", period_end: end, recorded_at: end,
+      state: "applied", application_id: "3", issuance: { amount: "0", outstanding_debt: "0", balance: before, frozen: "0",
+        delta: "-" + amount, target: prior === "0" ? "415.61" : "400", contributions: [], reclaim } };
+    assert.deepEqual(poolsOutputs.weeklyWalletSettlement.parse(receipt), receipt);
+    assert.equal(poolsOutputs.weeklyWalletSettlement.safeParse({
+      ...receipt, issuance: { ...receipt.issuance, reclaim: { ...reclaim, recoveries: [{ origin: "unverified", cycle, amount }] } },
+    }).success, false);
+  }
+});
+
 test("pool writes validate locally and never replay a lost acknowledgement", async () => {
   let calls = 0;
   const client = createPoolsClient("http://127.0.0.1:3000", (async () => { calls++; throw new TypeError("lost reply"); }) as typeof fetch);

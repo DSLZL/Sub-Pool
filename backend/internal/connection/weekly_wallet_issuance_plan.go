@@ -112,6 +112,7 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 				issue := weeklyIssuanceIssue{weeklyWalletGroupIssue: weeklyWalletGroupIssue{key, reason}}
 				if item != nil {
 					issue.Usage = item.Usage
+					issue.CycleConflict = item.conflict
 				}
 				issues = append(issues, issue)
 			}
@@ -147,10 +148,14 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 			entry.State = "waiting_estimate"
 			for _, issue := range issues {
 				switch issue.Reason {
+				case "cycle_conflict":
+					entry.State = "cycle_conflict"
 				case "legacy_credit_unverified":
-					entry.State = "legacy_credit_unverified"
+					if entry.State != "cycle_conflict" {
+						entry.State = "legacy_credit_unverified"
+					}
 				case "amount_precision_unverified":
-					if entry.State != "legacy_credit_unverified" {
+					if entry.State != "legacy_credit_unverified" && entry.State != "cycle_conflict" {
 						entry.State = "amount_precision_unverified"
 					}
 				case "waiting_actual_cost":
@@ -219,41 +224,44 @@ func weeklyIssuanceBasis(env weeklyWalletGroupEnvironment, anchor string, record
 
 func weeklyIssuanceDue(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, pool weeklyWalletPool, account storedAccount, units int64,
 	book weeklyIssuanceBook, manual bool, now time.Time) (*weeklyIssuanceContribution, string, error) {
-	view, plan, err := readNativeWeeklyPlan(ctx, tx, account, env.config, env.policy, now)
+	evidence, err := env.weeklyEstimate(ctx, tx, account, now)
 	if err != nil {
 		return nil, "", err
 	}
+	view, plan := evidence.view, evidence.plan
 	if !view.activeCycle(now) {
 		return nil, "waiting_estimate", nil
 	}
 	key := weeklyWalletAccountKey{pool.ID, account.ID}
-	cycle := weeklyWalletCycle{key, view.Period.StartAt.UTC().Truncate(time.Microsecond), view.Period.EndAt.UTC().Truncate(time.Microsecond)}
-	var previous, lastFormal *weeklyIssuancePosition
+	cycle, conflict, err := resolveWeeklyWalletCycle(ctx, tx, env, account, pool, view, book)
+	if err != nil {
+		return nil, "", err
+	}
+	if conflict != nil {
+		return &weeklyIssuanceContribution{conflict: conflict}, "cycle_conflict", nil
+	}
+	if now.Before(cycle.Start) || !now.Before(cycle.End) {
+		return nil, "waiting_estimate", nil
+	}
+	var lastFormal *weeklyIssuancePosition
 	for i := range book {
 		item := &book[i]
 		if item.weeklyWalletAccountKey != key {
 			continue
 		}
-		if previous == nil || item.End.After(previous.End) {
-			previous = item
-		}
 		if !item.retry && item.Phase == "settlement" && !item.End.After(cycle.Start.Add(nativeResetDrift)) && (lastFormal == nil || item.End.After(lastFormal.End)) {
 			lastFormal = item
 		}
 	}
-	cycle, verified := normalizeWeeklyIssuanceCycle(cycle, view.Observation.At, previous)
-	if !verified || now.Before(cycle.Start) || !now.Before(cycle.End) {
-		return nil, "waiting_estimate", nil
-	}
 	advanced := false
 	for _, item := range book {
-		if item.retry || item.weeklyWalletAccountKey != key || !item.End.Equal(cycle.End) {
+		if item.retry || item.weeklyWalletAccountKey != key || !item.phaseEnd().Equal(cycle.phaseEnd()) {
 			continue
 		}
 		if item.Phase == "settlement" {
 			return nil, "", nil
 		}
-		if item.ambiguous {
+		if advanced || item.ambiguous || item.recoveryUnverified || item.recovered != nil && item.recovered.Sign() > 0 {
 			return nil, "legacy_credit_unverified", nil
 		}
 		advanced = true
@@ -263,7 +271,7 @@ func weeklyIssuanceDue(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvi
 	}
 	var capacity *big.Rat
 	if manual || pool.Control.AutoAllocate {
-		latest, err := readNativeWeeklyResult(ctx, tx, account, env.config, plan, false, true)
+		latest, err := evidence.walletResult(ctx, tx, account, env.config)
 		if err != nil {
 			return nil, "", err
 		}

@@ -14,6 +14,39 @@ import (
 
 const weeklyWalletReferenceLimit = 500
 
+type weeklyWalletEstimate struct {
+	view         *NativeWeeklyCurrent
+	plan         nativeWeeklyPlan
+	wallet       *nativeWeeklyJob
+	walletLoaded bool
+}
+
+func (env weeklyWalletGroupEnvironment) weeklyEstimate(ctx context.Context, tx pgx.Tx, account storedAccount, now time.Time) (*weeklyWalletEstimate, error) {
+	if saved := env.estimates[account.ID]; saved != nil {
+		return saved, nil
+	}
+	view, plan, err := readNativeWeeklyPlan(ctx, tx, account, env.config, env.policy, now)
+	if err != nil {
+		return nil, err
+	}
+	out := &weeklyWalletEstimate{view: view, plan: plan}
+	if env.estimates != nil {
+		env.estimates[account.ID] = out
+	}
+	return out, nil
+}
+
+func (e *weeklyWalletEstimate) walletResult(ctx context.Context, tx pgx.Tx, account storedAccount, c storedConfig) (*nativeWeeklyJob, error) {
+	if e.walletLoaded {
+		return e.wallet, nil
+	}
+	result, err := readNativeWeeklyResult(ctx, tx, account, c, e.plan, false, true)
+	if err == nil {
+		e.wallet, e.walletLoaded = result, true
+	}
+	return result, err
+}
+
 type weeklyWalletReference struct {
 	Amount    *string                        `json:"amount"`
 	Accounts  []weeklyWalletReferenceAccount `json:"accounts"`
@@ -31,12 +64,13 @@ type weeklyWalletReferenceAccount struct {
 	Reason       string     `json:"reason"`
 }
 
-func (s *Service) readWeeklyWalletReference(ctx context.Context, tx pgx.Tx, c storedConfig, policy MonitoringConfig, member Participant, pools []weeklyWalletRef) (*weeklyWalletReference, error) {
+func (s *Service) readWeeklyWalletReference(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment) (*weeklyWalletReference, error) {
 	out := &weeklyWalletReference{}
-	now := time.Now().UTC()
+	now := s.monitoringNow()
+	c, member := env.config, env.member
 	total, complete := new(big.Rat), true
 	seen := make(map[string]bool)
-	for _, pool := range pools {
+	for _, pool := range env.pools {
 		p, err := s.readWeeklyWalletPool(ctx, tx, c, pool.ID)
 		if err != nil {
 			return nil, err
@@ -72,7 +106,11 @@ func (s *Service) readWeeklyWalletReference(ctx context.Context, tx pgx.Tx, c st
 				}
 				percent := sharePercent(units)
 				row.SharePercent = &percent
-				capacity, err = readWeeklyWalletReferenceAccount(ctx, tx, c, policy, account, now, &row)
+				evidence, err := env.weeklyEstimate(ctx, tx, account, now)
+				if err != nil {
+					return nil, err
+				}
+				capacity, err = readWeeklyWalletReferenceAccount(ctx, tx, c, account, evidence, &row)
 				if err != nil {
 					return nil, err
 				}
@@ -98,11 +136,11 @@ func (s *Service) readWeeklyWalletReference(ctx context.Context, tx pgx.Tx, c st
 	return out, nil
 }
 
-func readWeeklyWalletReferenceAccount(ctx context.Context, tx pgx.Tx, c storedConfig, policy MonitoringConfig, account storedAccount, now time.Time, row *weeklyWalletReferenceAccount) (*big.Rat, error) {
+func readWeeklyWalletReferenceAccount(ctx context.Context, tx pgx.Tx, c storedConfig, account storedAccount, evidence *weeklyWalletEstimate, row *weeklyWalletReferenceAccount) (*big.Rat, error) {
 	row.Name = account.Name
-	view, plan, err := readNativeWeeklyPlan(ctx, tx, account, c, policy, now)
-	if err != nil || view == nil {
-		return nil, err
+	view, plan := evidence.view, evidence.plan
+	if view == nil {
+		return nil, nil
 	}
 	switch view.State {
 	case "source_stale", "condition_changed":
@@ -115,7 +153,7 @@ func readWeeklyWalletReferenceAccount(ctx context.Context, tx pgx.Tx, c storedCo
 	if len(plan.Points) == 0 {
 		return nil, nil
 	}
-	settlement, err := readNativeWeeklyResult(ctx, tx, account, c, plan, false, true)
+	settlement, err := evidence.walletResult(ctx, tx, account, c)
 	if err != nil {
 		return nil, err
 	}

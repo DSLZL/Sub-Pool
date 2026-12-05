@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -28,7 +29,8 @@ type weeklyIssuanceUsage struct {
 
 type weeklyIssuanceIssue struct {
 	weeklyWalletGroupIssue
-	Usage *weeklyIssuanceUsage `json:"usage,omitempty"`
+	Usage         *weeklyIssuanceUsage       `json:"usage,omitempty"`
+	CycleConflict *weeklyWalletCycleConflict `json:"cycle_conflict,omitempty"`
 }
 
 type weeklyIssuanceContribution struct {
@@ -46,6 +48,7 @@ type weeklyIssuanceContribution struct {
 	Offsets    []weeklyIssuanceOffset `json:"offsets"`
 	Advance    string                 `json:"advance_origin,omitempty"`
 	Usage      *weeklyIssuanceUsage   `json:"usage,omitempty"`
+	conflict   *weeklyWalletCycleConflict
 }
 
 type weeklyIssuancePlan struct {
@@ -87,11 +90,16 @@ type weeklyIssuanceRecord struct {
 
 type weeklyIssuancePosition struct {
 	weeklyIssuanceContribution
-	origin    string
-	ambiguous bool
-	retry     bool
-	repaid    *big.Rat
-	heldDebt  *big.Rat
+	origin             string
+	ambiguous          bool
+	retry              bool
+	repaid             *big.Rat
+	heldDebt           *big.Rat
+	recordedAt         time.Time
+	confirmedAt        *time.Time
+	ledgerID           string
+	recovered          *big.Rat
+	recoveryUnverified bool
 }
 
 type weeklyIssuanceBook []weeklyIssuancePosition
@@ -162,7 +170,7 @@ func (book weeklyIssuanceBook) apply(plan *weeklyIssuancePlan) []weeklyIssuanceI
 		item.Offsets = []weeklyIssuanceOffset{}
 		net := weeklyWalletAmount(item.Gross)
 		for _, position := range book {
-			if position.retry || item.Phase != "settlement" || position.Phase != "advance" || position.weeklyWalletAccountKey != item.weeklyWalletAccountKey || !position.End.Equal(item.End) {
+			if position.retry || item.Phase != "settlement" || position.Phase != "advance" || position.weeklyWalletAccountKey != item.weeklyWalletAccountKey || !position.phaseEnd().Equal(item.phaseEnd()) {
 				continue
 			}
 			item.Advance, item.Prior = position.origin, position.Amount
@@ -191,7 +199,7 @@ func (book weeklyIssuanceBook) apply(plan *weeklyIssuancePlan) []weeklyIssuanceI
 		sum := new(big.Rat).Add(total, minor)
 		item.Amount = usageDecimal(minor)
 		if minor.Sign() > 0 && (!validNativeDelta(item.Amount) || !validNativeDelta(usageDecimal(sum))) {
-			issues = append(issues, weeklyIssuanceIssue{weeklyWalletGroupIssue{item.weeklyWalletAccountKey, "amount_precision_unverified"}, item.Usage})
+			issues = append(issues, weeklyIssuanceIssue{weeklyWalletGroupIssue: weeklyWalletGroupIssue{item.weeklyWalletAccountKey, "amount_precision_unverified"}, Usage: item.Usage})
 			continue
 		}
 		item.Tail = usageDecimal(net.Sub(net, minor))
@@ -210,9 +218,13 @@ func readWeeklyIssuanceBook(ctx context.Context, tx pgx.Tx, member Participant) 
 	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.Query(ctx, `SELECT w.id::text,w.snapshot,COALESCE(
+	rows, err := tx.Query(ctx, `SELECT w.id::text,w.snapshot,w.recorded_at,
+	 COALESCE(`+walletApplicationSnapshotSQL+` #>> '{details,native_adjustment,ledger_id}',''),
+	 CASE WHEN w.application_id IS NULL THEN w.recorded_at ELSE
+	  (SELECT x.recorded_at FROM wallet_application_results x WHERE x.application_id=w.application_id ORDER BY x.id DESC LIMIT 1) END,COALESCE(
 	  CASE WHEN w.application_id IS NULL THEN COALESCE(w.snapshot->>'delta',w.snapshot->>'amount')='0' ELSE
 	   (`+walletApplicationResolvedSQL+`) AND r.snapshot #> '{details,native_adjustment,weekly_issuance}'='true'
+	   AND `+walletApplicationSnapshotSQL+` #>> '{details,native_adjustment,ledger_id}' ~ '^[1-9][0-9]*$'
 	   AND r.snapshot #>> '{details,input,source_id}'=b.source_id
 	   AND r.snapshot #>> '{details,upstream_user_id}'=b.upstream_user_id::text
 	   AND r.snapshot #>> '{details,input,native_delta}'=COALESCE(w.snapshot->>'delta',w.snapshot->>'amount')
@@ -228,14 +240,62 @@ func readWeeklyIssuanceBook(ctx context.Context, tx pgx.Tx, member Participant) 
 	}
 	defer rows.Close()
 	repayments := make(map[string]*big.Rat)
+	recoveries := make(map[string]*big.Rat)
 	for rows.Next() {
-		var id string
+		var id, ledgerID string
 		var plan weeklyIssuancePlan
 		var proven, retry bool
-		if err = rows.Scan(&id, &plan, &proven, &retry); err != nil {
+		var recordedAt time.Time
+		var confirmedAt *time.Time
+		if err = rows.Scan(&id, &plan, &recordedAt, &ledgerID, &confirmedAt, &proven, &retry); err != nil {
 			return nil, err
 		}
 		if proven && plan.Reclaim != nil {
+			allocated := new(big.Rat)
+			for _, recovery := range plan.Reclaim.Recoveries {
+				amount := weeklyWalletAmount(recovery.Amount)
+				if amount == nil || amount.Sign() <= 0 {
+					continue
+				}
+				allocated.Add(allocated, amount)
+			}
+			if amount := weeklyWalletAmount(plan.Reclaim.Amount); amount != nil && amount.Cmp(allocated) == 0 {
+				var originalLedger int64
+				for _, recovery := range plan.Reclaim.Recoveries {
+					amount := weeklyWalletAmount(recovery.Amount)
+					if amount == nil || amount.Sign() <= 0 {
+						continue
+					}
+					if recoveries[recovery.Origin] == nil {
+						recoveries[recovery.Origin] = new(big.Rat)
+					}
+					recoveries[recovery.Origin].Add(recoveries[recovery.Origin], amount)
+					if ledgerID == "" {
+						for _, position := range book {
+							if position.origin == recovery.Origin {
+								originID, _ := strconv.ParseInt(position.ledgerID, 10, 64)
+								if originID > 0 && (originalLedger == 0 || originID < originalLedger) {
+									originalLedger = originID
+								}
+								break
+							}
+						}
+					}
+				}
+				if ledgerID == "" && originalLedger != 0 {
+					ledgerID = strconv.FormatInt(originalLedger, 10)
+				}
+			} else {
+				for i := range book {
+					// Older sweeps did not identify the recovered credit.
+					if len(plan.Reclaim.Pools) == 0 || slices.Contains(plan.Reclaim.Pools, book[i].PoolID) {
+						book[i].recoveryUnverified = true
+					}
+				}
+				if allocated.Sign() == 0 {
+					confirmedAt = nil
+				}
+			}
 			for _, payment := range plan.Reclaim.Repayments {
 				amount := weeklyWalletAmount(payment.Amount)
 				if amount == nil || amount.Sign() <= 0 {
@@ -254,11 +314,13 @@ func readWeeklyIssuanceBook(ctx context.Context, tx pgx.Tx, member Participant) 
 			}
 			book = append(book, weeklyIssuancePosition{
 				weeklyIssuanceContribution: item, origin: fmt.Sprintf("issuance:%s:%d", id, i), ambiguous: !proven, retry: retry,
+				recordedAt: recordedAt, confirmedAt: confirmedAt, ledgerID: ledgerID,
 			})
 		}
 	}
 	for i := range book {
 		book[i].repaid = repayments[book[i].origin]
+		book[i].recovered = recoveries[book[i].origin]
 	}
 	return book, rows.Err()
 }
@@ -315,7 +377,14 @@ func saveWeeklyIssuance(ctx context.Context, tx pgx.Tx, member Participant, entr
 		}
 	}
 	if entry.Issuance.Reclaim != nil {
-		for _, cycle := range entry.Issuance.Reclaim.Expired {
+		seen := make(map[weeklyReclaimCycleKey]bool)
+		for _, recovery := range entry.Issuance.Reclaim.Recoveries {
+			cycle := recovery.Cycle
+			key := reclaimCycleKey(cycle)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
 			if err := reserveWeeklyIssuancePhase(ctx, tx, member, entry.ID, cycle, "reclaim"); err != nil {
 				return err
 			}
@@ -328,10 +397,12 @@ func reserveWeeklyIssuancePhase(ctx context.Context, tx pgx.Tx, member Participa
 	count, err := tx.Exec(ctx, `INSERT INTO weekly_wallet_issuance_phases(source_id,upstream_user_id,pool_id,account_id,period_end,phase,issuance_id)
 		 VALUES($1,$2::text::bigint,$3,$4,$5,$6,$7)
 		 ON CONFLICT(source_id,upstream_user_id,pool_id,account_id,period_end,phase) DO UPDATE SET issuance_id=EXCLUDED.issuance_id
-		 WHERE EXISTS(SELECT 1 FROM weekly_wallet_issuances w JOIN wallet_application_requests r ON r.id=w.application_id
-		  WHERE w.id=weekly_wallet_issuance_phases.issuance_id AND `+walletApplicationResolvedSQL+`
-		  AND `+walletApplicationSnapshotSQL+`->>'dispatch_state'='not_dispatched')`,
-		member.Binding.SourceID, member.Binding.UpstreamUserID, cycle.PoolID, cycle.AccountID, cycle.End, phase, issuanceID)
+	WHERE EXISTS(SELECT 1 FROM weekly_wallet_issuances w LEFT JOIN wallet_application_requests r ON r.id=w.application_id
+	  WHERE w.id=weekly_wallet_issuance_phases.issuance_id AND (
+	   (`+walletApplicationResolvedSQL+` AND `+walletApplicationSnapshotSQL+`->>'dispatch_state'='not_dispatched')
+	   OR ($6='reclaim' AND w.snapshot #> '{reclaim,recoveries}' IS NOT NULL AND
+	    (w.application_id IS NULL OR (`+walletApplicationResolvedSQL+` AND `+walletApplicationSnapshotSQL+`->>'state'='applied')))))`,
+		member.Binding.SourceID, member.Binding.UpstreamUserID, cycle.PoolID, cycle.AccountID, cycle.phaseEnd(), phase, issuanceID)
 	if err != nil {
 		return err
 	}

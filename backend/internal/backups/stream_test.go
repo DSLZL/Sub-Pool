@@ -249,10 +249,29 @@ func TestRestoreArchivesBeforeBackgroundMonitoring(t *testing.T) {
 	t.Run("044", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 44) })
 	t.Run("045", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 45) })
 	t.Run("046", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 46) })
+	t.Run("047", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 47) })
+}
+
+func dropWeeklyCycleResolutionsForTest(t *testing.T, tx pgx.Tx, shape schema) schema {
+	t.Helper()
+	previous, err := schemaBeforeWeeklyCycleResolutions(shape)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(context.Background(), `DROP TABLE IF EXISTS weekly_wallet_cycle_resolutions`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(context.Background(), `DELETE FROM schema_migrations WHERE name=$1`, weeklyWalletCycleResolutionMigration); err != nil {
+		t.Fatal(err)
+	}
+	return previous
 }
 
 func dropWeeklyCalibrationForTest(t *testing.T, tx pgx.Tx, shape schema) schema {
 	t.Helper()
+	if _, exists := shape.Migrations[weeklyWalletCycleResolutionMigration]; exists {
+		shape = dropWeeklyCycleResolutionsForTest(t, tx, shape)
+	}
 	if _, exists := shape.Migrations[weeklyCalibrationMigration]; !exists {
 		return shape
 	}
@@ -312,10 +331,16 @@ func testRestorePreviousWorkerCatalog(t *testing.T, migration int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.connection.Save(ctx, f.token, connection.SaveInput{
+	saved, err := f.connection.Save(ctx, f.token, connection.SaveInput{
 		Revision: initial.Revision, BaseURL: upstream.URL, CredentialAction: "replace", Credential: "adm_sc_test_only_secret",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if migration == 47 {
+		seedBusinessTables(t, f, saved.Configuration)
+		seedConfirmedWeeklyReclaim(t, f)
+		exec(t, f.pool, `DELETE FROM weekly_wallet_cycle_resolutions; UPDATE managed_accounts SET monitoring=false`)
 	}
 	exec(t, f.pool, `UPDATE monitoring_config SET enabled=true,usage_enabled=true,interval_seconds=420,usage_interval_seconds=660;
 		UPDATE monitoring_worker SET setup_state='pending',background_results='{"usage":{"last_run_at":"2026-11-26T12:00:00Z"}}';
@@ -331,7 +356,10 @@ func testRestorePreviousWorkerCatalog(t *testing.T, migration int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous := dropWeeklyCalibrationForTest(t, tx, current)
+	previous := dropWeeklyCycleResolutionsForTest(t, tx, current)
+	if migration < 47 {
+		previous = dropWeeklyCalibrationForTest(t, tx, previous)
+	}
 	if migration < 46 {
 		previous = dropScheduledWalletsForTest(t, tx, previous)
 	}
@@ -433,6 +461,15 @@ func testRestorePreviousWorkerCatalog(t *testing.T, migration int) {
 	if err != nil || !paused {
 		t.Fatal("restore did not pause monitoring and clear setup and history", err)
 	}
+	if migration == 47 {
+		var ledger, recovered string
+		err = f.pool.QueryRow(ctx, `SELECT r.snapshot #>> '{details,native_adjustment,ledger_id}', w.snapshot #>> '{reclaim,amount}'
+			FROM weekly_wallet_issuance_phases k JOIN weekly_wallet_issuances w ON w.id=k.issuance_id
+			JOIN wallet_application_results r ON r.application_id=w.application_id AND r.resolved WHERE k.phase='reclaim'`).Scan(&ledger, &recovered)
+		if err != nil || ledger != "1368" || recovered != "435.61" {
+			t.Fatal("047 restore changed the confirmed debit", ledger, recovered, err)
+		}
+	}
 	token := login(t, f, f.admin.Username)
 	config, err := f.connection.Get(ctx, token)
 	if err != nil {
@@ -502,7 +539,7 @@ func TestStreamLightOverwriteAndRecoveryCopy(t *testing.T) {
 	if err != nil || plan.State != "ready" || plan.BeforeArchiveID == nil || len(plan.ClearedTables) != len(businessTables)-len(lightTables) {
 		t.Fatal("light preflight", plan.State, plan.Blockers, err)
 	}
-	for _, name := range []string{"usage_capture_facts", "quota_observations"} {
+	for _, name := range []string{"usage_capture_facts", "quota_observations", weeklyWalletCycleResolutionTable} {
 		found := false
 		for _, table := range plan.ClearedTables {
 			found = found || table.Name == name && table.Rows == "1"
@@ -532,6 +569,10 @@ func TestStreamLightOverwriteAndRecoveryCopy(t *testing.T) {
 	applied, err := f.s.Apply(ctx, f.token, input)
 	if err != nil || applied.State != "applied" {
 		t.Fatal("light overwrite", applied.State, applied.Reason, err)
+	}
+	var resolutions int
+	if err = f.pool.QueryRow(ctx, `SELECT count(*) FROM weekly_wallet_cycle_resolutions`).Scan(&resolutions); err != nil || resolutions != 0 {
+		t.Fatal("light overwrite retained cycle decisions", resolutions, err)
 	}
 	var usage, observations, bindings int
 	if err = f.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM usage_capture_facts),

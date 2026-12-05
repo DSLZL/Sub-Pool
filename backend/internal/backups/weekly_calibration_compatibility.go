@@ -7,6 +7,20 @@ import (
 )
 
 const weeklyCalibrationMigration = "migrations/047_weekly_wallet_calibration.sql"
+const weeklyWalletCycleResolutionMigration = "migrations/048_weekly_wallet_cycle_resolutions.sql"
+const weeklyWalletCycleResolutionTable = "weekly_wallet_cycle_resolutions"
+
+func schemaBeforeWeeklyCycleResolutions(shape schema) (schema, error) {
+	if _, exists := shape.Migrations[weeklyWalletCycleResolutionMigration]; !exists {
+		return shape, nil
+	}
+	previous := shape
+	previous.Migrations = maps.Clone(shape.Migrations)
+	delete(previous.Migrations, weeklyWalletCycleResolutionMigration)
+	previous.Tables = maps.Clone(shape.Tables)
+	delete(previous.Tables, weeklyWalletCycleResolutionTable)
+	return withCatalogFingerprint(previous)
+}
 
 func schemaBeforeWeeklyCalibration(shape schema) (schema, error) {
 	if _, exists := shape.Migrations[weeklyCalibrationMigration]; !exists {

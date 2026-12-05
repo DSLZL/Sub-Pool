@@ -22,10 +22,11 @@ type weeklyWalletGroupIssue struct {
 }
 
 type weeklyWalletGroupEnvironment struct {
-	config storedConfig
-	member Participant
-	policy MonitoringConfig
-	pools  []weeklyWalletRef
+	config    storedConfig
+	member    Participant
+	policy    MonitoringConfig
+	pools     []weeklyWalletRef
+	estimates map[string]*weeklyWalletEstimate
 }
 
 func weeklyWalletGroupRequired(ctx context.Context, tx pgx.Tx, participant string) (bool, error) {
@@ -110,7 +111,7 @@ func readWeeklyWalletGroupOrigin(ctx context.Context, tx pgx.Tx, member Particip
 	if err != nil {
 		return prior, err
 	}
-	cycle := weeklyWalletCycle{weeklyWalletAccountKey{oldPool, oldAccount}, end.Add(-7 * 24 * time.Hour).UTC(), end.UTC()}
+	cycle := weeklyWalletCycle{weeklyWalletAccountKey: weeklyWalletAccountKey{oldPool, oldAccount}, Start: end.Add(-nativeWeek).UTC(), End: end.UTC()}
 	contribution := weeklyWalletContribution{
 		weeklyWalletCycle: cycle, ContractID: old.ContractID, Phase: phase,
 		EstimateID: old.EstimateID, SharePercent: old.SharePercent, Gross: old.Gross,

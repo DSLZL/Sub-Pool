@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"math/big"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -32,6 +33,8 @@ type weeklyIssuanceReclaim struct {
 	Expired        []weeklyWalletCycle    `json:"expired,omitempty"`
 	Pools          []string               `json:"pools"`
 	Repayments     []weeklyIssuanceOffset `json:"repayments,omitempty"`
+	Recoveries     []weeklyIssuanceOffset `json:"recoveries,omitempty"`
+	Credits        []weeklyReclaimCredit  `json:"credits,omitempty"`
 	DebtEvidence   []weeklyProtectedCycle `json:"debt_evidence,omitempty"`
 	DeferredDebt   string                 `json:"deferred_debt,omitempty"`
 	ConfirmedLimit string                 `json:"confirmed_limit,omitempty"`
@@ -51,20 +54,19 @@ type weeklyCalibrationPool struct {
 }
 
 type weeklyCalibration struct {
-	scope        weeklyCalibrationScope
-	pools        []string
-	authority    []weeklyIssuanceAuthority
-	accounts     map[weeklyWalletAccountKey]storedAccount
-	issued       map[weeklyWalletAccountKey]*big.Rat
-	repayable    []weeklyIssuanceOffset
-	debtEvidence []weeklyProtectedCycle
-	disputed     big.Rat
+	scope     weeklyCalibrationScope
+	pools     []string
+	authority []weeklyIssuanceAuthority
+	accounts  map[weeklyWalletAccountKey]storedAccount
+	book      weeklyIssuanceBook
+	repayable []weeklyIssuanceOffset
+	disputed  big.Rat
 }
 
 func weeklyCycleIssued(book weeklyIssuanceBook, cycle weeklyWalletCycle) (*big.Rat, bool) {
 	issued := new(big.Rat)
 	for _, item := range book {
-		if item.retry || item.weeklyWalletAccountKey != cycle.weeklyWalletAccountKey || !item.End.Equal(cycle.End) {
+		if item.retry || item.weeklyWalletAccountKey != cycle.weeklyWalletAccountKey || !item.phaseEnd().Equal(cycle.phaseEnd()) {
 			continue
 		}
 		amount := weeklyWalletAmount(item.Amount)
@@ -94,7 +96,7 @@ func normalizeWeeklyIssuanceCycle(cycle weeklyWalletCycle, observed time.Time, p
 func (s *Service) weeklyCalibrationScope(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, pools []weeklyCalibrationPool, book weeklyIssuanceBook, now time.Time) (*weeklyCalibration, error) {
 	cal := &weeklyCalibration{
 		scope:    weeklyCalibrationScope{Active: []weeklyWalletCycle{}},
-		accounts: make(map[weeklyWalletAccountKey]storedAccount), issued: make(map[weeklyWalletAccountKey]*big.Rat),
+		accounts: make(map[weeklyWalletAccountKey]storedAccount),
 	}
 	for _, p := range pools {
 		cal.pools = append(cal.pools, p.ID)
@@ -113,59 +115,47 @@ func (s *Service) weeklyCalibrationScope(ctx context.Context, tx pgx.Tx, env wee
 			if p.units == 0 {
 				continue
 			}
-			view, _, err := readNativeWeeklyPlan(ctx, tx, a, env.config, env.policy, now)
+			evidence, err := env.weeklyEstimate(ctx, tx, a, now)
 			if err != nil {
 				return nil, err
 			}
+			view := evidence.view
 			if view == nil || view.Period == nil || view.Observation == nil {
 				return nil, nil
 			}
 			key := weeklyWalletAccountKey{p.ID, id}
-			cycle := weeklyWalletCycle{key, view.Period.StartAt.UTC().Truncate(time.Microsecond), view.Period.EndAt.UTC().Truncate(time.Microsecond)}
-			var previous *weeklyIssuancePosition
-			for i := range book {
-				item := &book[i]
-				if item.weeklyWalletAccountKey == key && (previous == nil || item.End.After(previous.End)) {
-					previous = item
-				}
-			}
-			cycle, ok := normalizeWeeklyIssuanceCycle(cycle, view.Observation.At, previous)
-			if !ok || now.Before(cycle.Start) {
-				return nil, nil
-			}
-			cal.accounts[key] = a
-			expired := cycle
-			if now.Before(cycle.End) {
-				issued, ok := weeklyCycleIssued(book, cycle)
-				if !ok {
-					return nil, nil
-				}
-				cal.scope.Active = append(cal.scope.Active, cycle)
-				cal.issued[key] = issued
-				expired = weeklyWalletCycle{key, cycle.Start.Add(-nativeWeek), cycle.Start}
-			}
-			if expired.End.Before(env.member.Binding.StartedAt) {
-				continue
-			}
-			var applied bool
-			err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM weekly_wallet_issuance_phases k
-			 JOIN weekly_wallet_issuances w ON w.id=k.issuance_id
-			 LEFT JOIN wallet_application_requests r ON r.id=w.application_id
-			 WHERE k.source_id=$1 AND k.upstream_user_id=$2::text::bigint AND k.pool_id=$3 AND k.account_id=$4
-			 AND k.phase='reclaim' AND k.period_end BETWEEN $5 AND $6
-			 AND (w.application_id IS NULL OR `+walletApplicationSnapshotSQL+`->>'state'='applied'))`,
-				env.member.Binding.SourceID, env.member.Binding.UpstreamUserID, key.PoolID, key.AccountID,
-				expired.End.Add(-nativeResetDrift), expired.End.Add(nativeResetDrift)).Scan(&applied)
+			cycle, conflict, err := resolveWeeklyWalletCycle(ctx, tx, env, a, p.weeklyWalletPool, view, book)
 			if err != nil {
 				return nil, err
 			}
-			if !applied {
-				cal.scope.Expired = append(cal.scope.Expired, expired)
+			if conflict != nil || now.Before(cycle.Start) {
+				return nil, nil
+			}
+			cal.accounts[key] = a
+
+			if now.Before(cycle.End) {
+				if _, ok := weeklyCycleIssued(book, cycle); !ok {
+					return nil, nil
+				}
+				cal.scope.Active = append(cal.scope.Active, cycle)
 			}
 		}
 	}
 	if len(cal.accounts) == 0 {
 		return nil, nil
+	}
+	cal.book = book
+	expired := make(map[weeklyReclaimCycleKey]bool)
+	for _, credit := range book {
+		_, relevant := cal.accounts[credit.weeklyWalletAccountKey]
+		if amount := weeklyWalletAmount(credit.Amount); relevant && !credit.retry && !credit.End.After(now) &&
+			amount != nil && amount.Sign() > 0 && (credit.recovered == nil || amount.Cmp(credit.recovered) > 0) {
+			key := reclaimCycleKey(credit.weeklyWalletCycle)
+			if !expired[key] {
+				cal.scope.Expired = append(cal.scope.Expired, credit.weeklyWalletCycle)
+				expired[key] = true
+			}
+		}
 	}
 	if err := cal.prepareDebt(ctx, tx, env, book, now); err != nil {
 		return nil, err
@@ -175,6 +165,13 @@ func (s *Service) weeklyCalibrationScope(ctx context.Context, tx pgx.Tx, env wee
 
 func (cal *weeklyCalibration) prepareDebt(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, book weeklyIssuanceBook, now time.Time) error {
 	debts := book.debtBalances()
+	if len(debts) == 0 {
+		return nil
+	}
+	evidence, err := cal.readProtection(ctx, tx, env, now)
+	if err != nil {
+		return err
+	}
 	slices.SortStableFunc(book, func(a, b weeklyIssuancePosition) int {
 		if weeklyWalletCycleOrder(a.weeklyWalletCycle, b.weeklyWalletCycle) {
 			return -1
@@ -190,30 +187,21 @@ func (cal *weeklyCalibration) prepareDebt(ctx context.Context, tx pgx.Tx, env we
 		if debt == nil || debt.Sign() <= 0 || item.End.After(now) {
 			continue
 		}
-		account, present := cal.accounts[item.weeklyWalletAccountKey]
-		issued, verified := weeklyCycleIssued(book, item.weeklyWalletCycle)
-		var use weeklyWalletUsageResult
-		if present && verified {
-			var err error
-			use, err = readWeeklyWalletUsage(ctx, tx, env.config, weeklyWalletUsageRequest{
-				Key:     weeklyWalletUsageKey{item.weeklyWalletAccountKey, usageDayRange{Start: item.Start, End: item.End}},
-				Account: account,
-			}, env.member.Binding.UpstreamUserID)
-			if err != nil {
-				return err
+
+		available := new(big.Rat)
+		proved := false
+		for _, credit := range evidence.Credits {
+			if reclaimCycleKey(credit.Cycle) == reclaimCycleKey(item.weeklyWalletCycle) && credit.Complete {
+				available.Add(available, weeklyWalletAmount(credit.Limit))
+				proved = true
 			}
 		}
-		if !use.Ready {
+		if !proved {
 			item.heldDebt = debt
 			cal.disputed.Add(&cal.disputed, debt)
 			continue
 		}
-		spent := weeklyReclaimSpent(use, map[string]bool{})
-		cal.debtEvidence = append(cal.debtEvidence, weeklyProtectedCycle{
-			weeklyWalletCycle: item.weeklyWalletCycle, Name: account.Name, Issued: usageDecimal(issued), Spent: usageDecimal(spent),
-			Cutoff: item.End, Captures: append([]string{}, use.references()...), Complete: true,
-		})
-		unused := item.unusedOveradvance(issued, spent, debt)
+		unused := minWeeklyAmount(available, debt)
 		if unused.Sign() > 0 {
 			item.heldDebt = unused
 			cal.repayable = append(cal.repayable, weeklyIssuanceOffset{item.origin, item.weeklyWalletCycle, usageDecimal(item.heldDebt)})
@@ -222,26 +210,62 @@ func (cal *weeklyCalibration) prepareDebt(ctx context.Context, tx pgx.Tx, env we
 	return nil
 }
 
-func (item weeklyIssuancePosition) unusedOveradvance(issued, spent, debt *big.Rat) *big.Rat {
-	unused := new(big.Rat).Sub(issued, spent)
-	if grossDebt := weeklyWalletAmount(item.Debt); unused.Cmp(grossDebt) > 0 {
-		unused.Set(grossDebt)
-	}
-	if item.repaid != nil {
-		unused.Sub(unused, item.repaid)
-	}
-	return minWeeklyAmount(unused, debt)
+type weeklyReclaimCycleKey struct {
+	weeklyWalletAccountKey
+	end time.Time
 }
 
-func weeklyReclaimSpent(use weeklyWalletUsageResult, seen map[string]bool) *big.Rat {
-	spent := new(big.Rat)
-	for _, item := range use.Uses {
-		if !seen[item.ID] {
-			spent.Add(spent, weeklyWalletAmount(item.Cost))
-			seen[item.ID] = true
+func reclaimCycleKey(cycle weeklyWalletCycle) weeklyReclaimCycleKey {
+	return weeklyReclaimCycleKey{cycle.weeklyWalletAccountKey, cycle.phaseEnd().UTC()}
+}
+
+func (r *weeklyIssuanceReclaim) hasRecoverableCredit() bool {
+	return slices.ContainsFunc(r.Credits, func(credit weeklyReclaimCredit) bool { return credit.Limit != "0" })
+}
+
+func sameWeeklyRecoveries(a, b []weeklyIssuanceOffset) bool {
+	return slices.EqualFunc(a, b, func(left, right weeklyIssuanceOffset) bool {
+		return left.Origin == right.Origin && left.Amount == right.Amount
+	})
+}
+
+type weeklyReclaimCredit struct {
+	Origin    string            `json:"origin"`
+	Cycle     weeklyWalletCycle `json:"cycle"`
+	LedgerID  string            `json:"ledger_id,omitempty"`
+	Issued    string            `json:"issued"`
+	Spent     string            `json:"spent"`
+	Recovered string            `json:"recovered"`
+	Limit     string            `json:"limit"`
+	Captures  []string          `json:"captures"`
+	Complete  bool              `json:"complete"`
+}
+
+func allocateWeeklyCreditUses(credits []weeklyIssuancePosition, usage []weeklyWalletUse, remaining map[string]*big.Rat) ([]big.Rat, bool) {
+	spent := make([]big.Rat, len(credits))
+	slices.SortStableFunc(usage, func(a, b weeklyWalletUse) int { return a.At.Compare(b.At) })
+	certain := true
+	for _, debit := range usage {
+		cost := remaining[debit.ID]
+		if cost == nil {
+			cost = weeklyWalletAmount(debit.Cost)
+			remaining[debit.ID] = cost
+		}
+		for i, credit := range credits {
+			if cost.Sign() == 0 || debit.At.Before(credit.recordedAt) {
+				continue
+			}
+			if credit.confirmedAt == nil || !debit.At.After(*credit.confirmedAt) {
+				certain = false
+				break
+			}
+			available := new(big.Rat).Sub(weeklyWalletAmount(credit.Amount), &spent[i])
+			used := new(big.Rat).Set(minWeeklyAmount(available, cost))
+			spent[i].Add(&spent[i], used)
+			cost.Sub(cost, used)
 		}
 	}
-	return spent
+	return spent, certain
 }
 
 func (cal *weeklyCalibration) readProtection(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, cutoff time.Time) (*weeklyIssuanceReclaim, error) {
@@ -249,44 +273,188 @@ func (cal *weeklyCalibration) readProtection(ctx context.Context, tx pgx.Tx, env
 		Cutoff: cutoff, Cycles: []weeklyProtectedCycle{}, Pools: cal.pools, Expired: cal.scope.Expired,
 		Conservative: cal.disputed.Sign() > 0,
 	}
-	seen := make(map[string]bool)
+	cycles := append(slices.Clone(cal.scope.Expired), cal.scope.Active...)
+	slices.SortStableFunc(cycles, func(a, b weeklyWalletCycle) int {
+		if weeklyWalletCycleOrder(a, b) {
+			return -1
+		}
+		if weeklyWalletCycleOrder(b, a) {
+			return 1
+		}
+		return 0
+	})
 	protected := new(big.Rat)
-	for _, cycle := range cal.scope.Active {
-		issued := cal.issued[cycle.weeklyWalletAccountKey]
-		row := weeklyProtectedCycle{weeklyWalletCycle: cycle, Name: cal.accounts[cycle.weeklyWalletAccountKey].Name, Issued: usageDecimal(issued), Spent: "0", Cutoff: cutoff, Captures: []string{}}
-		if cutoff.After(cycle.Start) {
-			req := weeklyWalletUsageRequest{
-				Key:     weeklyWalletUsageKey{cycle.weeklyWalletAccountKey, usageDayRange{Start: cycle.Start, End: cutoff}},
-				Account: cal.accounts[cycle.weeklyWalletAccountKey],
+	remaining := make(map[string]*big.Rat)
+	var earliest time.Time
+	accountIDs := make([]string, 0, len(cal.accounts))
+	for key := range cal.accounts {
+		accountIDs = append(accountIDs, key.AccountID)
+	}
+	for _, cycle := range cycles {
+		var credits []weeklyIssuancePosition
+		for _, item := range cal.book {
+			if amount := weeklyWalletAmount(item.Amount); !item.retry && !item.ambiguous &&
+				reclaimCycleKey(item.weeklyWalletCycle) == reclaimCycleKey(cycle) && !item.recordedAt.After(cutoff) &&
+				amount != nil && amount.Sign() > 0 {
+				credits = append(credits, item)
 			}
-			end, err := weeklyWalletCoveredThrough(ctx, tx, env.config, req)
+		}
+		if len(credits) == 0 {
+			continue
+		}
+		slices.SortStableFunc(credits, func(a, b weeklyIssuancePosition) int {
+			return a.recordedAt.Compare(b.recordedAt)
+		})
+		account := cal.accounts[cycle.weeklyWalletAccountKey]
+		start := credits[0].recordedAt
+		if earliest.IsZero() || start.Before(earliest) {
+			earliest = start
+		}
+		var use weeklyWalletUsageResult
+		end := cutoff
+		if cycle.End.Before(end) {
+			end = cycle.End
+		}
+		cutoffProven := !start.Before(end)
+		if start.Before(end) {
+			req := weeklyWalletUsageRequest{weeklyWalletUsageKey{cycle.weeklyWalletAccountKey, usageDayRange{Start: start, End: end}}, account}
+			covered, err := weeklyWalletCoveredThrough(ctx, tx, env.config, req)
 			if err != nil {
 				return nil, err
 			}
-			if end.After(cycle.Start) {
-				req.Key.Range.End = end
-				use, err := readWeeklyWalletUsage(ctx, tx, env.config, req, env.member.Binding.UpstreamUserID)
+			if covered.After(start) {
+				req.Key.Range.End = covered
+				use, err = readWeeklyWalletUsage(ctx, tx, env.config, req, env.member.Binding.UpstreamUserID)
 				if err != nil {
 					return nil, err
 				}
-				if use.Ready {
-					row.Spent, row.Cutoff = usageDecimal(weeklyReclaimSpent(use, seen)), end
-					row.Captures = append(row.Captures, use.references()...)
-					row.Complete = end.Equal(cutoff)
-				}
+				cutoffProven = use.Ready && covered.Equal(end)
 			}
-		} else {
-			row.Complete = true
 		}
-		out.Conservative = out.Conservative || !row.Complete
-		out.Cycles = append(out.Cycles, row)
-		protected.Add(protected, issued).Sub(protected, weeklyWalletAmount(row.Spent))
+		spent, ordered := allocateWeeklyCreditUses(credits, use.Uses, remaining)
+		captures := append([]string{}, use.references()...)
+		row := weeklyProtectedCycle{weeklyWalletCycle: cycle, Name: account.Name, Cutoff: end, Captures: captures, Complete: cutoffProven && ordered}
+		var issued, consumed big.Rat
+		active := cutoff.Before(cycle.End)
+		for i, item := range credits {
+			amount := weeklyWalletAmount(item.Amount)
+			issued.Add(&issued, amount)
+			consumed.Add(&consumed, &spent[i])
+			recovered := new(big.Rat)
+			if item.recovered != nil {
+				recovered.Set(item.recovered)
+			}
+			leftover := new(big.Rat).Sub(amount, &spent[i])
+			leftover.Sub(leftover, recovered)
+			if leftover.Sign() < 0 {
+				leftover.SetInt64(0)
+			}
+			complete := row.Complete && item.confirmedAt != nil && !item.confirmedAt.After(end) && !item.recoveryUnverified && item.ledgerID != ""
+			out.Conservative = out.Conservative || !complete
+			if active {
+				protected.Add(protected, leftover)
+				continue
+			}
+			if !complete {
+				leftover.SetInt64(0)
+			}
+			out.Credits = append(out.Credits, weeklyReclaimCredit{
+				Origin: item.origin, Cycle: cycle, LedgerID: item.ledgerID,
+				Issued: item.Amount, Spent: usageDecimal(&spent[i]), Recovered: usageDecimal(recovered),
+				Limit: usageDecimal(leftover), Captures: captures, Complete: complete,
+			})
+		}
+		if active {
+			row.Issued, row.Spent = usageDecimal(&issued), usageDecimal(&consumed)
+			row.Complete = row.Complete && !slices.ContainsFunc(credits, func(item weeklyIssuancePosition) bool {
+				return item.confirmedAt == nil || item.confirmedAt.After(end) || item.recoveryUnverified
+			})
+			out.Cycles = append(out.Cycles, row)
+		}
 	}
-	if protected.Sign() < 0 {
-		protected.SetInt64(0)
+	if len(out.Credits) != 0 {
+		// A shared wallet can spend or receive balance outside these cycle records.
+		var outside bool
+		var latestSpend *int64
+		err := tx.QueryRow(ctx, `WITH uses AS (
+			SELECT f.account_id,f.created_seconds FROM usage_fact_projections f
+			JOIN managed_accounts a ON a.id=f.account_id WHERE a.source_id=$1
+			AND f.user_id=$2::text::bigint AND f.billing_type IS DISTINCT FROM 1
+			AND f.created_seconds BETWEEN $3 AND $6)
+			SELECT EXISTS(SELECT 1 FROM uses WHERE NOT (account_id=ANY($4::text[])))
+			OR EXISTS(SELECT 1 FROM wallet_application_requests r JOIN participant_bindings b ON b.id=r.binding_id
+			WHERE b.source_id=$1 AND b.upstream_user_id=$2::text::bigint AND r.attempted_at >= $5
+			AND r.snapshot->>'unit'='native_wallet'
+			AND left(r.snapshot #>> '{details,input,native_delta}',1)='-'
+			AND r.snapshot #>> '{details,native_adjustment,weekly_issuance}' IS DISTINCT FROM 'true'
+			AND `+walletApplicationSnapshotSQL+`->>'state'='applied'), (SELECT MAX(created_seconds) FROM uses)`,
+			env.member.Binding.SourceID, env.member.Binding.UpstreamUserID, earliest.Unix(), accountIDs, earliest, cutoff.Unix()).
+			Scan(&outside, &latestSpend)
+		if err != nil {
+			return nil, err
+		}
+		for i := range out.Credits {
+			credit := &out.Credits[i]
+			if outside || latestSpend != nil && *latestSpend >= credit.Cycle.End.Unix() {
+				credit.Complete, credit.Limit, out.Conservative = false, "0", true
+			}
+		}
 	}
 	out.Protected = usageDecimal(protected)
 	return out, nil
+}
+
+func (s *Service) verifyWeeklyReclaimLedger(ctx context.Context, tx pgx.Tx, c storedConfig, kind, secret string,
+	member Participant, proof *weeklyIssuanceReclaim) error {
+	if !proof.hasRecoverableCredit() {
+		return nil
+	}
+	var approved []string
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(array_agg(x.snapshot #>> '{details,native_adjustment,ledger_id}'),'{}')
+		FROM weekly_wallet_issuances w JOIN participant_bindings b ON b.id=w.binding_id
+		JOIN wallet_application_requests r ON r.id=w.application_id
+		JOIN LATERAL(SELECT snapshot FROM wallet_application_results WHERE application_id=w.application_id ORDER BY id DESC LIMIT 1) x ON true
+		WHERE b.source_id=$1 AND b.upstream_user_id=$2::text::bigint AND w.snapshot #> '{reclaim,recoveries}' IS NOT NULL
+		AND `+walletApplicationResolvedSQL+` AND x.snapshot->>'state'='applied'`, member.Binding.SourceID, member.Binding.UpstreamUserID).Scan(&approved); err != nil {
+		return err
+	}
+	known := make(map[string]bool, len(approved))
+	for _, id := range approved {
+		known[id] = true
+	}
+	user := member.Binding.UpstreamUserID
+	body, check := s.upstream.get(allowUpstreamWait(ctx), c.BaseURL,
+		"/api/v1/admin/users/"+user+"/balance-history?page=1&page_size=100&type=admin_balance", kind, secret, "users.balance.history", true)
+	page, valid := parsePage(body, 1, 100)
+	valid = check.State == "available" && valid
+	seen := make(map[int64]bool)
+	var lastUnattributedDebit int64
+	if valid {
+		for _, item := range page.Items {
+			fields, ok := usageObject(item)
+			var id, userID int64
+			var kind, status string
+			value, amountValid := walletNumber(fields["value"], false)
+			if !ok || !amountValid || decode(fields["id"], &id) != nil || id <= 0 || seen[id] ||
+				decode(fields["used_by"], &userID) != nil || strconv.FormatInt(userID, 10) != user ||
+				decode(fields["type"], &kind) != nil || kind != "admin_balance" || decode(fields["status"], &status) != nil || status != "used" {
+				valid = false
+				break
+			}
+			seen[id] = true
+			if weeklyWalletAmount(*value).Sign() < 0 && !known[strconv.FormatInt(id, 10)] {
+				lastUnattributedDebit = max(lastUnattributedDebit, id)
+			}
+		}
+	}
+	for i := range proof.Credits {
+		credit := &proof.Credits[i]
+		id, _ := strconv.ParseInt(credit.LedgerID, 10, 64)
+		if credit.Limit != "0" && (!valid || !seen[id] || lastUnattributedDebit > id) {
+			credit.Limit, credit.Complete, proof.Conservative = "0", false, true
+		}
+	}
+	return nil
 }
 
 func (plan *weeklyIssuancePlan) applyReclaim(cal *weeklyCalibration, reclaim *weeklyIssuanceReclaim, cap *big.Rat) bool {
@@ -300,6 +468,11 @@ func (plan *weeklyIssuancePlan) applyReclaim(cal *weeklyCalibration, reclaim *we
 	before := new(big.Rat).Sub(balance, frozen)
 	amount := new(big.Rat).Sub(before, weeklyWalletAmount(reclaim.Protected))
 	amount.Sub(amount, &cal.disputed)
+	eligible := new(big.Rat)
+	for _, credit := range reclaim.Credits {
+		eligible.Add(eligible, weeklyWalletAmount(credit.Limit))
+	}
+	amount = minWeeklyAmount(amount, eligible)
 	if amount.Sign() < 0 {
 		amount.SetInt64(0)
 	}
@@ -313,7 +486,6 @@ func (plan *weeklyIssuancePlan) applyReclaim(cal *weeklyCalibration, reclaim *we
 	}
 	plan.Delta, plan.Target = usageDecimal(delta), usageDecimal(new(big.Rat).Add(before, delta))
 	reclaim.BalanceBefore, reclaim.Amount = usageDecimal(before), usageDecimal(amount)
-	reclaim.DebtEvidence = cal.debtEvidence
 	if cal.disputed.Sign() > 0 {
 		reclaim.DeferredDebt = usageDecimal(&cal.disputed)
 		reclaim.Conservative = true
@@ -322,9 +494,28 @@ func (plan *weeklyIssuancePlan) applyReclaim(cal *weeklyCalibration, reclaim *we
 		reclaim.ConfirmedLimit = usageDecimal(cap)
 	}
 	left := new(big.Rat).Set(amount)
-	for _, entry := range cal.repayable {
+	recovered := make(map[weeklyReclaimCycleKey]*big.Rat)
+	for _, credit := range reclaim.Credits {
 		if left.Sign() == 0 {
 			break
+		}
+		take := new(big.Rat).Set(minWeeklyAmount(left, weeklyWalletAmount(credit.Limit)))
+		if take.Sign() <= 0 {
+			continue
+		}
+		entry := weeklyIssuanceOffset{credit.Origin, credit.Cycle, usageDecimal(take)}
+		reclaim.Recoveries = append(reclaim.Recoveries, entry)
+		key := reclaimCycleKey(credit.Cycle)
+		if recovered[key] == nil {
+			recovered[key] = new(big.Rat)
+		}
+		recovered[key].Add(recovered[key], take)
+		left.Sub(left, take)
+	}
+	for _, entry := range cal.repayable {
+		left := recovered[reclaimCycleKey(entry.Cycle)]
+		if left == nil || left.Sign() == 0 {
+			continue
 		}
 		paid := minWeeklyAmount(weeklyWalletAmount(entry.Amount), left)
 		entry.Amount = usageDecimal(paid)

@@ -4,7 +4,7 @@ import { glossary, uiCopy } from "@/lib/glossary";
 import { Timestamp } from "@/components/timestamp";
 import { useEffect, useRef, useState } from "react";
 import { createPoolsClient } from "@sub-pool/contracts/client";
-import type { WeeklyWallet, WeeklyWalletCalibrationPreview, WeeklyWalletRecommendation } from "@sub-pool/contracts/pools";
+import type { WeeklyWallet, WeeklyWalletCalibrationPreview, WeeklyWalletCycleConflict, WeeklyWalletRecommendation } from "@sub-pool/contracts/pools";
 import { Badge, Button, Callout, Checkbox, Input, Modal, Table } from "@/components/ui";
 import { connectionFailure, weeklyWalletBlockText } from "@/lib/connection-data";
 import { useApp } from "@/lib/store";
@@ -23,6 +23,7 @@ const recommendationStates = {
   not_due: "本周无需发放。",
   amount_precision_unverified: "精度未核实。",
   legacy_credit_unverified: "核对旧发放。",
+  cycle_conflict: "周期重叠，待核对。",
   waiting_evidence: `钱包暂停，核对 ${glossary.balanceAdjustment}。`,
   stale: "建议已失效，请重新计算。",
 } as const;
@@ -33,6 +34,7 @@ const issueLabels = {
   usage_conflict: "用量冲突", balance_mismatch: "余额不符",
   amount_precision_unverified: "精度未核实",
   legacy_credit_unverified: "核对旧发放",
+  cycle_conflict: "周期重叠，待核对",
 } as const;
 const referenceReasons = {
   account_unavailable: "绑定不可用", condition_changed: "核对条件",
@@ -61,6 +63,17 @@ function UsageAnomalies({ usage }: { usage?: IssuancePlan["contributions"][numbe
   return usage && (usage.unattributed_rows > 0 || usage.cost_issue_rows > 0)
     ? <> · 归属不明 {usage.unattributed_rows} 条 · 费用异常 {usage.cost_issue_rows} 条 · <Timestamp short value={usage.observed_at} /></> : null;
 }
+
+function CycleConflictDetails({ conflict }: { conflict: WeeklyWalletCycleConflict }) {
+  const { previous, current, previous_observation: old, current_observation: latest } = conflict;
+  return <div className="space-y-1 text-sm">
+    <p>账本周期 <Timestamp value={previous.period_start} /> → <Timestamp value={previous.period_end} />{old && <> · 观测 #{old.observation_id} · <Timestamp short value={old.source_at} /> · 已用 {old.used_percent}%</>}</p>
+    <p>当前周期 <Timestamp value={current.period_start} /> → <Timestamp value={current.period_end} /> · 观测 #{latest.observation_id} · <Timestamp short value={latest.source_at} /> · 已用 {latest.used_percent}%</p>
+    {conflict.reset_observation && <p>重置后用量回落 · 观测 #{conflict.reset_observation.observation_id} · <Timestamp short value={conflict.reset_observation.source_at} /> · 已用 {conflict.reset_observation.used_percent}%</p>}
+    {!old && <p>缺少旧窗口的原生观测。</p>}
+  </div>;
+}
+
 function WeeklyIssuanceBreakdown({ issuance, confirmed }: { issuance: IssuancePlan; confirmed?: boolean }) {
   const reclaim = issuance.reclaim;
   return <>
@@ -68,13 +81,24 @@ function WeeklyIssuanceBreakdown({ issuance, confirmed }: { issuance: IssuancePl
       <Callout tone={reclaim.amount === "0" ? "info" : "warn"}>
         当前可用 {moneyText(reclaim.balance_before)} · 有效期内已发未用 {moneyText(reclaim.protected)} · <strong>回收 {moneyText(reclaim.amount)}</strong>
         {" · "}本次发放 {moneyText(issuance.amount)} · 调整后 {moneyText(issuance.target)}
-        {reclaim.conservative && <p>部分用量待齐，回收按可核实金额计算。</p>}
+        {reclaim.conservative && <p>部分余额待核对，回收按可核实的到期额度计算。</p>}
       </Callout>
       {reclaim.cycles.length > 0 && <Table rows={reclaim.cycles} rowKey={row => row.pool_id + ":" + row.account_id} cols={[
         { key: "account", label: uiCopy.account, render: row => row.name },
         { key: "end", label: "重置", render: row => <Timestamp short value={row.period_end} /> },
         { key: "issued", label: "已发", render: row => moneyText(row.issued) },
         { key: "spent", label: "已用", render: row => moneyText(row.spent) },
+      ]} />}
+      {!!reclaim.credits?.length && <Table rows={reclaim.credits} rowKey={row => row.origin} cols={[
+        { key: "source", label: "原发放", render: row => <span title={row.captures.join(", ")}>
+          {row.origin.startsWith("issuance:") ? "发放 #" + row.origin.split(":")[1] : row.origin}
+          {" · "}<Timestamp short value={row.cycle.period_end} />
+        </span> },
+        { key: "issued", label: "已发", render: row => moneyText(row.issued) },
+        { key: "spent", label: "可核实已用", render: row => moneyText(row.spent) },
+        { key: "recovered", label: "此前已回收", render: row => moneyText(row.recovered) },
+        { key: "limit", label: "到期额度上限", render: row => row.complete ? moneyText(row.limit) : "待核对" },
+        { key: "amount", label: "本次回收", render: row => moneyText(reclaim.recoveries?.find(item => item.origin === row.origin)?.amount ?? "0") },
       ]} />}
       {reclaim.repayments?.map(item => <p key={item.origin} className="text-sm text-muted">回收偿还旧欠额 {moneyText(item.amount)} · {item.origin}</p>)}
     </>}
@@ -267,6 +291,30 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
     }
   }
 
+  async function confirmCycle(conflict: WeeklyWalletCycleConflict, decision: "same_cycle" | "new_cycle") {
+    if (busy.current || !request.current || !conflict.previous_observation) return;
+    busy.current = true; setSaving(true); setFeedback(null);
+    const signal = request.current.signal;
+    const client = createPoolsClient(window.location.origin);
+    try {
+      await client.resolveWeeklyWalletCycle({
+        pool_id: conflict.current.pool_id, account_id: conflict.current.account_id,
+        participant_id: conflict.participant_id, basis: conflict.basis, decision,
+      }, { signal });
+      if (signal.aborted) return;
+      setFeedback("已保存周期核对。可在「周额度建议」重新计算。");
+      readAgain();
+    } catch (error) {
+      if (signal.aborted) return;
+      const failure = connectionFailure(error);
+      setFeedback(failure.status === 409 ? "周期依据已变，请重新读取。" : failure.text);
+      if ([401, 403].includes(failure.status)) void refreshSession();
+    } finally {
+      busy.current = false;
+      if (!signal.aborted) setSaving(false);
+    }
+  }
+
   async function save() {
     if (!saved || !target || invalidCapacity || needsPreview || busy.current || !request.current) return;
     busy.current = true; setSaving(true); setFeedback(null);
@@ -398,7 +446,9 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
         : <Callout tone="info">重算已排队。</Callout>)}
       {!settings && recommendation && !proposal && (!reference || recommendation.issues) && <Callout tone="info">
         {recommendation.state === "unavailable" && recommendation.pool ? "等待后台生成建议。" : recommendationStates[recommendation.state]}
-        {recommendation.issues?.map((issue, index) => <div key={index}>{issue.account_id || issue.pool_id} · {issueLabels[issue.reason]}<UsageAnomalies usage={issue.usage} /></div>)}
+        {recommendation.issues?.map((issue, index) => <div key={index}>{issue.account_id || issue.pool_id} · {issueLabels[issue.reason]}<UsageAnomalies usage={issue.usage} />
+          {issue.cycle_conflict && <CycleConflictDetails conflict={issue.cycle_conflict} />}
+        </div>)}
       </Callout>}
       {reference && <>
         {reference.truncated && <Callout tone="warn">只显示部分。</Callout>}
@@ -424,9 +474,10 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
       {issuance && <>
         {!issuance.reclaim && <Callout tone="info">本次发放 {moneyText(issuance.amount)} · 当前余额 {moneyText(issuance.balance) ?? "未报告"} · 冻结 {moneyText(issuance.frozen) ?? "未报告"} · 待抵扣余额 {moneyText(issuance.outstanding_debt)}</Callout>}
         <WeeklyIssuanceBreakdown issuance={issuance} />
-        {recommendation?.issues?.map(issue => <p key={issue.account_id + issue.reason} className="text-sm text-muted">
+        {recommendation?.issues?.map(issue => <div key={issue.account_id + issue.reason} className="text-sm text-muted">
           {issue.account_id || issue.pool_id} · {issueLabels[issue.reason]}<UsageAnomalies usage={issue.usage} />
-        </p>)}
+          {issue.cycle_conflict && <CycleConflictDetails conflict={issue.cycle_conflict} />}
+        </div>)}
       </>}
       {basis && <Checkbox label="确认专用钱包" checked={confirmed} disabled={saving || queued} onChange={setConfirmed} />}
       {proposal && !basis && (proposal.blocked_reason || !feedback) && <Callout tone="info">
@@ -439,8 +490,17 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
         {entries.some(row => row.state === "unknown" || row.state === "pending") && <Callout tone="warn">待核对 · 查{glossary.adjustmentRecords}</Callout>}
         <Checkbox label="开启半额预发" checked={enabled} disabled={saving || saved.state === "unavailable"} onChange={setEnabled} />
         <Checkbox label="自动正式发放" checked={autoAllocate} disabled={saving || saved.state === "unavailable"} onChange={setAutoAllocate} />
-        <p className="text-sm text-muted">开启校准后，周额度发放会同步回收超出应保留额度的余额，包括到期余额和外部充值。周期到期也会自动回收。</p>
+        <p className="text-sm text-muted">校准只回收可核实的过期未用发放额度，保留外部充值及无法归属的余额。</p>
         <Checkbox label="按应有余额校准" checked={calibrateBalance} disabled={saving || saved.state === "unavailable"} onChange={setCalibrateBalance} />
+        {saved.cycle_conflicts?.map(conflict => <Callout key={conflict.basis} tone="warn">
+          <p>{accounts.find(account => account.id === conflict.current.account_id)?.name ?? conflict.current.account_id} · 周期重叠，待核对</p>
+          <CycleConflictDetails conflict={conflict} />
+          <div className="mt-2 flex flex-wrap gap-2">
+            <Button size="sm" disabled={saving || !conflict.previous_observation} onClick={() => void confirmCycle(conflict, "same_cycle")}>确认同一周期</Button>
+            <Button size="sm" disabled={saving || !conflict.reset_observation}
+              onClick={() => void confirmCycle(conflict, "new_cycle")}>确认独立重置</Button>
+          </div>
+        </Callout>)}
         <Button disabled={saving} onClick={() => void previewCalibration()}>校准预演</Button>
         {calibrationPreview && <>
           <Table rows={calibrationPreview.rows} rowKey={row => row.participant_id} cols={[

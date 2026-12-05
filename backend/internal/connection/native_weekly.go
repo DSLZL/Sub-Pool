@@ -79,6 +79,7 @@ type NativeWeeklyCurrent struct {
 	Remaining   *estimation.Amount      `json:"remaining"`
 	Progress    *nativeWeeklyProgress   `json:"progress"`
 	Allocation  *nativeWeeklyAllocation `json:"allocation,omitempty"`
+	management  string
 }
 
 type nativeWeeklyPlan struct {
@@ -329,6 +330,7 @@ func readNativeWeeklyPlan(ctx context.Context, tx pgx.Tx, a storedAccount, c sto
 		return nil, plan, err
 	}
 	management := state.Management
+	out.management = management
 	var qualified []NativeWeeklyPoint
 	if membership == nil {
 		var points []weeklyPoint

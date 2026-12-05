@@ -92,7 +92,27 @@ const weeklyWalletEntry = z.object({ ...weeklyWalletEntryFields, plan: weeklyWal
   && (value.application_id !== null || value.state === "applied"));
 const groupMoney = z.string().regex(/^(?:0|[1-9]\d{0,37})(?:\.\d{1,36})?$/);
 const groupBalance = z.string().regex(/^-?(?:0|[1-9]\d{0,37})(?:\.\d{1,36})?$/);
-const weeklyWalletCycle = z.object({ pool_id: objectID, account_id: objectID, period_start: timestamp, period_end: timestamp }).strict();
+const weeklyWalletBasis = z.string().regex(/^[0-9a-f]{64}$/);
+const issuanceOrigin = z.string().regex(/^(?:issuance:\d+:\d+|legacy:(?:single|group):\d+(?::[0-9]+)?(?::(?:opening-debt|group-offset))?)$/);
+const weeklyWalletCycle = z.object({
+  pool_id: objectID, account_id: objectID, period_start: timestamp, period_end: timestamp,
+  anchor_end: timestamp.optional(), cycle_resolution: weeklyWalletBasis.optional(),
+}).strict();
+const weeklyCycleObservation = z.object({ observation_id: revision, source_at: timestamp, used_percent: quotaWindow.shape.used_percent }).strict();
+const weeklyWalletCycleConflict = z.object({
+  previous: weeklyWalletCycle, current: weeklyWalletCycle,
+  previous_observation: weeklyCycleObservation.nullable(), current_observation: weeklyCycleObservation,
+  reset_observation: weeklyCycleObservation.optional(),
+  participant_id: objectID, previous_origin: issuanceOrigin, basis: weeklyWalletBasis,
+}).strict().refine(value => value.previous.pool_id === value.current.pool_id &&
+  value.previous.account_id === value.current.account_id &&
+  usageNanos(value.previous.period_start)! < usageNanos(value.previous.period_end)! &&
+  usageNanos(value.current.period_start)! < usageNanos(value.current.period_end)! &&
+  (!value.reset_observation || value.previous_observation !== null));
+const weeklyWalletCycleInput = z.object({
+  pool_id: objectID, account_id: objectID, participant_id: objectID, basis: weeklyWalletBasis,
+  decision: z.enum(["same_cycle", "new_cycle"]),
+}).strict();
 const weeklyWalletContribution = weeklyWalletCycle.extend({
   name, contract_id: revision, phase: z.enum(["unfunded", "advance", "settlement"]), estimate_id: revision.nullable(),
   share_percent: z.union([sharePercent, z.literal("")]), gross: groupMoney, spent: groupMoney,
@@ -115,7 +135,6 @@ const issuanceTicks = (value: string) => {
   return BigInt(whole! + fraction.padEnd(8, "0"));
 };
 const signedIssuanceTicks = (value: string) => value.startsWith("-") ? -issuanceTicks(value.slice(1)) : issuanceTicks(value);
-const issuanceOrigin = z.string().regex(/^(?:issuance:\d+:\d+|legacy:(?:single|group):\d+(?::[0-9]+)?(?::(?:opening-debt|group-offset))?)$/);
 const issuanceOffset = z.object({ origin: issuanceOrigin, cycle: weeklyWalletCycle, amount: groupMoney }).strict();
 const issuanceUsage = z.object({
   observed_at: timestamp, rows: z.number().int().positive(), unattributed_rows: z.number().int().nonnegative(), cost_issue_rows: z.number().int().nonnegative(),
@@ -131,12 +150,17 @@ const issuanceContribution = weeklyWalletCycle.extend({
 const weeklyProtectedCycle = weeklyWalletCycle.extend({
   name, issued: groupMoney, spent: groupMoney, usage_cutoff: timestamp, captures: z.array(z.string().max(128)).max(32), complete: z.boolean(),
 }).strict();
+const weeklyReclaimCredit = issuanceOffset.pick({ origin: true, cycle: true }).extend({
+  issued: groupMoney, spent: groupMoney, recovered: groupMoney, limit: groupMoney,
+  ledger_id: revision.optional(), captures: z.array(z.string().max(128)).max(32), complete: z.boolean(),
+}).strict();
 const weeklyReclaim = z.object({
   balance_before: weeklyBalance, protected: groupMoney, amount: weeklyMoney, usage_cutoff: timestamp,
   cycles: z.array(weeklyProtectedCycle).max(500), debt_evidence: z.array(weeklyProtectedCycle).optional(),
   deferred_debt: groupMoney.optional(), confirmed_limit: weeklyMoney.optional(),
   expired: z.array(weeklyWalletCycle).max(500).optional(), pools: z.array(objectID).min(1).max(500),
-  repayments: z.array(issuanceOffset).optional(), conservative: z.boolean(),
+  repayments: z.array(issuanceOffset).optional(), recoveries: z.array(issuanceOffset).optional(),
+  credits: z.array(weeklyReclaimCredit).optional(), conservative: z.boolean(),
 }).strict();
 const weeklyIssuance = z.object({
   amount: issuanceAmount, balance: groupBalance.nullable(), frozen: groupMoney.nullable(), outstanding_debt: groupMoney,
@@ -167,9 +191,9 @@ const weeklyWallet = z.object({
   groups: z.array(weeklyWalletGroupEntry).max(100).optional(),
   issuances: z.array(weeklyIssuanceEntry).max(100).optional(),
   first_week_capacity: firstWeekCapacity.optional(),
+  cycle_conflicts: z.array(weeklyWalletCycleConflict).max(500).optional(),
 }).strict().refine(value => (value.enabled || value.auto_allocate || value.calibrate_balance === true) === (value.state === "enabled" || value.state === "paused")
   && value.entries.every((item, i) => i === 0 || increasing(item.id, value.entries[i - 1]!.id)));
-const weeklyWalletBasis = z.string().regex(/^[0-9a-f]{64}$/);
 const reclaimConfirmation = z.string().regex(/^[A-Za-z0-9_-]{1,1024}$/);
 const weeklyWalletProposalFields = {
   basis: weeklyWalletBasis.nullable(), period_end: timestamp, delta: weeklyBalance,
@@ -177,9 +201,11 @@ const weeklyWalletProposalFields = {
 };
 const weeklyWalletIssue = z.object({
   pool_id: objectID, account_id: z.union([objectID, z.literal("")]),
-  reason: z.enum(["account_unavailable", "waiting_estimate", "waiting_actual_cost", "contract_changed", "usage_unavailable", "usage_conflict", "balance_mismatch", "amount_precision_unverified", "legacy_credit_unverified"]),
-  usage: issuanceUsage.optional(),
-}).strict();
+  reason: z.enum(["account_unavailable", "waiting_estimate", "waiting_actual_cost", "contract_changed", "usage_unavailable", "usage_conflict", "balance_mismatch", "amount_precision_unverified", "legacy_credit_unverified", "cycle_conflict"]),
+  usage: issuanceUsage.optional(), cycle_conflict: weeklyWalletCycleConflict.optional(),
+}).strict().refine(value => value.cycle_conflict
+  ? value.reason === "cycle_conflict" && value.cycle_conflict.current.pool_id === value.pool_id && value.cycle_conflict.current.account_id === value.account_id
+  : value.reason !== "cycle_conflict");
 const weeklyWalletReferenceAccount = z.object({
   pool_id: objectID, account_id: objectID, name, share_percent: sharePercent.nullable(),
   amount: weeklyMoney.nullable(), basis_at: timestamp.nullable(), used_percent: quotaWindow.shape.used_percent,
@@ -196,7 +222,7 @@ const weeklyWalletReference = z.object({
   && (value.amount === null || !value.truncated && value.accounts.every(row => row.amount !== null)));
 const weeklyWalletRecommendation = z.object({
   participant_id: objectID, pool: z.object({ id: objectID, name }).strict().nullable(),
-  state: z.enum(["unavailable", "waiting_estimate", "waiting_actual_cost", "balance_unavailable", "write_unavailable", "waiting_evidence", "pending", "settled", "not_due", "amount_precision_unverified", "legacy_credit_unverified", "ready", "reclaim_ready", "stale"]),
+  state: z.enum(["unavailable", "waiting_estimate", "waiting_actual_cost", "balance_unavailable", "write_unavailable", "waiting_evidence", "pending", "settled", "not_due", "amount_precision_unverified", "legacy_credit_unverified", "cycle_conflict", "ready", "reclaim_ready", "stale"]),
   proposal: z.union([
     z.object({ ...weeklyWalletProposalFields, plan: weeklyWalletPlan }).strict(),
     z.object({ ...weeklyWalletProposalFields, group: weeklyWalletGroup }).strict().refine(value => value.delta === value.group.delta),
@@ -212,7 +238,8 @@ const weeklyWalletRecommendation = z.object({
 }).strict().refine(value => (value.state === "ready" || value.state === "reclaim_ready") === (value.proposal !== null) && (value.state === "unavailable" || value.pool !== null)
   && (!value.proposal?.blocked_reason || value.proposal.basis === null)
   && (value.state !== "waiting_evidence" || value.issues !== undefined)
-  && (value.reference === undefined || ["waiting_estimate", "waiting_actual_cost", "waiting_evidence"].includes(value.state))
+  && (value.reference === undefined || ["waiting_estimate", "waiting_actual_cost", "waiting_evidence", "cycle_conflict"].includes(value.state)
+    || value.state === "ready" && value.issues?.some(issue => issue.reason === "cycle_conflict"))
   && (!value.proposal || !("plan" in value.proposal) || value.proposal.plan.estimate_id !== null && value.proposal.plan.share_percent !== undefined));
 const weeklyWalletSettlement = z.union([
   weeklyWalletEntry.refine(value => value.phase === "settlement" && value.plan.share_percent !== undefined),
@@ -231,6 +258,7 @@ const weeklyWalletCalibrationPreview = z.object({
   next_after: objectID.nullable(),
 }).strict().refine(value => value.next_after === null || value.next_after === value.rows.at(-1)?.participant_id);
 export const poolsOutputs = {
+  weeklyWalletCycleInput,
   weeklyWalletRecalculation,
   weeklyWalletCalibrationPreview,
   contract: poolContract,
@@ -241,6 +269,7 @@ export const poolsOutputs = {
     .refine(v => (v.unallocated_percent === null) === (v.visibility === "scoped_members"))
     .refine(v => v.next_after === null || v.participants.at(-1)?.id === v.next_after),
   weeklyWallet,
+  weeklyWalletCycleConflict,
   weeklyWalletRecommendation,
   weeklyWalletSettlement,
   list: z.object({ pools: z.array(poolSummary).max(100), next_after: objectID.nullable() }).strict()
@@ -279,6 +308,7 @@ export const poolsContract = {
   history: base.route({ method: "POST", path: "/api/v1/pools/history" }).input(z.object({ id: z.union([z.literal(""), objectID]), ...numericPaging }).strict()).output(poolsOutputs.history),
   evidence: base.route({ method: "POST", path: "/api/v1/pools/usage-evidence" }).input(z.object({ capture_id: revision, ...numericPaging }).strict()).output(poolsOutputs.evidence),
   weeklyWallet: base.route({ method: "POST", path: "/api/v1/pools/weekly-wallet" }).input(z.object({ id: objectID }).strict()).output(weeklyWallet),
+  resolveWeeklyWalletCycle: base.route({ method: "POST", path: "/api/v1/pools/weekly-wallet/resolve-cycle" }).input(weeklyWalletCycleInput).output(weeklyWalletCycleInput),
   configureWeeklyWallet: base.route({ method: "POST", path: "/api/v1/pools/weekly-wallet/configure" }).input(weeklyWalletInput).output(weeklyWallet),
   previewWeeklyWalletCalibration: base.route({ method: "POST", path: "/api/v1/pools/weekly-wallet/calibration-preview" })
     .input(z.object({ id: objectID, after: z.union([z.literal(""), objectID]), limit: numericPaging.limit }).strict()).output(weeklyWalletCalibrationPreview),
@@ -292,4 +322,5 @@ export type PoolContract = z.infer<typeof poolContract>;
 export type PoolSummary = z.infer<typeof poolSummary>;
 export type WeeklyWallet = z.infer<typeof weeklyWallet>;
 export type WeeklyWalletRecommendation = z.infer<typeof weeklyWalletRecommendation>;
+export type WeeklyWalletCycleConflict = z.infer<typeof weeklyWalletCycleConflict>;
 export type WeeklyWalletCalibrationPreview = z.infer<typeof weeklyWalletCalibrationPreview>;

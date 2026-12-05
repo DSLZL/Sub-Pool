@@ -86,6 +86,8 @@ func (h *PoolsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/pools/weekly-wallet/apply":
 		names = []string{"pool_id", "participant_id", "basis"}
 		optional = []string{"cutoff", "reclaim_confirmation"}
+	case "/api/v1/pools/weekly-wallet/resolve-cycle":
+		names = []string{"pool_id", "account_id", "participant_id", "basis", "decision"}
 	default:
 		h.Boundary.HandleJSON(w, r, r.Method, nil, func(context.Context, string, map[string]json.RawMessage) (any, error) { return nil, auth.ErrNotFound })
 		return
@@ -122,6 +124,12 @@ func (h *PoolsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return nil, auth.ErrInput
 			}
 			return h.Service.ApplyWeeklyWallet(ctx, token, application)
+		case "/api/v1/pools/weekly-wallet/resolve-cycle":
+			var resolution WeeklyWalletCycleInput
+			if json.Unmarshal(body, &resolution) != nil {
+				return nil, auth.ErrInput
+			}
+			return h.Service.ResolveWeeklyWalletCycle(ctx, token, resolution)
 		case "/api/v1/pools/weekly-wallet/configure":
 			var control WeeklyWalletInput
 			if json.Unmarshal(body, &control) != nil || fields["calibrate_balance"] != nil && control.CalibrateBalance == nil {

@@ -44,6 +44,7 @@ var businessTables = []string{
 	"security_config", "source_blocks", "system_events", "system_settings", "temporary_events", "temporary_exits", "temporary_rounds", "upstream_write_grants", "usage_attributions", "usage_capture_facts",
 	"usage_captures", "usage_day_jobs", "usage_events", "wallet_application_requests", "wallet_application_results", "wallet_automation", "wallet_reads", "wallet_recommendations", "weekly_wallet_allocations", "weekly_wallet_groups",
 	"weekly_wallet_issuance_phases", "weekly_wallet_issuances", "weekly_wallet_recommendations",
+	weeklyWalletCycleResolutionTable,
 }
 
 type column struct {
@@ -154,6 +155,9 @@ func readSchemaWithManifest(ctx context.Context, tx pgx.Tx, expected map[string]
 	want := append(append(append([]string{}, businessTables...), archiveExclusions(s)...), "schema_migrations")
 	if _, current := s.Migrations[scheduledWalletMigration]; !current {
 		want = slices.DeleteFunc(want, func(name string) bool { return name == "weekly_wallet_recommendations" })
+	}
+	if _, current := s.Migrations[weeklyWalletCycleResolutionMigration]; !current {
+		want = slices.DeleteFunc(want, func(name string) bool { return name == weeklyWalletCycleResolutionTable })
 	}
 	sort.Strings(want)
 	if !reflect.DeepEqual(actual, want) {

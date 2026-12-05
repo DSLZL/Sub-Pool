@@ -574,10 +574,10 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
       expect(ledger.data.items[0].value).toBe(1.25);
     });
 
-    await test.step("weekly recommendation queues recalculation and allows explicit manual application", async () => {
+    await test.step("weekly recommendation, cycle review, and original reclaim evidence", async () => {
       await open("/console/balances");
       const wallet = row(page, member), dialog = page.getByRole("dialog");
-      const path = /\/api\/v1\/pools\/(?:get|weekly-wallet(?:\/(?:apply|configure|recommendation(?:\/recalculate)?))?)$/;
+      const path = /\/api\/v1\/pools\/(?:get|weekly-wallet(?:\/(?:apply|configure|resolve-cycle|recommendation(?:\/recalculate)?))?)$/;
       const poolID = Buffer.alloc(16, 1).toString("base64url"), accountID = Buffer.alloc(16, 2).toString("base64url"), signed = "a".repeat(64);
       const period = new Date(Date.now() + 3600000).toISOString();
       const start = new Date(Date.now() - 3600000).toISOString();
@@ -589,7 +589,34 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
         usage: { observed_at: start, rows: 10, unattributed_rows: 0, cost_issue_rows: 0 } };
       const issuance = { amount: "18.75", outstanding_debt: "0", balance: "101.25", frozen: "0", contributions: [contribution] };
       const requests: string[] = [], applications: unknown[] = [];
+      const cycle = { pool_id: poolID, account_id: accountID, period_start: start, period_end: period };
+      const oldStart = "2026-12-02T10:18:00Z", oldEnd = "2026-12-09T10:18:00Z";
+      const currentStart = "2026-12-03T07:27:31Z", currentEnd = "2026-12-10T07:27:31Z";
+      const cycleBasis = "b".repeat(64);
+      const reviewedIssuance = { ...issuance, amount: "365.7", contributions: [{
+        ...contribution, period_start: currentStart, period_end: currentEnd, anchor_end: oldEnd,
+        cycle_resolution: cycleBasis, share_percent: "50", gross: "681.37",
+        prior_issued: "315.67", advance_origin: "issuance:13:0", amount: "365.7",
+      }] };
+      const conflict = () => ({
+        previous: { ...cycle, period_start: oldStart, period_end: oldEnd },
+        current: { ...cycle, period_start: currentStart, period_end: currentEnd },
+        previous_origin: "issuance:13:0", participant_id: memberID, basis: cycleBasis,
+        previous_observation: { observation_id: "7", source_at: "2026-12-02T10:19:00Z", used_percent: "0" },
+        current_observation: { observation_id: "8", source_at: "2026-12-05T08:47:40Z", used_percent: "28" },
+      });
+      const reclaimReceipt = (id: string, before: string, recovered: string, amount: string, target: string) => ({
+        id, phase: "reclaim", period_end: period, recorded_at: period, name: member, participant_id: memberID,
+        application_id: id, state: "applied",
+        issuance: { balance: before, frozen: "0", amount: "0", outstanding_debt: "0", contributions: [], delta: "-" + amount, target,
+          reclaim: { balance_before: before, protected: "0", usage_cutoff: period, amount, cycles: [], pools: [poolID], conservative: false,
+            credits: [{ origin: "issuance:13:0", cycle, issued: "50", spent: "14.39", recovered,
+              limit: recovered === "0" ? "35.61" : "15.61", captures: ["2026-12-09:capture:5"], complete: true }],
+            recoveries: [{ origin: "issuance:13:0", cycle, amount }] },
+        },
+      });
       let waiting = true, queued = false, basis: string | null = null, memberID = "";
+      let pendingReview = false, reviewed = false;
       await page.route(path, async route => {
         const action = new URL(route.request().url()).pathname.split("/").at(-1);
         if (!action) throw new Error("Missing weekly wallet action");
@@ -605,14 +632,18 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
         requests.push(action);
         if (action === "recommendation") {
           memberID = route.request().postDataJSON().id;
-          const state = waiting ? "waiting_estimate" : applications.length ? "settled" : "ready";
-          const reference = waiting ? { amount: "80", accounts: [{
+          const state = pendingReview ? "cycle_conflict" : waiting ? "waiting_estimate" : applications.length ? "settled" : "ready";
+          const reference = waiting || pendingReview ? { amount: pendingReview ? "681.37" : "80", accounts: [{
             pool_id: poolID, account_id: accountID, name: account, share_percent: "40",
-            amount: "80", basis_at: "2026-11-25T03:36:55Z", used_percent: "56", samples: 2, reason: "collecting_samples",
+            amount: pendingReview ? "681.37" : "80", basis_at: pendingReview ? conflict().current_observation.source_at : "2026-11-25T03:36:55Z",
+            used_percent: pendingReview ? "28" : "56", samples: pendingReview ? 3 : 2, reason: pendingReview ? "ready" : "collecting_samples",
           }] } : undefined;
-          const proposal = state === "ready" ? { basis, period_end: period, delta: "18.75", ...(basis ? { issuance } : { plan }) } : null;
+          const proposal = state === "ready"
+            ? reviewed ? { basis, period_end: currentEnd, delta: "365.7", issuance: reviewedIssuance }
+              : { basis, period_end: period, delta: "18.75", ...(basis ? { issuance } : { plan }) }
+            : null;
           await route.fulfill({ json: { participant_id: memberID, pool: { id: poolID, name: pool }, state, recalculation_queued: queued,
-            reference, proposal } });
+            reference, proposal, issues: pendingReview ? [{ pool_id: poolID, account_id: accountID, reason: "cycle_conflict", cycle_conflict: conflict() }] : undefined } });
         } else if (action === "recalculate") {
           expect(route.request().postDataJSON()).toEqual({ id: memberID });
           queued = true;
@@ -620,11 +651,18 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
         } else if (action === "apply") {
           applications.push(route.request().postDataJSON());
           await route.fulfill({ json: { id: "1", participant_id: memberID, name: member, phase: "settlement",
-            period_end: period, recorded_at: new Date().toISOString(), application_id: "1", state: "applied",
-            issuance: { ...issuance, contributions: [{ ...contribution, estimate_id: "2", usage: { ...contribution.usage, rows: 11 } }] } } });
+            period_end: currentEnd, recorded_at: new Date().toISOString(), application_id: "1", state: "applied",
+            issuance: { ...reviewedIssuance, contributions: [{ ...reviewedIssuance.contributions[0], estimate_id: "2", usage: { ...contribution.usage, rows: 11 } }] } } });
         } else if (action === "weekly-wallet") {
           await route.fulfill({ json: { pool_id: poolID, pool_revision: "1", revision: "1", enabled: false, auto_allocate: false,
-            state: "disabled", entries: [] } });
+            state: "disabled", entries: [], cycle_conflicts: pendingReview ? [conflict()] : undefined,
+            issuances: reviewed ? [reclaimReceipt("15", "415.61", "20", "15.61", "400"), reclaimReceipt("14", "435.61", "0", "20", "415.61")] : undefined } });
+        } else if (action === "resolve-cycle") {
+          const input = { pool_id: poolID, account_id: accountID, participant_id: memberID, decision: "same_cycle", basis: cycleBasis };
+          expect(route.request().postDataJSON()).toEqual(input);
+          pendingReview = false;
+          reviewed = true;
+          await route.fulfill({ json: input });
         } else {
           await route.abort();
         }
@@ -651,16 +689,39 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
         expect(requests).toEqual(["recommendation", "recalculate", "recommendation", "recommendation"]);
         await dialog.getByRole("button", { name: "关闭", exact: true }).click();
 
+        pendingReview = true;
+        await wallet.getByRole("button", { name: "周额度建议", exact: true }).click();
+        await expect(dialog.getByText(/账本周期/)).toBeVisible();
+        await expect(dialog.locator(`time[datetime="${oldEnd}"]`)).toBeVisible();
+        await expect(dialog.locator(`time[datetime="${currentEnd}"]`)).toBeVisible();
+        await expect(dialog.getByRole("cell", { name: "681.37", exact: true })).toBeVisible();
+        await expect(dialog.getByText("已达标", { exact: true })).toBeVisible();
+        await expect(button(page, "确认发放")).toHaveCount(0);
+        await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+        await tab(page, "自动调整").click();
+        await wallet.getByRole("button", { name: "周额度设置", exact: true }).click();
+        await expect(button(page, "确认独立重置")).toBeDisabled();
+        await button(page, "确认同一周期").click();
+        await expect(dialog.getByText(/已保存周期核对/)).toBeVisible();
+        await expect(button(page, "确认同一周期")).toHaveCount(0);
+        await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+
+        await open("/console/balances");
         basis = signed;
         await wallet.getByText(member, { exact: true }).click();
         await dialog.getByRole("button", { name: "周额度建议", exact: true }).click();
+        await button(page, "重新计算").click();
+        await expect(dialog.getByText("重算已排队。")).toBeVisible();
+        queued = false;
+        await button(page, "读取结果").click();
         const apply = button(page, "确认发放");
         await expect(apply).toBeDisabled();
+        await expect(dialog.getByText(/本次发放 365\.70/)).toBeVisible();
         await dialog.getByRole("checkbox", { name: "确认专用钱包" }).check();
         await apply.click();
         await expect(dialog.getByText(/正式结算已确认/)).toBeVisible();
         expect(applications).toEqual([{ pool_id: poolID, participant_id: memberID, basis: signed }]);
-        expect(requests).not.toContain("weekly-wallet");
+        expect(requests.filter(action => action === "resolve-cycle")).toHaveLength(1);
         await dialog.getByRole("button", { name: "关闭", exact: true }).click();
 
         await tab(page, "自动调整").click();
@@ -670,6 +731,15 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
         await expect(apply).toHaveCount(0);
         expect(requests.at(-1)).toBe("weekly-wallet");
         expect(requests).not.toContain("configure");
+        for (const [id, recovered, amount] of [["14", "0.00", "20.00"], ["15", "20.00", "15.61"]]) {
+          const entry = dialog.getByRole("row").filter({ hasText: "余额调整 #" + id });
+          await entry.getByRole("button", { name: "查看分账", exact: true }).click();
+          const credit = dialog.getByRole("row").filter({ hasText: "发放 #13" });
+          for (const value of ["50.00", "14.39", recovered, amount]) {
+            await expect(credit.getByRole("cell", { name: value, exact: true }).first()).toBeVisible();
+          }
+          await expect(dialog.getByText(/账目 #/)).toHaveText("账目 #" + id + " · 已确认");
+        }
         await dialog.getByRole("button", { name: "关闭", exact: true }).click();
       } finally {
         await page.unroute(path);
@@ -1710,12 +1780,13 @@ test("周额度原生链路从可信估算到次周预发", async ({ page }) => 
       await view.close();
     }
   });
-  await test.step("C6 启用校准后预演、自动回收和手动确认", async () => {
+  await test.step("C6 启用余额校准后保留外部充值与无法归属余额", async () => {
     const previous = await ledger();
     await page.goto(app.origin + "/console/pools");
     await tab(page, "额度池与份额").click();
     await button(page, "周额度发放").click();
     const dialog = page.getByRole("dialog");
+    await expect(dialog.getByText(/保留外部充值及无法归属的余额/)).toBeVisible();
     await dialog.getByRole("checkbox", { name: "开启半额预发" }).uncheck();
     await dialog.getByRole("checkbox", { name: "按应有余额校准" }).check();
     const save = dialog.getByRole("button", { name: "保存设置", exact: true });
@@ -1729,33 +1800,12 @@ test("周额度原生链路从可信估算到次周预发", async ({ page }) => 
       save.click(),
     ]);
     expect(await json(saved)).toMatchObject({ calibrate_balance: true, enabled: false, auto_allocate: false });
-    await expect.poll(async () => (await ledger()).length, { timeout: 20_000 }).toBe(previous.length + 1);
-    expect((await ledger())[0]).toEqual(expect.objectContaining({ value: expect.any(Number), notes: expect.stringMatching(/^sub-pool-wallet-/) }));
-    expect((await ledger())[0].value).toBeLessThan(0);
-    // The upstream ledger can show the debit before Sub-Pool confirms its receipt.
-    await expect.poll(async () => (await status()).issuances, { timeout: 20_000 }).toEqual(expect.arrayContaining([
-      expect.objectContaining({ participant_id: participantId, phase: "reclaim", state: "applied", application_id: expect.any(String) }),
-    ]));
-
     await adjustFixtureBalance("add", 5, "C6 top-up with calibration enabled");
-    await recalculate({ state: "reclaim_ready", proposal: { issuance: { amount: "0", reclaim: { amount: expect.any(String) } } } });
+    await recalculate({ state: "not_due", proposal: null });
     await page.goto(app.origin + "/console/balances");
     await row(page, member).getByRole("button", { name: "周额度建议", exact: true }).click();
-    await expect(dialog.getByText(/回收 \d+\.\d{2}/)).toBeVisible();
-    await dialog.getByRole("checkbox", { name: "确认专用钱包" }).check();
-    const [response] = await Promise.all([
-      page.waitForResponse(r => r.url().endsWith("/api/v1/pools/weekly-wallet/apply") && r.request().method() === "POST"),
-      dialog.getByRole("button", { name: "回收过期余额", exact: true }).click(),
-    ]);
-    const result = await json<{ state: string; application_id: string; issuance: { target: string; delta: string } }>(response);
-    expect(result.state).toBe("applied");
-    expect(Number(result.issuance.delta)).toBeLessThan(0);
-    expect(await user()).toMatchObject({ balance: Number(result.issuance.target) });
-    await expect(dialog.getByText(/回收已确认/)).toBeVisible();
-    await dialog.getByRole("button", { name: "关闭", exact: true }).click();
-    await tab(page, "调整记录").click();
-    const operation = page.getByRole("row").filter({ has: page.getByRole("cell", { name: result.application_id, exact: true }) }).filter({ hasText: member });
-    await expect(operation.getByText(/目标.*增减.*-/)).toBeVisible();
-    await expect(operation.getByText(/回收/)).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "回收过期余额", exact: true })).toHaveCount(0);
+    expect(await user()).toMatchObject({ balance: 23 });
+    expect(await ledger()).toEqual([expect.objectContaining({ value: 5, notes: "C6 top-up with calibration enabled" }), ...previous]);
   });
 });
