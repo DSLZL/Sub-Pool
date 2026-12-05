@@ -6,7 +6,6 @@ import { usageNanos } from "./usage";
 import { walletRecommendation, walletRead } from "./wallets";
 
 export const temporaryVersion = "temporary-v2";
-export const temporaryInput = z.object({}).strict();
 const timestamp = session.shape.created_at, count = z.union([z.literal("0"), revision]);
 const hash = z.string().regex(/^[a-f0-9]{64}$/), money = z.string().regex(/^(?:0|[1-9]\d{0,15})(?:\.\d{1,8})?$/);
 const signed = z.union([money, z.string().regex(/^-(?:0|[1-9]\d{0,15})(?:\.\d{1,8})?$/).refine(value => !/^-0(?:\.0+)?$/.test(value))]);
@@ -45,20 +44,7 @@ const scope = z.object({ simulation, source_id: objectID, connection_revision: r
       return owner?.binding_id === member.binding_id && owner.user_id === member.user_id;
     }));
 });
-const unavailable = z.object({
-  can_start: z.literal(false), state: z.literal("unavailable"), reason: z.literal("FINANCIAL_APPLICATION_UNAVAILABLE"),
-  round_state: z.literal("not_implemented"), rights_state: z.literal("not_implemented"), reminders_available: z.literal(false),
-}).strict();
-export const temporaryPreflight = z.union([
-  z.object({ state: z.literal("ready"), reason: z.literal("CONDITIONAL_SIMULATION_ONLY"), scope_hash: hash, scope }).strict(),
-  z.object({ state: z.literal("unavailable"), reason: z.enum(["FINANCIAL_APPLICATION_UNAVAILABLE", "TEMPORARY_EVIDENCE_INCOMPLETE", "TEMPORARY_EVIDENCE_LIMIT", "TEMPORARY_WALLET_CHANGED", "TEMPORARY_INPUT_CHANGED",
-    "SIMULATION_WRITE_UNAVAILABLE", "SIMULATION_UNRESOLVED_APPLICATION", "SIMULATION_TARGET_UNAVAILABLE", "ZERO_TARGET_PENDING"]), scope_hash: z.literal(""), scope: z.null() }).strict(),
-]);
 const cap = z.object({ account_id: objectID, participant_id: objectID, amount: money }).strict();
-export const temporaryStart = z.object({ request_id: objectID, scope_hash: hash, mode: z.enum(["carry", "no_carry"]), deadline: timestamp,
-  caps: z.array(cap).min(1).max(20_000), acknowledged_participants: z.array(objectID).min(1).max(10_000), informed: z.boolean(), confirmed: z.literal(true) }).strict()
-  .refine(value => (value.mode !== "no_carry" || value.informed) && new Set(value.acknowledged_participants).size === value.acknowledged_participants.length
-    && new Set(value.caps.map(row => row.account_id + ":" + row.participant_id)).size === value.caps.length);
 const exit = z.object({ exited_at: timestamp, reason: z.enum(["deadline", "period_changed", "terminated"]), recorded_at: timestamp, actor_id: objectID.nullable() }).strict()
   .refine(value => (usageNanos(value.exited_at) ?? 1n) <= (usageNanos(value.recorded_at) ?? 0n) && (value.reason === "terminated") === (value.actor_id !== null));
 export const temporaryRound = z.object({ id: objectID, actor_id: objectID, started_at: timestamp, deadline: timestamp, mode: z.enum(["carry", "no_carry"]),
@@ -103,20 +89,6 @@ export const temporarySettlement = z.object({ round_id: objectID, account_id: ob
 export const temporaryReminders = z.object({ revision: count, enabled: z.boolean(), threshold: money.nullable() }).strict().refine(value =>
   value.enabled ? value.revision !== "0" && value.threshold !== null && Number(value.threshold) > 0 && Number(value.threshold) < 100 : value.threshold === null);
 export const temporaryRights = z.object({ round_id: objectID, account_id: objectID, revision: count, period: period.nullable(), adjustments }).strict();
-export const temporaryRightsChange = z.object({ request_id: objectID, round_id: objectID, account_id: objectID, participant_id: objectID,
-  binding_id: revision, revision: count, period, after: signed, reason: z.string().min(1).max(500).refine(value => value.trim().length > 0) }).strict();
-export const temporaryRightsReceipt = temporaryRightsChange.extend({ before: signed, delta: signed, recorded_at: timestamp }).strict()
-  .refine(value => units(value.after) - units(value.before) === units(value.delta));
-const configured = z.object({
-  can_start: z.literal(false), state: z.enum(["idle", "active", "exited"]), reason: z.enum(["TEMPORARY_PREFLIGHT_REQUIRED", "CONDITIONAL_SIMULATION_ONLY"]),
-  round_state: z.enum(["idle", "active", "exited"]), rights_state: z.enum(["none", "pending_evidence", "processed"]),
-  reminders_available: z.boolean(), simulation, round: temporaryRound.optional(), settlements: z.array(temporarySettlement).max(10_000).optional(),
-  restorations: z.array(z.object({ participant_id: objectID, advice_state: z.enum(["temporary_active", "recalculation_required", "ordinary_restored"]),
-    remote_state: z.enum(["temporary_active", "remote_restore_pending", "not_required", "remote_restored"]), application_id: revision.nullable() }).strict()).max(10_000).optional(),
-  reminders: temporaryReminders.optional(),
-}).strict().refine(value => value.state === value.round_state && (value.state === "idle" ? value.round === undefined && !value.reminders_available
-  : value.round !== undefined && value.round.scope.simulation.epoch === value.simulation.epoch && (value.state === "active") === (value.round.exit === null)));
-export const temporaryStatus = z.union([unavailable, configured]);
 export const temporaryRoundDetails = z.object({ round: temporaryRound, settlements: z.array(temporarySettlement).max(10_000), reminders: temporaryReminders }).strict()
   .refine(value => new Set(value.settlements.map(row => row.account_id)).size === value.settlements.length
     && value.settlements.every(row => row.round_id === value.round.id && value.round.scope.accounts.some(account => account.account_id === row.account_id)));
@@ -142,4 +114,3 @@ export const temporaryContract = {
   history: base.route({ method: "POST", path: "/api/v1/temporary/history" }).input(z.object({after: z.union([z.literal(""), objectID]), limit: z.number().int().min(1).max(100)}).strict()).output(temporaryHistory),
   rights: base.route({ method: "POST", path: "/api/v1/temporary/rights" }).input(z.object({ round_id: objectID, account_id: objectID }).strict()).output(temporaryRights),
 };
-export type TemporaryStatus = z.infer<typeof temporaryStatus>;

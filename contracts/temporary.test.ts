@@ -1,16 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createTemporaryClient } from "./client";
-import { temporaryInput, temporaryStatus, temporaryRound, temporaryPreflight, temporarySettlement, temporaryRightsReceipt } from "./temporary";
-
-const unavailable = { can_start: false, state: "unavailable", reason: "FINANCIAL_APPLICATION_UNAVAILABLE", round_state: "not_implemented", rights_state: "not_implemented", reminders_available: false };
-
-test("temporary availability has strict empty input and cannot fabricate rounds, rights or reminders", () => {
-  assert.ok(temporaryInput.safeParse({}).success);
-  for (const value of [{ enabled: true }, { mode: "carry" }, { mode: "no_carry", notified: true }, { target: "0" }, null]) assert.equal(temporaryInput.safeParse(value).success, false);
-  assert.ok(temporaryStatus.safeParse(unavailable).success);
-  for (const value of [{ ...unavailable, can_start: true }, { ...unavailable, round_state: "active" }, { ...unavailable, rights_state: "settled" }, { ...unavailable, reminders_available: true }, { ...unavailable, accounts: [] }, { ...unavailable, target: "0" }]) assert.equal(temporaryStatus.safeParse(value).success, false);
-});
+import { temporaryRound, temporarySettlement } from "./temporary";
 
 test("temporary client reads only the administrator history boundary", async () => {
   let calls = 0;
@@ -49,7 +40,7 @@ test("temporary round rejects unfunded caps, missing owners and extended exits",
   {mode:"no_carry",informed:false},{deadline:"2026-01-01T00:07:00Z"},
   {exit:{exited_at:"2026-01-01T00:05:01Z",recorded_at:"2026-01-01T00:05:02Z",reason:"deadline",actor_id:null}},
  ]) assert.equal(temporaryRound.safeParse({...round,...change}).success,false,JSON.stringify(change));
- assert.equal(temporaryPreflight.safeParse({state:"ready",reason:"CONDITIONAL_SIMULATION_ONLY",scope_hash:"a".repeat(64),scope:{...scope,wallets:[scope.wallets[0]]}}).success,false);
+ assert.equal(temporaryRound.safeParse({...round,scope:{...scope,wallets:[scope.wallets[0]]}}).success,false);
 });
 
 test("carry receipt requires a closed tail, immediate next cycle, reconciled spend and zero sum",()=>{
@@ -60,8 +51,4 @@ test("carry receipt requires a closed tail, immediate next cycle, reconciled spe
  for(const change of [{next_period:null},{closed_through:round.started_at},{ledger_revision:""},{period_spent:{[p]:"6",[q]:"1"}},
   {adjustments:{[p]:"-1",[q]:"0.99"}},{state:"pending_evidence"},{next_period:{...next,start_at:"2026-01-01T00:12:00Z",end_at:"2026-01-01T00:18:00Z"}}])
   assert.equal(temporarySettlement.safeParse({...value,...change}).success,false);
- const receipt={request_id:id(7),round_id:roundID,account_id:a,participant_id:p,binding_id:"1",revision:"0",period,after:"0",reason:"clear funded debit",before:"-0.00000001",delta:"0.00000001",recorded_at:round.started_at};
- assert.ok(temporaryRightsReceipt.safeParse(receipt).success);
- assert.equal(temporaryRightsReceipt.safeParse({...receipt,delta:"0"}).success,false);
- assert.equal(temporaryRightsReceipt.safeParse({...receipt,after:"-0"}).success,false);
 });

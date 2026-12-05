@@ -34,11 +34,7 @@ export async function readDispatchObservation(read: () => ReturnType<Client["acc
   return value;
 }
 
-export function dispatchControlText(status: DispatchAccounts | null) {
-  return status ? "暂停未开放" : "暂停待核对";
-}
-
-export function dispatchReadText(check: DispatchObservation["read"]) {
+function dispatchReadText(check: DispatchObservation["read"]) {
   if (check.reason === "ACCOUNT_IDENTITY_CHANGED") return "资源已变。";
   if (check.reason === "RESOURCE_IDENTITY_UNVERIFIED") return "资源待核对。";
   return checkText({ ...check, id: "accounts.read", reason: check.reason });

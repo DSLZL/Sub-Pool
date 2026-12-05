@@ -10,7 +10,7 @@ type Client = ReturnType<typeof createSecurityClient>;
 export type SecurityRange = Pick<Parameters<Client["loginAudit"]>[0], "from" | "until">;
 export type SecurityChange = ({ kind: "source" } & Parameters<Client["updateSource"]>[0])
   | ({ kind: "config" } & Parameters<Client["updateConfig"]>[0]);
-export class SecurityReadError extends Error {}
+class SecurityReadError extends Error {}
 
 export function securityRange(now = Date.now()): SecurityRange {
   const until = new Date(now + 1), from = new Date(now); from.setUTCHours(0, 0, 0, 0);

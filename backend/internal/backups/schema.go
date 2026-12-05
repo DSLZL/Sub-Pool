@@ -259,6 +259,14 @@ func readSchemaWithManifest(ctx context.Context, tx pgx.Tx, expected map[string]
 	return s, nil
 }
 
+func validateLegacyCandidate(ctx context.Context, tx pgx.Tx, shape schema, data snapshot) (snapshot, error) {
+	candidate, err := compatibleSnapshot(shape, data)
+	if err != nil {
+		return snapshot{}, err
+	}
+	return candidate, validateRows(ctx, tx, shape, candidate)
+}
+
 func validateRows(ctx context.Context, tx pgx.Tx, shape schema, data snapshot) error {
 	if data.Format != fileFormat || data.SchemaFingerprint != shape.Fingerprint || !reflect.DeepEqual(data.Migrations, shape.Migrations) || !reflect.DeepEqual(data.Excluded, archiveExclusions(shape)) || len(data.Tables) != len(businessTables) {
 		return ErrSchema

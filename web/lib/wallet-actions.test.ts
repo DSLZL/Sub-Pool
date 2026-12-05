@@ -1,17 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { walletsOutputs } from "@sub-pool/contracts/wallets";
-import { walletApplication, walletAutomation, simulatedWalletApplicationInput } from "@sub-pool/contracts/wallet-applications";
+import { walletApplication, simulatedWalletApplicationInput } from "@sub-pool/contracts/wallet-applications";
 import { canReconcileWallet, walletReadInput, checkWalletRefreshReceipt } from "./wallet-actions";
-import { proxyAPI } from "./api-proxy";
 import { walletOperation } from "./wallets-data";
 
 const id = (n: number) => { const bytes = Buffer.alloc(16); bytes.writeUInt32BE(n, 12); return bytes.toString("base64url"); };
 const marker = { protocol: "sub-pool-simulator-v1", environment: "simulated", epoch: id(902) };
-const at = "2026-11-15T12:00:05Z", now = Date.parse(at), amount = (numerator: string, denominator = "1") => ({ numerator, denominator });
+const at = "2026-11-15T12:00:05Z", amount = (numerator: string, denominator = "1") => ({ numerator, denominator });
 const binding = { source_id: id(901), connection_revision: "2", simulation: marker };
-const automation = () => walletAutomation.parse({ enabled: false, can_enable: true, state: "available", reason: "CONDITIONAL_SIMULATION_ONLY", execution_state: "disabled",
-  control: { revision: "1", binding: null, available_binding: binding, updated_at: null, latest_run: null } });
 function view() {
   const field = (value: string) => ({ value, state: "reported", reason: "SIMULATED_FIELD_REPORTED" });
   const check = { state: "available", reason: "READ_OK", http_status: 200, latency_ms: 1 };

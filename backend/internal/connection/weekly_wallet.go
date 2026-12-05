@@ -30,58 +30,12 @@ type weeklyWalletManual struct {
 	preview             bool
 	reclaimConfirmation string
 	previewPool         string
+	previewShares       map[weeklyWalletShareKey]weeklyWalletShare
 }
 
 func weeklyWalletAmount(value string) *big.Rat {
 	v, _ := new(big.Rat).SetString(value)
 	return v
-}
-
-func weeklyWalletFloor(value *big.Rat) *big.Rat {
-	quantum := big.NewInt(100000000)
-	ticks := new(big.Int).Mul(value.Num(), quantum)
-	ticks.Quo(ticks, value.Denom())
-	return new(big.Rat).SetFrac(ticks, quantum)
-}
-
-func calculateWeeklyWallet(gross *big.Rat, before string, prior *weeklyWalletEntry, sameCycle bool) (weeklyWalletPlan, bool) {
-	balance := weeklyWalletAmount(before)
-	if gross == nil || gross.Sign() < 0 || balance == nil || weeklyWalletFloor(balance).Cmp(balance) != 0 {
-		return weeklyWalletPlan{}, false
-	}
-	debt, spent := new(big.Rat), new(big.Rat)
-	if prior != nil {
-		if sameCycle {
-			debt = weeklyWalletAmount(prior.Plan.OpeningDebt)
-			previous := weeklyWalletAmount(prior.Plan.Target)
-			if previous == nil || previous.Sign() < 0 {
-				return weeklyWalletPlan{}, false
-			}
-			spent.Sub(previous, balance)
-			if spent.Sign() < 0 {
-				return weeklyWalletPlan{}, false
-			}
-		} else {
-			debt = weeklyWalletAmount(prior.Plan.Debt)
-		}
-	}
-	if debt == nil || debt.Sign() < 0 {
-		return weeklyWalletPlan{}, false
-	}
-	if !sameCycle && balance.Sign() < 0 {
-		debt.Sub(debt, balance)
-	}
-	gross = weeklyWalletFloor(gross)
-	net := new(big.Rat).Sub(gross, debt)
-	net.Sub(net, spent)
-	target, carried := net, new(big.Rat)
-	if net.Sign() < 0 {
-		target, carried = new(big.Rat), new(big.Rat).Neg(net)
-	}
-	return weeklyWalletPlan{
-		Gross: usageDecimal(gross), Spent: usageDecimal(spent), OpeningDebt: usageDecimal(debt),
-		Debt: usageDecimal(carried), BalanceBefore: before, Target: usageDecimal(target),
-	}, true
 }
 
 func previousWeeklyWallet(ctx context.Context, tx pgx.Tx, p weeklyWalletPool, member Participant, finalized bool) (*weeklyWalletEntry, error) {
@@ -195,8 +149,4 @@ func (s *Service) weeklyWalletSettingsBlocker(ctx context.Context, c storedConfi
 		return "AFFILIATE_REBATE_ACTIVE"
 	}
 	return "AFFILIATE_SETTINGS_UNVERIFIED"
-}
-
-func equalStringPtr(left, right *string) bool {
-	return left == nil && right == nil || left != nil && right != nil && *left == *right
 }

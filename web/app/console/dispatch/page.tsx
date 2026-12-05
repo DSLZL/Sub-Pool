@@ -7,7 +7,6 @@ import type { DispatchPause } from "@sub-pool/contracts/dispatch";
 import { PauseCircle, Clock, Lock } from "lucide-react";
 import { Badge, Button, Callout, Card, Checkbox, Field, Input, Modal, Mono, Outcome, PageHeader, Select, Table } from "@/components/ui";
 import { useApp } from "@/lib/store";
-import { displayTime } from "@/lib/connection-data";
 import { UpstreamWriteConditions } from "@/components/upstream-write-conditions";
 import { dispatchObservationText } from "@/lib/dispatch-data";
 import { useDispatchData } from "@/lib/use-dispatch-data";
@@ -27,7 +26,7 @@ type Dialog = { epoch: number; open: boolean; account: string; ack: boolean; unt
 const actions: Record<string, string> = { pause: "登记暂停", pause_result: "暂停结果", reschedule: "修改期限", restore: "登记恢复", restore_result: "恢复结果", review: "核对", interrupted: "进程中断", retry: "等待读取" };
 
 export default function DispatchPage() {
-  const { auth, isAdmin, displayTimezone } = useApp();
+  const { auth, isAdmin } = useApp();
   const [dialog, setDialog] = useState<Dialog>({ epoch: -1, open: false, account: "", ack: false, until: "", pause: null, action: "reschedule" });
   const open = dialog.epoch === auth.epoch && dialog.open;
   const data = useDispatchData(open ? dialog.account : null);

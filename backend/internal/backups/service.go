@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -302,6 +303,8 @@ func (s *Service) List(ctx context.Context, token, after string, limit int) (Cat
 	return out, err
 }
 
+const preflightLockSQL = `SELECT pg_advisory_xact_lock(hashtextextended($1,772))`
+
 func (s *Service) Preflight(ctx context.Context, token, id, file string) (Plan, error) {
 	if !objectID.MatchString(id) {
 		return Plan{}, auth.ErrInput
@@ -311,23 +314,11 @@ func (s *Service) Preflight(ctx context.Context, token, id, file string) (Plan, 
 		return Plan{}, err
 	}
 	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,772))`, id); err != nil {
+	if _, err = tx.Exec(ctx, preflightLockSQL, id); err != nil {
 		return Plan{}, err
 	}
-	var owner, previousHash string
-	err = tx.QueryRow(ctx, `SELECT actor_id,file_sha256 FROM restore_plans WHERE id=$1`, id).Scan(&owner, &previousHash)
-	if err == nil {
-		if owner != actor.ID || previousHash != hash([]byte(file)) {
-			return Plan{}, auth.ErrConflict
-		}
-		out, e := scanPlan(tx.QueryRow(ctx, `SELECT `+planColumns+` FROM restore_plans WHERE id=$1`, id))
-		if e == nil {
-			e = s.finish(ctx, tx, token)
-		}
-		return projectExpiry(out), e
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return Plan{}, err
+	if out, found, err := s.retryPreflight(ctx, tx, token, actor.ID, id, "", strings.NewReader(file)); found || err != nil {
+		return projectExpiry(out), err
 	}
 	data, err := s.unprotect(file)
 	if err != nil {
@@ -337,22 +328,11 @@ func (s *Service) Preflight(ctx context.Context, token, id, file string) (Plan, 
 	if err != nil {
 		return Plan{}, err
 	}
-	candidate, err := compatibleSnapshot(shape, data)
+	if _, err = validateLegacyCandidate(ctx, tx, shape, data); err != nil {
+		return Plan{}, err
+	}
+	decision, err := recordPreflight(ctx, tx, shape, actor.ID, id, nil)
 	if err != nil {
-		return Plan{}, err
-	}
-	if err = validateRows(ctx, tx, shape, candidate); err != nil {
-		return Plan{}, err
-	}
-	blockers, err := restoreBlockers(ctx, tx, shape, true)
-	if err != nil {
-		return Plan{}, err
-	}
-	state, reason, outcome := "ready", "READY", "succeeded"
-	if len(blockers) > 0 {
-		state, reason, outcome = "blocked", "RESTORE_BLOCKED", "denied"
-	}
-	if err = journal(ctx, tx, &actor.ID, nil, "backup.preflight", outcome, id); err != nil {
 		return Plan{}, err
 	}
 	current, err := capture(ctx, tx, shape, true)
@@ -360,7 +340,7 @@ func (s *Service) Preflight(ctx context.Context, token, id, file string) (Plan, 
 		return Plan{}, err
 	}
 	var before *string
-	if state == "ready" {
+	if decision.State == "ready" {
 		beforeID, e := newID()
 		if e != nil {
 			return Plan{}, e
@@ -375,7 +355,7 @@ func (s *Service) Preflight(ctx context.Context, token, id, file string) (Plan, 
 		return Plan{}, err
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	_, err = tx.Exec(ctx, `INSERT INTO restore_plans(id,created_at,expires_at,actor_id,actor_username,file_sha256,file,manifest,target_basis,before_archive_id,state,reason,blockers) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`, id, now, now.Add(10*time.Minute), actor.ID, actor.Username, hash([]byte(file)), file, body, basis(current), before, state, reason, blockers)
+	_, err = tx.Exec(ctx, `INSERT INTO restore_plans(id,created_at,expires_at,actor_id,actor_username,file_sha256,file,manifest,target_basis,before_archive_id,state,reason,blockers) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`, id, now, now.Add(10*time.Minute), actor.ID, actor.Username, hash([]byte(file)), file, body, basis(current), before, decision.State, decision.Reason, decision.Blockers)
 	if err != nil {
 		return Plan{}, err
 	}

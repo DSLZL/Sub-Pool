@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,38 +31,8 @@ func recomputeWeeklyWalletForTest(t *testing.T, s *Service, ctx context.Context,
 	return s.GetWeeklyWalletRecommendation(ctx, token, participant)
 }
 
-func TestWeeklyWalletDebtCarriesWithoutChargingUsageTwice(t *testing.T) {
-	old := &weeklyWalletEntry{Plan: weeklyWalletPlan{Gross: "100", Debt: "0"}}
-	advance, ok := calculateWeeklyWallet(weeklyWalletAmount("50"), "8", old, false)
-	if !ok || advance.Target != "50" || advance.Debt != "0" {
-		t.Fatal(advance, ok)
-	}
-	previous := &weeklyWalletEntry{Plan: advance}
-	final, ok := calculateWeeklyWallet(weeklyWalletAmount("30"), "15", previous, true)
-	if !ok || final.Spent != "35" || final.Target != "0" || final.Debt != "5" {
-		t.Fatal(final, ok)
-	}
-	previous.Plan = final
-	nextAdvance, ok := calculateWeeklyWallet(weeklyWalletAmount("3"), "0", previous, false)
-	if !ok || nextAdvance.Target != "0" || nextAdvance.Debt != "2" || nextAdvance.OpeningDebt != "5" {
-		t.Fatal(nextAdvance, ok)
-	}
-	previous.Plan = nextAdvance
-	nextFinal, ok := calculateWeeklyWallet(weeklyWalletAmount("3"), "0", previous, true)
-	if !ok || nextFinal.Target != "0" || nextFinal.Debt != "2" {
-		t.Fatal("a final calculation credited or recovered the same opening debt twice", nextFinal, ok)
-	}
-	previous.Plan = nextFinal
-	following, ok := calculateWeeklyWallet(weeklyWalletAmount("10"), "0", previous, false)
-	if !ok || following.Target != "8" || following.Debt != "0" {
-		t.Fatal("the next grant did not recover the remaining debt", following, ok)
-	}
-	if pre, ok := calculateWeeklyWallet(weeklyWalletAmount("50"), "-2", old, false); !ok || pre.Target != "48" || pre.OpeningDebt != "2" {
-		t.Fatal("native overdraft was not carried independently", pre, ok)
-	}
-	if _, ok := calculateWeeklyWallet(weeklyWalletAmount("60"), "51", &weeklyWalletEntry{Plan: advance}, true); ok {
-		t.Fatal("an unexpected credit was counted as negative usage")
-	}
+func equalStringPtr(left, right *string) bool {
+	return left == nil && right == nil || left != nil && right != nil && *left == *right
 }
 
 func TestWeeklyWalletWorkerNativeAdvanceSettlementAndNoReplay(t *testing.T) {
@@ -111,6 +82,69 @@ func TestWeeklyWalletRecommendationConnectionRevision(t *testing.T) {
 
 func TestWeeklyWalletCalibrationPreservesBalanceWithoutIssuance(t *testing.T) {
 	testWeeklyWalletSettlement(t, true, "0.2.23", "external")
+}
+
+func TestWeeklyWalletCalibrationPreviewPage(t *testing.T) {
+	f := newWalletFixture(t, false)
+	ctx := context.Background()
+	policy, err := f.s.GetMonitoringConfig(ctx, f.token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.Enabled = true
+	if _, err := f.s.UpdateMonitoringConfig(ctx, f.token, policy); err != nil {
+		t.Fatal(err)
+	}
+	a, b := passiveManaged(t, f.s, f.token, f.c, 8), passiveManaged(t, f.s, f.token, f.c, 9)
+	other := createParticipant(t, f.s, f.token, f.c, 22, "Other member")
+	old := createParticipant(t, f.s, f.token, f.c, 23, "Old binding")
+	pool := savePool(t, f.s, f.token, PoolUpdate{PoolInput: poolInput(f.c, []ManagedAccount{a}, []Participant{f.p, other, old}, []string{"40", "20", "30"})})
+	second := savePool(t, f.s, f.token, PoolUpdate{PoolInput: poolInput(f.c, []ManagedAccount{b}, []Participant{f.p}, []string{"50"})})
+	if _, err := f.db.Exec(ctx, `WITH ended AS (
+	 UPDATE participant_bindings SET ended_at=clock_timestamp() WHERE id=$1 RETURNING *
+	) INSERT INTO participant_bindings(participant_id,source_id,upstream_user_id,snapshot,started_at)
+	 SELECT participant_id,source_id,upstream_user_id,snapshot,ended_at FROM ended`, old.Binding.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := f.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	shares, err := readWeeklyWalletPreviewShares(ctx, tx, []string{f.p.ID, old.ID})
+	want := map[weeklyWalletShareKey]weeklyWalletShare{
+		{pool.ID, f.p.ID, f.p.Binding.ID}:   {40000000, 90000000},
+		{second.ID, f.p.ID, f.p.Binding.ID}: {50000000, 50000000},
+	}
+	if err != nil || !reflect.DeepEqual(shares, want) {
+		t.Fatalf("wrong shares for page members: %v, %v", shares, err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := f.calls.Load()
+	page, err := f.s.PreviewWeeklyWalletCalibration(ctx, f.token, pool.PoolID, "", 2)
+	if err != nil || len(page.Rows) != 2 || page.PoolRevision != pool.Revision ||
+		page.NextAfter == nil || *page.NextAfter != page.Rows[1].ParticipantID {
+		t.Fatalf("wrong preview page: %+v, %v", page, err)
+	}
+	tail, err := f.s.PreviewWeeklyWalletCalibration(ctx, f.token, pool.PoolID, *page.NextAfter, 2)
+	if err != nil || len(tail.Rows) != 1 || tail.NextAfter != nil {
+		t.Fatalf("wrong preview tail: %+v, %v", tail, err)
+	}
+	after := ""
+	for _, row := range append(page.Rows, tail.Rows...) {
+		single, err := f.s.PreviewWeeklyWalletCalibration(ctx, f.token, pool.PoolID, after, 1)
+		if err != nil || len(single.Rows) != 1 || !reflect.DeepEqual(single.Rows[0], row) {
+			t.Fatalf("page changed the preview row: %+v, %+v, %v", row, single, err)
+		}
+		after = row.ParticipantID
+	}
+	if f.calls.Load() != calls {
+		t.Fatal("preview made an upstream request")
+	}
 }
 
 func TestWeeklyWalletReviewedReset(t *testing.T) {

@@ -5,9 +5,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { participantsOutputs, type AttributedUsage } from "@sub-pool/contracts/participants";
 import { LineChart } from "@/components/charts";
 import { Val } from "@/components/ui";
-import { millionTokens, readUsageData, usageDayCost, usageTrend, usageWindow } from "./usage-data";
+import { millionTokens, usageDayCost, usageTrend, usageWindow } from "./usage-data";
 import { proxyAPI } from "./api-proxy";
-import { RecordedSelectionError } from "./pools-data";
 import { readRecordedUsagePage } from "./recorded-usage-page";
 
 const id = (n: number) => { const bytes = Buffer.alloc(16); bytes.writeUInt32BE(n, 12); return bytes.toString("base64url"); };
@@ -33,8 +32,6 @@ const view = (page: number, all = false): AttributedUsage => participantsOutputs
   limitations: ["RETENTION_UNVERIFIED", "OFFSET_SNAPSHOT_UNVERIFIED", "HISTORICAL_BILLING_PATH_UNKNOWN", "REQUEST_START_TIME_UNAVAILABLE", "ONLY_RECORDED_BINDING_INTERVALS", "ONLY_SELECTED_CAPTURES"],
 });
 const accounts = [1, 2].map(n => ({ id: id(n) }));
-const captures = async (account: string) => ({ captures: [{ id: account === id(1) ? "9" : "10", account_id: account, start_at: window.start_at, end_at: "2026-11-04T00:00:00Z", captured_at: window.end_at }], next_after: null });
-const pageFor = (after: string) => after === "0" ? 0 : after === "9.9" ? 1 : 2;
 const historyView = (page: number, all = false) => participantsOutputs.history.parse({ ...view(page, all), history: {
   basis: "selected_captures", timezone: "UTC", settings_revision: settings.revision, authority_revision: "7", selections: accounts.map(account => ({
     id: account.id === id(1) ? "9" : "10", account_id: account.id, start_at: window.start_at, end_at: "2026-11-04T00:00:00Z", captured_at: window.end_at,
@@ -49,20 +46,6 @@ test("usage windows use actual UTC calendar bounds and exact million-token text"
   assert.equal(millionTokens("0"), "0");
   assert.equal(millionTokens(null), null);
   assert.throws(() => millionTokens("1.5"));
-});
-
-test("usage reads all numeric record pages and keeps server amounts and participant buckets", async () => {
-  const calls: { ids: string[]; participant: string; after: string }[] = [];
-  const data = await readUsageData(accounts, captures, async (ids, participant, after) => {
-    calls.push({ ids, participant, after });
-    return historyView(pageFor(after));
-  }, window, "7", settings);
-  assert.deepEqual(data.records.map(record => record.fact.id), ["9", "10", "9007199254740993"]);
-  assert.deepEqual(calls.map(call => [call.participant, call.after]), [["", "0"], ["", "9.9"], ["", "9.10"], [id(3), "0"]]);
-  assert.ok(calls.every(call => call.ids.join() === "9,10"));
-  assert.equal(data.view?.summary.metrics.total_cost, metrics.total_cost);
-  assert.equal(data.byParticipant[id(3)].summary.metrics.actual_cost, "0");
-  assert.deepEqual(usageTrend(window, [data.byParticipant[id(3)].buckets]), { labels: ["2026-11-01", "2026-11-02"], values: [["0.00", null]] });
 });
 
 test("usage trend stays empty without any reported participant costs", () => {
@@ -87,6 +70,7 @@ test("recorded usage returns detail and participant trend in one read and reject
     accounts, window, { ...settings, authority: "7" }, "", cursor, signal, { breakdown: "day" });
   const page = await readPage();
   assert.equal(page.records.length, 1);
+  assert.equal(page.view?.summary.metrics.total_cost, metrics.total_cost);
   assert.deepEqual(page.byParticipant[id(3)].buckets, original.buckets);
   assert.deepEqual(requested, [100]);
   basisChanged = true;
@@ -123,70 +107,6 @@ test("repeated calendar dates add disjoint costs exactly and preserve unknown se
   assert.equal(usageDayCost(buckets, "1988-10-28", "actual_cost", timezone), null);
   buckets[2].metrics.actual_cost = null;
   assert.equal(usageDayCost(buckets, "1988-10-30", "actual_cost", timezone), null);
-});
-
-test("later failure, changed totals, incomplete pages and foreign capture records reject the whole read", async () => {
-  for (const failure of ["network", "duplicate", "changed", "short", "foreign", "interval", "revision", "capture", "captured_at", "settings", "timezone"]) {
-    await assert.rejects(readUsageData(accounts, captures, async (_ids, _participant, after) => {
-      if (after === "0") return historyView(0);
-      if (failure === "network") throw new Error("unavailable later page");
-      const next = historyView(1);
-      if (failure === "duplicate") return historyView(0);
-      if (failure === "changed") next.summary.metrics.actual_cost = "0.000000000000000001";
-      if (failure === "short") next.next_after = null;
-      if (failure === "foreign") next.records[0].capture_id = "11";
-      if (failure === "interval") next.query_end_at = "2026-11-02T00:00:00Z";
-      if (failure === "revision" && next.history) next.history.authority_revision = "8";
-      if (failure === "settings" && next.history) next.history.settings_revision = "4";
-      if (failure === "timezone" && next.history) next.history.timezone = "Asia/Taipei";
-      if (failure === "capture" && next.history) next.history.selections.pop();
-      if (failure === "captured_at" && next.history) next.history.selections[0].captured_at = "2026-11-03T00:00:00.000000001Z";
-      return next;
-    }, window, "7", settings), error => error instanceof Error, failure);
-  }
-});
-
-test("participant trend binding errors and absent captures never become a complete empty result", async () => {
-  await assert.rejects(readUsageData(accounts, async account => {
-    const page = await captures(account);
-    page.captures[0].captured_at = "invalid";
-    return page;
-  }, async () => historyView(0), window, "7", settings), /capture observation time/);
-  await assert.rejects(readUsageData(accounts, captures, async (_ids, participant) => {
-    const result = historyView(0, true);
-    if (participant) result.groups[0].participant_id = id(4);
-    return result;
-  }, window, "7", settings), /selection/);
-  let queried = false;
-  const data = await readUsageData(accounts, async () => ({ captures: [], next_after: null }), async () => { queried = true; return historyView(0); }, window, "7", settings);
-  assert.equal(data.view, null);
-  assert.deepEqual(data.missingAccounts, accounts.map(account => account.id));
-  assert.equal(queried, false);
-});
-
-test("history binds independent account intervals and rejects a different authority on every read", async () => {
-  const earlier = "2026-10-31T00:00:00Z";
-  const independentCaptures = async (account: string) => {
-    const page = await captures(account);
-    if (account === id(2)) page.captures[0].start_at = earlier;
-    return page;
-  };
-  const independent = () => {
-    const result = historyView(0, true);
-    assert.ok(result.history);
-    result.history.selections[1].start_at = earlier;
-    result.start_at = earlier;
-    return result;
-  };
-  const data = await readUsageData(accounts, independentCaptures, async () => independent(), window, "7", settings);
-  assert.equal(data.view?.start_at, earlier);
-  assert.equal(data.records.length, 3);
-  await assert.rejects(readUsageData(accounts, independentCaptures, async () => independent(), window, "8", settings), /selection/);
-  await assert.rejects(readUsageData(accounts, independentCaptures, async (_ids, participant) => {
-    const result = independent();
-    if (participant && result.history) result.history.authority_revision = "8";
-    return result;
-  }, window, "7", settings), /selection/);
 });
 
 test("chart coordinates keep gaps while accessible amounts and Val retain native precision", () => {
@@ -235,18 +155,21 @@ test("window proxy validates echoed bounds and never substitutes an unwindowed v
   assert.equal(calls, 2);
 });
 
-test("an explicit participant is sent on every history page and foreign participant replies fail closed", async () => {
-  const calls: string[] = [];
-  const data = await readUsageData(accounts, captures, async (_ids, participant, after) => {
-    calls.push(participant);
-    assert.equal(participant, id(3));
-    return historyView(pageFor(after));
-  }, window, "7", settings, id(3));
-  assert.deepEqual(calls, [id(3), id(3), id(3)]);
-  assert.equal(data.byParticipant[id(3)].summary.metrics.total_cost, metrics.total_cost);
-  await assert.rejects(readUsageData(accounts, captures, async () => {
-    const foreign = historyView(0);
-    foreign.groups[0].participant_id = id(4);
-    return foreign;
-  }, window, "7", settings, id(3)), /Usage selection changed/);
+test("recorded usage continuation preserves participant and authority scope", async () => {
+  const basis = "a".repeat(64), signal = new AbortController().signal;
+  for (const variant of ["matching", "authority", "participant", "timezone"] as const) {
+    const read: Parameters<typeof readRecordedUsagePage>[0] = async input => {
+      assert.equal(input.participant_id, id(3));
+      assert.equal(input.after, "9.9");
+      const result = historyView(1);
+      assert.ok(result.history);
+      if (variant === "authority") result.history.authority_revision = "8";
+      if (variant === "timezone") result.history.timezone = "Asia/Taipei";
+      if (variant === "participant") result.groups[0].participant_id = id(4);
+      return { view: result, basis, missing_accounts: [] };
+    };
+    const page = readRecordedUsagePage(read, accounts, window, { ...settings, authority: "7" }, id(3), { after: "9.9", basis }, signal);
+    if (variant === "matching") assert.equal((await page).records[0]?.fact.id, "10");
+    else await assert.rejects(page, /scope changed/);
+  }
 });

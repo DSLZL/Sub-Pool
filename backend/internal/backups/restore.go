@@ -143,12 +143,9 @@ func (s *Service) Apply(ctx context.Context, token string, input ApplyInput) (Pl
 			}
 			data, err = s.unprotect(*file)
 			if err == nil {
-				data, err = compatibleSnapshot(shape, data)
+				data, err = validateLegacyCandidate(ctx, tx, shape, data)
 			}
 			if err != nil {
-				return err
-			}
-			if err = validateRows(ctx, tx, shape, data); err != nil {
 				return err
 			}
 		}

@@ -191,10 +191,6 @@ const base = oc.errors({
   CONNECTION_REVERIFICATION_REQUIRED: { status: 409, data: authErrorData },
   TOO_MANY_REQUESTS: { status: 429, data: authErrorData }, INTERNAL_SERVER_ERROR: { status: 500, data: authErrorData },
 });
-const unavailableAutomation = z.object({
-  enabled: z.literal(false), can_enable: z.literal(false), state: z.literal("unavailable"),
-  reason: z.literal("FINANCIAL_APPLICATION_UNAVAILABLE"), execution_state: z.literal("not_implemented"),
-}).strict();
 const automationBinding = z.object({ source_id: objectID, connection_revision: revision, simulation }).strict();
 export const walletAutomationRun = z.object({
   id: revision, participant_id: objectID, participant_name: participant.shape.name, recommendation_id: revision, control_revision: revision,
@@ -213,23 +209,6 @@ export const walletAutomationRun = z.object({
           : value.state === "unknown" ? ["SIMULATED_WRITE_RESULT_UNKNOWN", "PROCESS_INTERRUPTED_RESULT_UNKNOWN"].includes(value.reason)
             : ["SIMULATION_TARGET_UNAVAILABLE", "SIMULATION_WRITE_UNAVAILABLE", "SIMULATION_UNRESOLVED_APPLICATION", "ZERO_TARGET_PENDING", "RECOMMENDATION_STALE", "SIMULATION_PRECONDITION_CHANGED"].includes(value.reason));
 });
-const configuredAutomation = z.object({
-  enabled: z.boolean(), can_enable: z.boolean(), state: z.enum(["available", "unavailable", "paused"]),
-  reason: z.enum(["CONDITIONAL_SIMULATION_ONLY", "SIMULATION_BINDING_CHANGED", "AUTOMATION_ACTOR_UNAVAILABLE"]),
-  execution_state: z.enum(["disabled", "waiting", "paused"]),
-  control: z.object({ revision, binding: automationBinding.nullable(), available_binding: automationBinding.nullable(),
-    updated_at: timestamp.nullable(), latest_run: walletAutomationRun.nullable() }).strict(),
-}).strict().refine(value => {
-  if (value.can_enable !== (value.control.available_binding !== null)) return false;
-  if (!value.enabled) return value.execution_state === "disabled" && value.reason === "CONDITIONAL_SIMULATION_ONLY"
-    && value.state === (value.can_enable ? "available" : "unavailable");
-  if (value.control.binding === null || value.control.updated_at === null) return false;
-  if (value.execution_state === "paused") return value.state === "paused" && value.reason !== "CONDITIONAL_SIMULATION_ONLY";
-  return value.execution_state === "waiting" && value.state === "available" && value.reason === "CONDITIONAL_SIMULATION_ONLY"
-    && JSON.stringify(value.control.binding) === JSON.stringify(value.control.available_binding);
-});
-export const walletAutomation = z.union([unavailableAutomation, configuredAutomation]);
-export const walletAutomationEnable = z.object({ revision, source_id: objectID, connection_revision: revision, simulation }).strict();
 export const walletAutomationHistory = z.object({ items: z.array(walletAutomationRun).max(100), next_after: revision.nullable() }).strict().refine(value =>
   value.items.every((row, index) => {
     const previous = value.items[index - 1];

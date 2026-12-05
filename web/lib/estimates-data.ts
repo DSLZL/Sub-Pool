@@ -94,10 +94,6 @@ const triggers: Record<EstimateRecord["trigger"], string> = { configuration: "�
 export function historyReason(record: EstimateRecord) {
   return `${triggers[record.trigger]} · 配置 ${record.configuration.revision} · ${estimateStates[record.state].label} · ${record.rules_version}`;
 }
-export function nativePeriodText(record: EstimateRecord | null, time = (value: string) => value) {
-  return record?.windows.map(window => `${window.kind === "short" ? "短窗口" : "长窗口"}：${window.period ? time(window.period.start_at) + " → " + time(window.period.end_at) + "（" + window.period.duration_seconds + " 秒）" : "周期未知"}`).join("；") ?? "暂无估算";
-}
-
 type Amount = NonNullable<EstimateRecord["remaining"]>;
 export function estimateAmountText(value: Amount | null) {
   return value === null ? "未知" : value.denominator === "1" ? value.numerator : `${value.numerator}/${value.denominator}`;

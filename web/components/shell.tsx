@@ -39,7 +39,7 @@ import { cx, Badge, Empty } from "@/components/ui";
 
 type NavItem = { href: string; label: string; icon: React.ElementType; perm: "all" | "admin" | string };
 
-export const NAV: { group: string; items: NavItem[] }[] = [
+const NAV: { group: string; items: NavItem[] }[] = [
   { group: "", items: [{ href: "/console", label: "概览", icon: LayoutDashboard, perm: "overview" }] },
   {
     group: "资源与数据",

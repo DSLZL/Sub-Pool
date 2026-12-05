@@ -66,7 +66,7 @@ export default function ApiKeysPage() {
             cols={[
               { key: "n", label: "名称", render: (k) => <span className="font-medium">{k.name}</span> },
               { key: "p", label: "前缀", render: (k) => <Mono>{k.prefix}…</Mono> },
-              ...(isAdmin ? [{ key: "o", label: "所属", render: (k: Key) => <Mono>{userName}</Mono> }] : []),
+              ...(isAdmin ? [{ key: "o", label: "所属", render: () => <Mono>{userName}</Mono> }] : []),
               { key: "s", label: "权限", render: (k) => <Badge tone={k.mode === "management" ? "warn" : "muted"}>{k.mode === "management" ? "余额请求（未派发）" : isAdmin ? "只读查询" : "只读（本人范围）"}</Badge> },
               { key: "c", label: "创建时间", render: (k) => <Timestamp short className="num text-muted" value={k.created_at} empty="未知" /> },
               { key: "l", label: "最近使用", render: (k) => <Timestamp short className="num text-muted" value={k.last_used_at} empty="未知" /> },

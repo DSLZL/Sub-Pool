@@ -35,8 +35,8 @@ if (command.length === 0) services.push(
   }],
 );
 
-for (const [name, command, args, env] of services) {
-  const child = spawn(command, args, { cwd: root, env: { ...process.env, ...env }, stdio: "inherit" });
+for (const [name, executable, args, env] of services) {
+  const child = spawn(executable, args, { cwd: root, env: { ...process.env, ...env }, stdio: "inherit" });
   children.add(child);
   child.once("error", () => {
     console.error(`${name} could not start`);

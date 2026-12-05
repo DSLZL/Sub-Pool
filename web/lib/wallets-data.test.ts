@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { walletsOutputs, walletRecommendation } from "@sub-pool/contracts/wallets";
-import { walletApplication, walletApplicationsOutputs } from "@sub-pool/contracts/wallet-applications";
+import { walletApplication } from "@sub-pool/contracts/wallet-applications";
 import { readWalletData, readWalletHistory, readWalletOperationPage, readWalletRequests, walletTimeRange, walletTimeMatches, walletRow, walletOperation, WalletReadError } from "./wallets-data";
 import { proxyAPI } from "./api-proxy";
 
@@ -68,7 +68,7 @@ test("simulated operation display distinguishes independently confirmed proof, u
 });
 
 test("wallet reads consume every scoped page and preserve exact native amounts, retained failures and rejected history", async () => {
-  const firstValue = view(1), zeroValue = view(2), values = [firstValue, zeroValue]; let lists = 0, histories = 0, auto = 0;
+  const firstValue = view(1), zeroValue = view(2), values = [firstValue, zeroValue]; let lists = 0, histories = 0;
   const data = await readWalletData({
     list: async ({ after }) => { lists++; return { participants: [summary(after ? zeroValue : firstValue)], next_after: after ? null : id(1) }; },
     get: async ({ participant_id }) => { const found = values.find(row => row.participant_id === participant_id); assert.ok(found); return found; },
@@ -99,7 +99,7 @@ test("a duplicate cursor, changed identity, repeated numeric history or later fa
 });
 
 test("balances-only ordinary reads request no account catalog or administrator automation and keep stripped history", async () => {
-  const value = view(2, false); let auto = 0;
+  const value = view(2, false);
   const data = await readWalletData({ list: async () => ({ participants: [summary(value)], next_after: null }), get: async () => value },
     { list: async input => ({ ...history([operation(9, 2, false)]), participant_id: input.participant_id }) }, false);
   assert.equal(walletRow(value, data.operations).balance, "0");

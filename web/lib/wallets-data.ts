@@ -1,4 +1,3 @@
-import { glossary } from "@/lib/glossary";
 import type { createWalletApplicationsClient, createWalletsClient } from "@sub-pool/contracts/client";
 import { walletRead, type WalletView, type WalletRead, type WalletRecommendation } from "@sub-pool/contracts/wallets";
 import { usageNanos } from "@sub-pool/contracts/usage";

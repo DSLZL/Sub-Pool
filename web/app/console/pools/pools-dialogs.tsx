@@ -1,6 +1,6 @@
 import { glossary, uiCopy } from "@/lib/glossary";
 import { Search } from "lucide-react";
-import { Badge, Button, Callout, Card, Checkbox, ConfirmModal, Empty, Field, Input, KV, Modal, Mono, Switch, Textarea } from "@/components/ui";
+import { Badge, Button, Callout, Card, Checkbox, ConfirmModal, Empty, Field, Input, Modal, Mono, Switch, Textarea } from "@/components/ui";
 import { shareDraft } from "@/lib/pools-data";
 import { CursorNavigation } from "@/components/cursor-navigation";
 import type { PoolsConsole } from "./use-pools-console";

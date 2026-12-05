@@ -1,6 +1,6 @@
 "use client";
 
-import { glossary, uiCopy } from "@/lib/glossary";
+import { uiCopy } from "@/lib/glossary";
 import Link from "next/link";
 import { Fragment, useEffect, useId, useRef, useState } from "react";
 import { X, Info, AlertTriangle, CheckCircle2, CircleHelp, Lock, Clock3, XCircle } from "lucide-react";
@@ -256,7 +256,7 @@ export function Badge({ tone = "muted", children, dot, className }: { tone?: Ton
 }
 
 /** Shared outcome vocabulary for remote writes and jobs. */
-export const OUTCOME: Record<string, { tone: Tone; label: string }> = {
+const OUTCOME: Record<string, { tone: Tone; label: string }> = {
   confirmed: { tone: "ok", label: "已确认" },
   success: { tone: "ok", label: "成功" },
   succeeded: { tone: "ok", label: "成功" },
@@ -334,7 +334,7 @@ export function FreshTag({ s, at }: { s: Freshness; at?: string | null }) {
 }
 
 export type Cap = "available" | "noperm" | "unsupported" | "unverified" | "gated";
-export const CAP: Record<Cap, { tone: Tone; label: string }> = {
+const CAP: Record<Cap, { tone: Tone; label: string }> = {
   available: { tone: "ok", label: "可用" },
   noperm: { tone: "bad", label: "缺权限" },
   unsupported: { tone: "muted", label: "不支持" },

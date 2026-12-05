@@ -2,10 +2,7 @@ package connection
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"math/big"
 	"slices"
 	"time"
@@ -80,18 +77,17 @@ func (s *Service) weeklyWalletGroupEnvironment(ctx context.Context, tx pgx.Tx, p
 }
 
 type weeklyWalletGroupOrigin struct {
-	id     string
 	plan   weeklyWalletGroupPlan
 	legacy bool
 }
 
 func readWeeklyWalletGroupOrigin(ctx context.Context, tx pgx.Tx, member Participant) (weeklyWalletGroupOrigin, error) {
 	var prior weeklyWalletGroupOrigin
-	err := tx.QueryRow(ctx, `SELECT 'group:'||g.id::text,g.snapshot FROM weekly_wallet_groups g
+	err := tx.QueryRow(ctx, `SELECT g.snapshot FROM weekly_wallet_groups g
 	 LEFT JOIN wallet_application_requests r ON r.id=g.application_id
 	 WHERE g.binding_id=$1 AND g.participant_id=$2 AND
 	  (g.application_id IS NULL OR `+walletApplicationSnapshotSQL+`->>'state'='applied')
-	 ORDER BY g.id DESC LIMIT 1`, member.Binding.ID, member.ID).Scan(&prior.id, &prior.plan)
+	 ORDER BY g.id DESC LIMIT 1`, member.Binding.ID, member.ID).Scan(&prior.plan)
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return prior, err
 	}
@@ -99,12 +95,12 @@ func readWeeklyWalletGroupOrigin(ctx context.Context, tx pgx.Tx, member Particip
 	var oldPool, oldAccount, phase string
 	var end time.Time
 	var old weeklyWalletPlan
-	err = tx.QueryRow(ctx, `SELECT 'legacy:'||w.id::text,w.pool_id,w.account_id,w.phase,w.period_end,w.recorded_at,w.snapshot
+	err = tx.QueryRow(ctx, `SELECT w.pool_id,w.account_id,w.phase,w.period_end,w.recorded_at,w.snapshot
 	 FROM weekly_wallet_allocations w LEFT JOIN wallet_application_requests r ON r.id=w.application_id
 	 WHERE w.binding_id=$1 AND w.participant_id=$2 AND
 	  (w.application_id IS NULL OR `+walletApplicationSnapshotSQL+`->>'state'='applied')
 	 ORDER BY w.id DESC LIMIT 1`, member.Binding.ID, member.ID).Scan(
-		&prior.id, &oldPool, &oldAccount, &phase, &end, &prior.plan.Cutoff, &old)
+		&oldPool, &oldAccount, &phase, &end, &prior.plan.Cutoff, &old)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return prior, nil
 	}
@@ -127,52 +123,43 @@ func readWeeklyWalletGroupOrigin(ctx context.Context, tx pgx.Tx, member Particip
 	return prior, err
 }
 
-func (s *Service) weeklyWalletGroupContribution(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, p weeklyWalletPool, a storedAccount,
-	old *weeklyWalletContribution, manual bool, now, cutoff time.Time) (weeklyWalletContribution, bool, string, error) {
-	key := weeklyWalletAccountKey{p.ID, a.ID}
-	out := weeklyWalletContribution{
-		weeklyWalletCycle: weeklyWalletCycle{weeklyWalletAccountKey: key}, Name: a.Name, ContractID: p.ContractID,
-		Phase: "unfunded", Gross: "0", SharePercent: "0", LastFormalGross: "0",
-	}
+func weeklyWalletUsageCycle(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, p weeklyWalletPool, a storedAccount,
+	old *weeklyWalletContribution, now, cutoff time.Time) (weeklyWalletCycle, bool, error) {
+	cycle := weeklyWalletCycle{weeklyWalletAccountKey: weeklyWalletAccountKey{p.ID, a.ID}}
 	view, plan, err := readNativeWeeklyPlan(ctx, tx, a, env.config, env.policy, now)
-	if err != nil {
-		return out, false, "", err
+	if err != nil || !view.activeCycle(now) {
+		return cycle, false, err
 	}
-	if !view.activeCycle(now) {
-		return out, false, "waiting_estimate", nil
-	}
-	out.Start, out.End = view.Period.StartAt.UTC().Truncate(time.Microsecond), view.Period.EndAt.UTC().Truncate(time.Microsecond)
+	cycle.Start, cycle.End = view.Period.StartAt.UTC().Truncate(time.Microsecond), view.Period.EndAt.UTC().Truncate(time.Microsecond)
+	phase := "unfunded"
 	if old != nil {
-		out.LastFormalGross = old.LastFormalGross
-		drift := out.End.Sub(old.End)
+		drift := cycle.End.Sub(old.End)
 		if drift >= -nativeResetDrift && drift <= nativeResetDrift && view.Observation.At.Before(old.End) {
-			out = *old
-			out.Name = a.Name
+			cycle, phase = old.weeklyWalletCycle, old.Phase
 		} else {
-			if drift <= nativeResetDrift || view.Observation.At.Before(old.End) || out.Start.Before(old.End.Add(-nativeResetDrift)) {
-				return out, false, "waiting_estimate", nil
+			if drift <= nativeResetDrift || view.Observation.At.Before(old.End) || cycle.Start.Before(old.End.Add(-nativeResetDrift)) {
+				return cycle, false, nil
 			}
-			out.Start = maxTime(out.Start, old.End)
+			cycle.Start = maxTime(cycle.Start, old.End)
 		}
 	}
-	if cutoff.Before(out.Start) || !now.Before(out.End) {
-		return out, false, "waiting_estimate", nil
+	if cutoff.Before(cycle.Start) || !now.Before(cycle.End) {
+		return cycle, false, nil
 	}
-	if out.Phase == "settlement" || !manual && p.actorID == "" {
-		return out, false, "", nil
+	if phase == "settlement" {
+		return cycle, true, nil
 	}
 	shares, unassigned, err := readWeeklyWalletShares(ctx, tx, p.ContractID)
 	if err != nil {
-		return out, false, "", err
+		return cycle, false, err
 	}
-	units, found := shares[env.member.ID]
-	if !found || unassigned < 0 {
-		return out, false, "contract_changed", nil
+	if _, found := shares[env.member.ID]; !found || unassigned < 0 {
+		return cycle, false, nil
 	}
-	if (manual || p.Control.AutoAllocate) && len(plan.Points) != 0 {
+	if len(plan.Points) != 0 {
 		latest, err := readNativeWeeklyResult(ctx, tx, a, env.config, plan, false, true)
 		if err != nil {
-			return out, false, "", err
+			return cycle, false, err
 		}
 		if latest != nil {
 			capacity, _ := latest.Work.WalletCapacity.Rational()
@@ -184,33 +171,10 @@ func (s *Service) weeklyWalletGroupContribution(ctx context.Context, tx pgx.Tx, 
 				Remaining: estimation.Exact(capacity), Current: current,
 				Complete: true, CostBasis: "wallet_deducted_usd",
 			})
-			if evaluated.State != "scenario" {
-				return out, false, "contract_changed", nil
-			}
-			gross, _ := evaluated.Members[env.member.ID].Rational()
-			out.Gross = usageDecimal(weeklyWalletFloor(gross))
-			out.LastFormalGross, out.SharePercent = out.Gross, sharePercent(units)
-			out.UnallocatedPercent = sharePercent(unassigned)
-			out.ContractID, out.Phase, out.EstimateID = p.ContractID, "settlement", &latest.Result.ID
-			return out, true, "", nil
+			return cycle, evaluated.State == "scenario", nil
 		}
 	}
-	if view.State == "source_stale" {
-		return out, false, "waiting_estimate", nil
-	}
-	if !manual && p.Control.Enabled && out.Phase == "unfunded" && old != nil {
-		gross := weeklyWalletAmount(out.LastFormalGross)
-		if gross != nil && gross.Sign() > 0 {
-			out.Gross = usageDecimal(weeklyWalletFloor(gross.Quo(gross, big.NewRat(2, 1))))
-			out.ContractID, out.Phase, out.SharePercent = p.ContractID, "advance", sharePercent(units)
-			out.UnallocatedPercent = sharePercent(unassigned)
-			return out, true, "", nil
-		}
-	}
-	if out.Phase == "unfunded" && (manual || p.Control.AutoAllocate) {
-		return out, false, "waiting_estimate", nil
-	}
-	return out, false, "", nil
+	return cycle, view.State != "source_stale" && phase != "unfunded", nil
 }
 
 func readWeeklyWalletShares(ctx context.Context, tx pgx.Tx, contract string) (map[string]int64, int64, error) {
@@ -233,176 +197,78 @@ func readWeeklyWalletShares(ctx context.Context, tx pgx.Tx, contract string) (ma
 	return shares, unassigned, rows.Err()
 }
 
-func (s *Service) weeklyWalletGroupCandidate(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, anchor string,
-	manual *weeklyWalletManual, cutoff time.Time, sampledBalance *string, usage *weeklyWalletUsagePlan) (weeklyWalletEntry, weeklyWalletPool, []weeklyWalletGroupIssue, string, error) {
+func (s *Service) discoverWeeklyWalletUsage(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, anchor string, cutoff time.Time) ([]weeklyWalletUsageRequest, error) {
 	now := time.Now().UTC()
-	entry := weeklyWalletEntry{State: "unavailable", ParticipantID: env.member.ID, Name: env.member.Name}
-	var driver weeklyWalletPool
-	var issues []weeklyWalletGroupIssue
-	if usage != nil && !usage.discover() && usage.Binding != env.member.Binding.ID {
-		return entry, driver, []weeklyWalletGroupIssue{{weeklyWalletAccountKey{PoolID: anchor}, "contract_changed"}}, "", nil
-	}
 	if cutoff.After(now) || now.Sub(cutoff) > time.Duration(env.policy.StaleAfterSeconds)*time.Second {
-		return entry, driver, issues, "", nil
+		return nil, nil
 	}
-	c := env.config
 	prior, err := readWeeklyWalletGroupOrigin(ctx, tx, env.member)
 	if err != nil || prior.plan.Cutoff.After(cutoff) {
-		return entry, driver, issues, "", err
+		return nil, err
+	}
+	c := env.config
+	if _, _, err := s.decrypt(c); err != nil {
+		return nil, err
 	}
 
-	kind, secret, err := s.decrypt(c)
-	if err != nil {
-		return entry, driver, issues, "", err
-	}
-	var actor auth.Identity
-	if manual != nil {
-		actor, err = s.auth.AuthorizeAdminSession(ctx, tx, manual.token)
-		if err != nil {
-			return entry, driver, issues, "", err
-		}
-	}
 	old := make(map[weeklyWalletAccountKey]*weeklyWalletContribution)
 	for i := range prior.plan.Contributions {
 		item := &prior.plan.Contributions[i]
 		old[item.weeklyWalletAccountKey] = item
 	}
-	var current []weeklyWalletContribution
-	var activity []weeklyWalletUse
-	var evidence []any
-	seen := make(map[string]weeklyWalletUse)
-	used := new(big.Rat)
-	var stockPrecision *bool
-	collect := func(key weeklyWalletAccountKey, account storedAccount, previous *weeklyWalletContribution, start, end time.Time) ([]string, error) {
+	var requests []weeklyWalletUsageRequest
+	addRequest := func(key weeklyWalletAccountKey, account storedAccount, start, end time.Time) {
 		readFrom := maxTime(prior.plan.Cutoff, start)
 		if prior.legacy {
 			readFrom = start
 		}
-		request := weeklyWalletUsageRequest{
+		requests = append(requests, weeklyWalletUsageRequest{
 			Key: weeklyWalletUsageKey{key, usageDayRange{readFrom.UTC(), end.UTC()}}, Account: account,
-		}
-		if usage.discover() {
-			*usage.Requests = append(*usage.Requests, request)
-			return nil, nil
-		}
-		result, err := usage.read(ctx, tx, c, request, env.member.Binding.UpstreamUserID)
-		if err != nil {
-			return nil, err
-		}
-		if !result.Ready {
-			issues = append(issues, weeklyWalletGroupIssue{key, "usage_unavailable"})
-			return nil, nil
-		}
-		beforeOrigin := new(big.Rat)
-		for _, use := range result.Uses {
-			if previousUse, duplicate := seen[use.ID]; duplicate {
-				if previousUse != use {
-					issues = append(issues, weeklyWalletGroupIssue{key, "usage_conflict"})
-				}
-				continue
-			}
-			seen[use.ID] = use
-			cost := weeklyWalletAmount(use.Cost)
-			if cost.Cmp(weeklyWalletFloor(cost)) != 0 {
-				if stockPrecision == nil {
-					result := s.weeklyWalletStockPrecision(ctx, c, kind, secret)
-					stockPrecision = &result
-				}
-				debit, proven := stockWeeklyWalletDebit(cost)
-				if !*stockPrecision || !proven {
-					issues = append(issues, weeklyWalletGroupIssue{key, "amount_precision_unverified"})
-					return nil, nil
-				}
-				cost, use.Cost = debit, usageDecimal(debit)
-			}
-			if use.At.Before(prior.plan.Cutoff) {
-				beforeOrigin.Add(beforeOrigin, cost)
-				continue
-			}
-			used.Add(used, cost)
-			activity = append(activity, use)
-		}
-		if prior.legacy {
-			spent := "0"
-			if previous != nil {
-				spent = previous.Spent
-			}
-			if usageDecimal(beforeOrigin) != spent {
-				issues = append(issues, weeklyWalletGroupIssue{key, "balance_mismatch"})
-			}
-		}
-		return result.references(), nil
+		})
 	}
-	entry.Phase = "advance"
-	due := false
+
+	var current []weeklyWalletCycle
 	for _, ref := range env.pools {
 		p, err := s.readWeeklyWalletPool(ctx, tx, c, ref.ID)
 		if err != nil {
-			return entry, driver, issues, "", err
+			return requests, err
 		}
 		var memberCurrent bool
 		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pool_contract_participants
 		 WHERE contract_id=$1 AND participant_id=$2 AND binding_id=$3)`, p.ContractID, env.member.ID, env.member.Binding.ID).Scan(&memberCurrent)
 		if err != nil {
-			return entry, driver, issues, "", err
+			return requests, err
 		}
-		if manual != nil {
-			p.actorID = actor.ID
-		} else if p.ID == anchor && p.current(c) {
-			identity, authErr := s.auth.AuthorizeBackgroundAdmin(ctx, tx, p.Control.ActorID, p.Control.ActorRevision)
-			if authErr != nil && !auth.BackgroundAuthorityLost(authErr) {
-				return entry, driver, issues, "", authErr
-			}
-			p.actorID = identity.ID
-		}
-		if ref.ID == anchor {
-			driver = p
-			if p.actorID == "" && sampledBalance == nil && !usage.discover() {
-				return entry, driver, nil, "", nil
+		if p.ID == anchor && p.current(c) {
+			_, err := s.auth.AuthorizeBackgroundAdmin(ctx, tx, p.Control.ActorID, p.Control.ActorRevision)
+			if err != nil && !auth.BackgroundAuthorityLost(err) {
+				return requests, err
 			}
 		}
 		for _, id := range p.AccountIDs {
-			key := weeklyWalletAccountKey{p.ID, id}
 			if !memberCurrent || !slices.Contains(p.ReadyAccounts, id) {
-				issues = append(issues, weeklyWalletGroupIssue{key, "account_unavailable"})
 				continue
 			}
 			account, err := readManaged(ctx, tx, id, c, false)
 			if err != nil {
-				return entry, driver, issues, "", err
+				return requests, err
 			}
+			key := weeklyWalletAccountKey{p.ID, id}
 			previous := old[key]
 			delete(old, key)
-			if previous != nil && previous.Name == "" {
-				previous.Name = account.Name
-			}
-			next, changed, reason, err := s.weeklyWalletGroupContribution(ctx, tx, env, p, account, previous, manual != nil || sampledBalance != nil || usage.discover(), now, cutoff)
+			next, available, err := weeklyWalletUsageCycle(ctx, tx, env, p, account, previous, now, cutoff)
 			if err != nil {
-				return entry, driver, issues, "", err
+				return requests, err
 			}
-			if reason != "" {
-				issues = append(issues, weeklyWalletGroupIssue{key, reason})
+			if !available {
 				continue
 			}
-			if changed {
-				due = true
-				if next.Phase == "settlement" {
-					entry.Phase = "settlement"
-				}
-			}
 			current = append(current, next)
-			start := maxTime(next.Start, env.member.Binding.StartedAt)
+			start := next.Start
 			if previous != nil {
-				start = maxTime(previous.Start, env.member.Binding.StartedAt)
+				start = previous.Start
 			}
-			refs, err := collect(key, account, previous, start, cutoff)
-			if err != nil {
-				return entry, driver, issues, "", err
-			}
-			evidence = append(evidence, []any{key, p.Revision, p.ContractID, p.Control, p.actorID, account.Revision, refs})
-		}
-		if len(p.AccountIDs) == 0 {
-			issues = append(issues, weeklyWalletGroupIssue{weeklyWalletAccountKey{PoolID: p.ID}, "account_unavailable"})
+			addRequest(key, account, maxTime(start, env.member.Binding.StartedAt), cutoff)
 		}
 	}
 	for i := range prior.plan.Contributions {
@@ -416,99 +282,24 @@ func (s *Service) weeklyWalletGroupCandidate(ctx context.Context, tx pgx.Tx, env
 		 WHERE ca.contract_id=$1 AND ca.account_id=$2 AND a.source_id=$3 AND ca.source_id=a.source_id
 		  AND a.resource_fingerprint=ca.resource_fingerprint AND a.identity_state='verified')`, previous.ContractID, key.AccountID, c.SourceID).Scan(&verified)
 		if err != nil {
-			return entry, driver, issues, "", err
+			return requests, err
 		}
-		if !verified || slices.ContainsFunc(current, func(next weeklyWalletContribution) bool {
+		if !verified || slices.ContainsFunc(current, func(next weeklyWalletCycle) bool {
 			return next.AccountID == key.AccountID && next.Start.Before(previous.End)
 		}) {
-			issues = append(issues, weeklyWalletGroupIssue{key, "contract_changed"})
 			continue
 		}
 		account, err := readManaged(ctx, tx, key.AccountID, c, false)
 		if err != nil {
-			return entry, driver, issues, "", err
-		}
-		if previous.Name == "" {
-			previous.Name = account.Name
+			return requests, err
 		}
 		end := cutoff
 		if previous.End.After(cutoff) {
-			current = append(current, *previous)
+			current = append(current, previous.weeklyWalletCycle)
 		} else {
 			end = previous.End
 		}
-		refs, err := collect(key, account, previous, maxTime(previous.Start, env.member.Binding.StartedAt), end)
-		if err != nil {
-			return entry, driver, issues, "", err
-		}
-		evidence = append(evidence, []any{key, previous.ContractID, account.Revision, refs})
+		addRequest(key, account, maxTime(previous.Start, env.member.Binding.StartedAt), end)
 	}
-	if usage.discover() || len(issues) != 0 {
-		entry.State = "waiting_evidence"
-		return entry, driver, issues, "", nil
-	}
-	if driver.ID == "" || driver.actorID == "" && sampledBalance == nil {
-		return entry, driver, nil, "", nil
-	}
-	if !due {
-		entry.State = "settled"
-		if manual != nil && slices.ContainsFunc(current, func(source weeklyWalletContribution) bool {
-			return source.Phase == "advance"
-		}) {
-			entry.State = "waiting_estimate"
-		}
-		return entry, driver, nil, "", nil
-	}
-	var grantID string
-	preview := manual != nil && manual.preview
-	balance := sampledBalance
-	if balance == nil {
-		var reason string
-		grantID, reason, err = s.writeGrant(ctx, tx, c, writeWallet, false)
-		if err != nil || reason != "" && !preview {
-			entry.State = "write_unavailable"
-			return entry, driver, nil, "", err
-		}
-		var frozen *string
-		balance, frozen = s.nativeWalletFields(ctx, c, kind, secret, env.member.Binding.UpstreamUserID)
-		if frozen == nil || *frozen != "0" {
-			balance = nil
-		}
-	}
-	expected := weeklyWalletAmount(prior.plan.Target)
-	if expected == nil || balance == nil {
-		entry.State = "balance_unavailable"
-		return entry, driver, nil, "", nil
-	}
-	if usageDecimal(expected.Sub(expected, used)) != *balance {
-		entry.State = "waiting_evidence"
-		return entry, driver, []weeklyWalletGroupIssue{{weeklyWalletAccountKey{PoolID: anchor}, "balance_mismatch"}}, "", nil
-	}
-	plan, ok := calculateWeeklyWalletGroup(prior.plan.Contributions, current, activity, cutoff, *balance)
-	if !ok {
-		entry.State = "waiting_evidence"
-		key := weeklyWalletAccountKey{PoolID: anchor}
-		if len(plan.Closed) > 0 {
-			key = plan.Closed[len(plan.Closed)-1].weeklyWalletAccountKey
-		}
-		return entry, driver, []weeklyWalletGroupIssue{{key, "contract_changed"}}, "", nil
-	}
-	if grantID != "" && ((plan.Delta != "0" && !validNativeDelta(plan.Delta)) || s.weeklyWalletWriteBlocker(ctx, c, kind, secret, plan.Delta[0] != '-') != "") {
-		grantID = ""
-	}
-	if sampledBalance == nil && grantID == "" && !preview {
-		entry.State = "write_unavailable"
-		return entry, driver, nil, "", nil
-	}
-	entry.Group, entry.PeriodEnd, entry.RecordedAt = &plan, plan.Contributions[0].End, cutoff
-	entry.State = "ready"
-	if grantID == "" {
-		return entry, driver, nil, "", nil
-	}
-	body, err := json.Marshal([]any{anchor, c.SourceID, c.Revision, env.member.Revision, env.member.Binding.ID, prior.id, grantID, evidence, activity, plan})
-	if err != nil {
-		return entry, driver, nil, "", err
-	}
-	entry.basis = fmt.Sprintf("%x", sha256.Sum256(body))
-	return entry, driver, nil, grantID, nil
+	return requests, nil
 }

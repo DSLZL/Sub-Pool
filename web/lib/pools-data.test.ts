@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { participant, nativeUser, participantsOutputs } from "@sub-pool/contracts/participants";
 import { poolContract, poolCreateInput, poolUpdateInput } from "@sub-pool/contracts/pools";
-import { checkParticipantExit, checkParticipantDeletion, checkParticipantSave, checkPoolSave, readParticipantPages, readPoolPages, readPoolHistoryPage, readPoolContracts, readPoolMemberPages, readCandidatePages, readRecordedUsage, RecordedSelectionError, shareDraft } from "./pools-data";
+import { checkParticipantExit, checkParticipantDeletion, checkParticipantSave, checkPoolSave, readParticipantPages, readPoolPages, readPoolHistoryPage, readPoolContracts, readPoolMemberPages, shareDraft } from "./pools-data";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ShareBar } from "@/components/charts";
@@ -19,8 +19,6 @@ const contract = (n: number) => poolContract.parse({ id: String(n), pool_id: id(
   accounts: [{ id: id(2), revision: "1", name: "Account", source_id: id(1), upstream_id: "1", identity_current: true }],
   participants: [{ id: id(3), revision: "1", name: "Member", binding_id: "3", share_percent: "25", enabled: true, binding_current: true }], unallocated_percent: "75" });
 const summary = (n: number) => { const { accounts, participants, unallocated_percent, ...value } = contract(n); return value; };
-const read = { id: "users.read", state: "available", reason: "VERIFIED_READ", http_status: 200, latency_ms: 0 } as const;
-
 const memberInput = (value: ReturnType<typeof member>) => ({ source_id: value.binding.source_id, connection_revision: "1", upstream_id: value.binding.upstream_user_id,
   name: value.name, contact: value.contact ?? "", notes: value.notes ?? "", enabled: value.enabled });
 
@@ -114,19 +112,6 @@ test("participant catalogs require every page without partial or duplicate ident
   await assert.rejects(readParticipantPages(async after => ({ participants: [member(2)], next_after: after ? null : id(2) })), /Repeated participant/);
 });
 
-test("native candidate coverage exceeds 200 and rejects changed source or a failed later page", async () => {
-  const result = await readCandidatePages(async page => ({ source_id: id(1), connection_revision: "1", page, next_page: page < 3 ? page + 1 : null, total: "205",
-    users: Array.from({ length: page === 3 ? 5 : 100 }, (_, index) => user((page - 1) * 100 + index + 1)), read }), id(1), "1");
-  assert.equal(result.users.length, 205);
-  assert.equal(result.users.at(-1)?.upstream_id, "205");
-  const denied = await readCandidatePages(async page => page === 1
-    ? { source_id: id(1), connection_revision: "1", page, next_page: 2, total: "2", users: [user(1)], read }
-    : { source_id: id(1), connection_revision: "1", page, next_page: null, total: null, users: [], read: { ...read, state: "denied", reason: "FORBIDDEN" } }, id(1), "1");
-  assert.deepEqual(denied.users, []);
-  await assert.rejects(readCandidatePages(async page => ({ source_id: id(2), connection_revision: "1", page, next_page: null, total: "1", users: [user(1)], read }), id(1), "1"), /source changed/);
-  await assert.rejects(readCandidatePages(async page => ({ source_id: id(1), connection_revision: "1", page, next_page: null, total: "2", users: [user(1)], read }), id(1), "1"), /Incomplete candidate/);
-});
-
 test("global history has numeric continuation independent of current-pool visibility", async () => {
   const read = async (after: string) => after === "0" ? { contracts: [summary(9)], next_after: "9" } : { contracts: [summary(10)], next_after: null };
   const first = await readPoolHistoryPage(read, "0");
@@ -165,40 +150,6 @@ test("share draft validation preserves six-place percentages and an explicit zer
   assert.deepEqual(shareDraft({ a: "" }), { valid: true, total: "0", unallocated: "100" });
   assert.equal(shareDraft({ a: "100", b: "0.000001" }).valid, false);
   for (const value of ["-1", "1e1", "1.0000001", " 1", "01", "Infinity"]) assert.equal(shareDraft({ a: value }).valid, false, value);
-});
-
-const metrics = { input_tokens: null, output_tokens: null, cache_creation_tokens: null, cache_read_tokens: null, cache_creation_5m_tokens: null, cache_creation_1h_tokens: null,
-  image_input_tokens: null, image_output_tokens: null, total_cost: "9007199254740993.000000000000000001", actual_cost: "0", account_stats_cost: null };
-const totals = { request_count: "1", metrics };
-const usage = () => participantsOutputs.usage.parse({ start_at: start, end_at: end, oldest_capture_at: end, newest_capture_at: end, summary: totals, assigned: totals, unassigned: null, unassigned_visible: false,
-  groups: [{ account_id: id(2), participant_id: id(3), basis: "local_binding_at_log_time", ...totals }], grain: "day", buckets: [{ start_at: start, end_at: end, ...totals }], records: [], next_after: null,
-  complete: false, settlement_eligible: false, currency: "USD", timestamp_basis: "native_created_at",
-  limitations: ["RETENTION_UNVERIFIED", "OFFSET_SNAPSHOT_UNVERIFIED", "HISTORICAL_BILLING_PATH_UNKNOWN", "REQUEST_START_TIME_UNAVAILABLE", "ONLY_RECORDED_BINDING_INTERVALS", "ONLY_SELECTED_CAPTURES"] });
-const capture = (account: string, n: number, captured: string) => ({ id: String(n), account_id: account, start_at: start, end_at: end, captured_at: captured });
-
-test("recorded usage reads all capture pages, preserves nanoseconds and uses server participant totals", async () => {
-  const queries: { ids: string[]; participant: string }[] = [];
-  const result = await readRecordedUsage([{ id: id(2) }, { id: id(4) }], [{ id: id(3) }], async (account, after) => {
-    if (account === id(4)) return { captures: [capture(account, 11, "2026-11-02T00:00:00.000000003Z")], next_after: null };
-    return after === "0" ? { captures: [capture(account, 9, "2026-11-02T00:00:00.000000002Z")], next_after: "9" }
-      : { captures: [capture(account, 10, "2026-11-02T00:00:00.000000001Z")], next_after: null };
-  }, async (ids, participant) => { queries.push({ ids, participant }); return usage(); });
-  assert.deepEqual(queries, [{ ids: ["9", "11"], participant: "" }, { ids: ["9", "11"], participant: id(3) }]);
-  assert.equal(result.byParticipant[id(3)].summary.metrics.total_cost, metrics.total_cost);
-  assert.equal(result.byParticipant[id(3)].summary.metrics.actual_cost, "0");
-  assert.deepEqual(result.missingAccounts, []);
-});
-
-test("missing, incompatible or failed capture selections never become a partial or zero total", async () => {
-  let reads = 0;
-  const noUsage = async () => { reads++; return usage(); };
-  const empty = await readRecordedUsage([{ id: id(2) }], [], async () => ({ captures: [], next_after: null }), noUsage);
-  assert.equal(empty.view, null); assert.deepEqual(empty.missingAccounts, [id(2)]);
-  await assert.rejects(readRecordedUsage(Array.from({ length: 21 }, (_, n) => ({ id: id(n + 1) })), [], async () => { throw new Error("must not read"); }, noUsage), RecordedSelectionError);
-  await assert.rejects(readRecordedUsage([{ id: id(2) }, { id: id(4) }], [], async account => ({ captures: [{ ...capture(account, account === id(2) ? 9 : 10, end), end_at: account === id(2) ? end : "2026-11-03T00:00:00Z" }], next_after: null }), noUsage), RecordedSelectionError);
-  await assert.rejects(readRecordedUsage([{ id: id(2) }], [], async (_, after) => { if (after !== "0") throw new Error("late failure"); return { captures: [capture(id(2), 9, end)], next_after: "9" }; }, noUsage));
-  assert.equal(reads, 0);
-  await assert.rejects(readRecordedUsage([{ id: id(2) }], [{ id: id(3) }], async () => ({ captures: [capture(id(2), 9, end)], next_after: null }), async (_, participant) => participant ? { ...usage(), groups: [{ ...usage().groups[0], participant_id: id(5) }] } : usage()), /binding changed/);
 });
 
 test("existing value and share visuals retain exact amounts and conceal a scoped remainder", () => {

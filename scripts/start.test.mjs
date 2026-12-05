@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 
-async function fixture(t, failingService = "", args = []) {
+async function fixture(t, failingService = "", args = [], exitCode = 7) {
   const root = await mkdtemp(join(tmpdir(), "sub-pool-start-"));
   const failure = join(root, "fail");
   await mkdir(join(root, "frontend/web"), { recursive: true });
@@ -18,7 +18,7 @@ async function fixture(t, failingService = "", args = []) {
   for (const [name, file] of [["backend", "serve"], ["frontend", "frontend/web/server.js"]]) {
     const lifecycle = name === failingService ? `
       setInterval(() => {
-        if (fs.existsSync(${JSON.stringify(failure)})) process.exit(7);
+        if (fs.existsSync(${JSON.stringify(failure)})) process.exit(${exitCode});
       }, 25);
     ` : "setInterval(() => {}, 1000);";
     await writeFile(join(root, file), `
@@ -32,10 +32,12 @@ async function fixture(t, failingService = "", args = []) {
       ${lifecycle}
     `);
   }
-  const child = spawn(process.execPath, [join(root, "start.mjs"), ...args], { stdio: "ignore", env: {
+  const child = spawn(process.execPath, [join(root, "start.mjs"), ...args], { stdio: ["ignore", "ignore", "pipe"], env: {
     ...process.env, SUB_POOL_LISTEN: "0.0.0.0:9999", SUB_POOL_BACKEND_ORIGIN: "https://unrelated.invalid",
     SUB_POOL_HOST: "127.0.0.1", SUB_POOL_PORT: "3099",
   } });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", text => { stderr += text; });
   const closed = once(child, "close");
   t.after(async () => {
     if (child.exitCode === null && child.signalCode === null) {
@@ -52,7 +54,7 @@ async function fixture(t, failingService = "", args = []) {
     }
     assert.fail(`${name} did not start`);
   }
-  return { child, closed, ready, root, failChild: () => writeFile(failure, "") };
+  return { child, closed, ready, root, stderr: () => stderr, failChild: () => writeFile(failure, "") };
 }
 
 function exited(pid) {
@@ -65,9 +67,9 @@ test("one-off backend commands preserve success without starting the frontend", 
   await assert.rejects(readFile(join(app.root, "frontend.json")), { code: "ENOENT" });
 });
 
-for (const failed of ["backend", "frontend"]) {
-  test(`${failed} failure terminates its sibling and preserves failure status`, { timeout: 20_000 }, async t => {
-    const app = await fixture(t, failed);
+for (const [failed, code] of [["backend", 0], ["frontend", 0], ["backend", 7], ["frontend", 7]]) {
+  test(`${failed} exit ${code} reports failure and terminates its sibling`, { timeout: 20_000 }, async t => {
+    const app = await fixture(t, failed, [], code);
     const backend = await app.ready("backend");
     const frontend = await app.ready("frontend");
     assert.equal(backend.listen, "127.0.0.1:8081");
@@ -75,7 +77,8 @@ for (const failed of ["backend", "frontend"]) {
     assert.equal(frontend.host, "127.0.0.1");
     assert.equal(frontend.port, "3099");
     await app.failChild();
-    assert.equal((await app.closed)[0], 7);
+    assert.equal((await app.closed)[0], code || 1);
+    assert.match(app.stderr(), new RegExp(`${failed} exited unexpectedly`));
     exited(backend.pid);
     exited(frontend.pid);
   });

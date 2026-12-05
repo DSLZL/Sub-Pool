@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { temporaryRound, temporaryPreflight, temporaryHistory, temporaryRights, temporaryRightsReceipt } from "@sub-pool/contracts/temporary";
+import { temporaryRound, temporaryHistory } from "@sub-pool/contracts/temporary";
 import { readTemporaryHistory, temporarySame, checkTemporaryDetails, type TemporaryHistoryRow } from "./temporary-actions";
 import { temporaryDetailRows } from "./temporary-data";
 
@@ -19,9 +19,7 @@ const rawRound = {
 };
 
 const round = temporaryRound.parse(rawRound), scope = round.scope;
-const preflight = temporaryPreflight.parse({ state: "ready", reason: "CONDITIONAL_SIMULATION_ONLY", scope_hash: "a".repeat(64), scope });
 const now = Date.parse(round.started_at);
-const startDraft = { request_id: id(7), mode: round.mode, deadline: round.deadline, caps: round.caps, acknowledged_participants: round.acknowledged_participants, informed: false };
 const summary = (value = round): TemporaryHistoryRow => temporaryHistory.parse({ rounds: [{ id: value.id, source_id: value.scope.source_id, simulation: value.scope.simulation,
   started_at: value.started_at, deadline: value.deadline, mode: value.mode, exit: value.exit, accounts: value.scope.accounts.length, rights_state: value.exit ? "processed" : "none" }], next_after: null }).rounds[0] as TemporaryHistoryRow;
 const page = (rounds: TemporaryHistoryRow[], next_after: string | null = null) => ({ rounds, next_after });

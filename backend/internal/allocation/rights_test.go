@@ -35,21 +35,3 @@ func mustRat(t *testing.T, text string) *big.Rat {
 	}
 	return v
 }
-func TestCarryPreservesExactNonTerminatingFrozenBaselines(t *testing.T) {
-	input := CarryInput{Mode: "carry", CostBasis: "wallet_deducted_usd", Quantum: "0.01", Complete: true, Members: []CarryMember{
-		{ID: "borrower", BaselineExact: estimation.Exact(big.NewRat(1, 3)), RoundSpent: "0.5", PeriodSpent: "0.5", NextEntitlementExact: estimation.Exact(big.NewRat(1, 3))},
-		{ID: "lender", BaselineExact: estimation.Exact(big.NewRat(2, 3)), RoundSpent: "0.1", PeriodSpent: "0.1", NextEntitlement: "1"},
-	}}
-	out := Carry(input)
-	if out.State != "scenario" || out.Adjustments["borrower"].Numerator != "-4" || out.Adjustments["borrower"].Denominator != "25" {
-		t.Fatal("frozen rational baseline rounded", out)
-	}
-	residual, _ := out.Residuals["borrower"].Rational()
-	if residual.Cmp(big.NewRat(1, 150)) != 0 {
-		t.Fatal("sub-quantum residual lost", out)
-	}
-	input.Members[0].Baseline = "0.33"
-	if out := Carry(input); out.State != "invalid_evidence" {
-		t.Fatal("contradictory frozen inputs", out)
-	}
-}

@@ -39,10 +39,6 @@ type Service struct {
 	clock                  func() time.Time
 }
 
-func New(pool *pgxpool.Pool, identity *auth.Service, key []byte, allowLoopbackHTTP bool) (*Service, error) {
-	return NewWithUpstreamTimeouts(pool, identity, key, allowLoopbackHTTP, DefaultUpstreamReadTimeout, DefaultUpstreamConnectTimeout)
-}
-
 func NewWithUpstreamTimeouts(pool *pgxpool.Pool, identity *auth.Service, key []byte, allowLoopbackHTTP bool, readTimeout, connectTimeout time.Duration) (*Service, error) {
 	if readTimeout <= 0 || connectTimeout <= 0 {
 		return nil, errors.New("upstream timeouts must be positive")

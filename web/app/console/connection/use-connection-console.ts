@@ -1,6 +1,6 @@
 "use client";
 
-import { glossary, uiCopy } from "@/lib/glossary";
+import { uiCopy } from "@/lib/glossary";
 import { useCallback, useEffect, useState } from "react";
 import { ORPCError } from "@orpc/client";
 import { requestFailureText } from "@/lib/request-id";

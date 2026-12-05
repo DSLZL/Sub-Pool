@@ -28,6 +28,39 @@ type weeklyCalibrationPreview struct {
 	NextAfter    *string                       `json:"next_after"`
 }
 
+type weeklyWalletShareKey struct{ contract, participant, binding string }
+type weeklyWalletShare struct{ units, total int64 }
+
+func readWeeklyWalletPreviewShares(ctx context.Context, tx pgx.Tx, members []string) (map[weeklyWalletShareKey]weeklyWalletShare, error) {
+	rows, err := tx.Query(ctx, `WITH requested AS MATERIALIZED (
+	 SELECT m.contract_id,m.participant_id,m.binding_id,m.share_units
+	 FROM pool_contract_participants m
+	 JOIN pool_contracts c ON c.id=m.contract_id AND c.enabled
+	 JOIN pools p ON p.id=c.pool_id AND p.revision=c.revision AND p.enabled
+	 JOIN participant_bindings b ON b.id=m.binding_id AND b.ended_at IS NULL
+	 WHERE m.participant_id=ANY($1)
+	), totals AS MATERIALIZED (
+	 SELECT r.contract_id,(SELECT sum(m.share_units) FROM pool_contract_participants m WHERE m.contract_id=r.contract_id) AS total
+	 FROM (SELECT DISTINCT contract_id FROM requested) r
+	)
+	SELECT r.contract_id::text,r.participant_id,r.binding_id::text,r.share_units,t.total
+	FROM requested r JOIN totals t USING(contract_id)`, members)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	shares := make(map[weeklyWalletShareKey]weeklyWalletShare)
+	for rows.Next() {
+		var key weeklyWalletShareKey
+		var share weeklyWalletShare
+		if err := rows.Scan(&key.contract, &key.participant, &key.binding, &share.units, &share.total); err != nil {
+			return nil, err
+		}
+		shares[key] = share
+	}
+	return shares, rows.Err()
+}
+
 func (s *Service) PreviewWeeklyWalletCalibration(ctx context.Context, token, id, after string, limit int) (weeklyCalibrationPreview, error) {
 	out := weeklyCalibrationPreview{PoolID: id, Rows: []weeklyCalibrationPreviewRow{}}
 	if !managedID(id) || after != "" && !managedID(after) || limit < 1 || limit > 100 {
@@ -58,6 +91,17 @@ func (s *Service) PreviewWeeklyWalletCalibration(ctx context.Context, token, id,
 		page.Participants = page.Participants[:limit]
 		out.NextAfter = &page.Participants[limit-1].ID
 	}
+	var shares map[weeklyWalletShareKey]weeklyWalletShare
+	if len(page.Participants) > 1 {
+		members := make([]string, len(page.Participants))
+		for i, member := range page.Participants {
+			members[i] = member.ID
+		}
+		shares, err = readWeeklyWalletPreviewShares(ctx, tx, members)
+		if err != nil {
+			return out, err
+		}
+	}
 	for _, member := range page.Participants {
 		row := weeklyCalibrationPreviewRow{ParticipantID: member.ID, Name: member.Name, State: "unavailable"}
 		env, active, err := s.weeklyWalletGroupEnvironment(ctx, tx, member.ID, nil)
@@ -71,7 +115,7 @@ func (s *Service) PreviewWeeklyWalletCalibration(ctx context.Context, token, id,
 			}
 			if pending != "" {
 				row.State = "pending"
-			} else if err := s.previewWeeklyWalletMember(ctx, tx, env, id, &row); err != nil {
+			} else if err := s.previewWeeklyWalletMember(ctx, tx, env, id, shares, &row); err != nil {
 				return out, err
 			}
 		}
@@ -83,8 +127,8 @@ func (s *Service) PreviewWeeklyWalletCalibration(ctx context.Context, token, id,
 	return out, tx.Commit(ctx)
 }
 
-func (s *Service) previewWeeklyWalletMember(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, id string, row *weeklyCalibrationPreviewRow) error {
-	entry, _, _, _, err := s.weeklyIssuanceCandidate(ctx, tx, env, id, &weeklyWalletManual{preview: true, previewPool: id})
+func (s *Service) previewWeeklyWalletMember(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, id string, shares map[weeklyWalletShareKey]weeklyWalletShare, row *weeklyCalibrationPreviewRow) error {
+	entry, _, _, _, err := s.weeklyIssuanceCandidate(ctx, tx, env, id, &weeklyWalletManual{preview: true, previewPool: id, previewShares: shares})
 	if err != nil || entry.Issuance == nil {
 		return err
 	}

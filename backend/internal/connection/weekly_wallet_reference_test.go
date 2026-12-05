@@ -25,7 +25,7 @@ func TestWeeklyWalletReferenceCheckpointsUseCompleteActualCosts(t *testing.T) {
 		if !ok || capacity.Cmp(big.NewRat(200, 1)) != 0 {
 			t.Fatalf("actual costs should produce a capacity of 200: %+v", point)
 		}
-		member := weeklyWalletFloor(new(big.Rat).Mul(capacity, big.NewRat(2, 5)))
+		member := new(big.Rat).Mul(capacity, big.NewRat(2, 5))
 		if usageDecimal(member) != "80" {
 			t.Fatal("40% of the reference capacity should be 80", member)
 		}

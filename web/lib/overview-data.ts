@@ -1,17 +1,7 @@
 import { glossary, uiCopy } from "@/lib/glossary";
-import type { PricingOperation } from "@sub-pool/contracts/pricing";
-import type { DispatchEvent } from "@sub-pool/contracts/dispatch";
 import type { ManagedAccount } from "@sub-pool/contracts/accounts";
 import type { ConnectionConfiguration } from "@sub-pool/contracts/connection";
 import type { MonitoringConfig } from "@sub-pool/contracts/monitoring";
-
-export function overviewReview(isAdmin: boolean, pricing: readonly PricingOperation[] | null, dispatch: readonly DispatchEvent[] | null) {
-  const scope = isAdmin ? "本地操作" : "可见账号";
-  if (dispatch === null || isAdmin && pricing === null) return { count: null, text: `${scope} 读取中。` };
-  const pricingCount = isAdmin && pricing ? pricing.filter(item => item.state === "needs_review").length : 0;
-  const dispatchCount = [...new Map(dispatch.map(event => [event.pause.id, event.pause])).values()].filter(pause => pause.state === "needs_review").length;
-  return { count: pricingCount + dispatchCount, text: `${scope}：${isAdmin ? `计价 ${pricingCount} · ` : ""}调度 ${dispatchCount}` };
-}
 
 type FirstUseEvidence = {
   timezoneSaved: boolean | null;

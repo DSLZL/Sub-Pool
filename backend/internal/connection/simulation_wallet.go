@@ -33,5 +33,4 @@ type simulationWalletSourceProof struct {
 	Spent          *estimation.Amount `json:"spent"`
 	Remaining      *estimation.Amount `json:"remaining"`
 	Reserve        *estimation.Amount `json:"reserve"`
-	personalEffect *WalletTemporaryEffect
 }

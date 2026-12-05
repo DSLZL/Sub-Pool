@@ -40,7 +40,7 @@ func TestReadinessRequiresMatchingMigrationsAndRunningWorkers(t *testing.T) {
 		t.Fatal(err)
 	}
 	identity := auth.New(pool)
-	collector, err := connection.New(pool, identity, nil, true)
+	collector, err := connection.NewWithUpstreamTimeouts(pool, identity, nil, true, connection.DefaultUpstreamReadTimeout, connection.DefaultUpstreamConnectTimeout)
 	if err != nil {
 		t.Fatal(err)
 	}

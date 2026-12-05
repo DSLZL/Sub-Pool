@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createWalletApplicationsClient } from "./client";
-import { simulatedWalletApplicationInput, walletApplication, walletApplicationInput, walletApplicationQuery, walletApplicationsOutputs, walletAutomation } from "./wallet-applications";
+import { simulatedWalletApplicationInput, walletApplication, walletApplicationInput, walletApplicationQuery, walletApplicationsOutputs } from "./wallet-applications";
 
 const id = "a".repeat(21) + "A", other = "b".repeat(21) + "A";
 const input = { request_id: other, participant_id: id, participant_revision: "1", binding_id: "1", connection_revision: "2", source_id: other, latest_id: "0", recommendation_id: "0" };
@@ -118,17 +118,6 @@ test("archived automation preserves binding and truthful one-wallet run outcomes
   const run = { id: "10", participant_id: id, participant_name: "Member", recommendation_id: "7", control_revision: "2",
     binding, state: "applied", reason: "SIMULATED_APPLIED", attempted_at: receipt.attempted_at, updated_at: simulated.updated_at,
     counts: { total: 1, applied: 1, failed: 0, skipped: 0, unknown: 0, running: 0 } };
-  const status = { enabled: true, can_enable: true, state: "available", reason: "CONDITIONAL_SIMULATION_ONLY", execution_state: "waiting",
-    control: { revision: "2", binding, available_binding: binding, updated_at: receipt.attempted_at, latest_run: run } };
-  assert.ok(walletAutomation.safeParse(status).success);
-  for (const invalid of [
-    { ...status, can_enable: false }, { ...status, enabled: false }, { ...status, state: "paused" },
-    { ...status, control: { ...status.control, binding: { ...binding, connection_revision: "3" } } },
-    { ...status, control: { ...status.control, latest_run: { ...run, counts: { ...run.counts, unknown: 1 } } } },
-    { ...status, control: { ...status.control, latest_run: { ...run, state: "unknown" } } },
-  ]) assert.equal(walletAutomation.safeParse(invalid).success, false);
-  assert.ok(walletAutomation.safeParse({ ...status, can_enable: false, state: "paused", execution_state: "paused", reason: "SIMULATION_BINDING_CHANGED",
-    control: { ...status.control, available_binding: null } }).success);
   assert.ok(walletApplication.safeParse({ ...simulated, details: { ...simulated.details, automation: { control_revision: "2" } } }).success);
   assert.equal(walletApplication.safeParse({ ...receipt, details: { ...receipt.details, automation: { control_revision: "2" } } }).success, false);
   assert.equal(simulatedWalletApplicationInput.safeParse({ ...simulated.details.input, automation: { control_revision: "2" } }).success, false);

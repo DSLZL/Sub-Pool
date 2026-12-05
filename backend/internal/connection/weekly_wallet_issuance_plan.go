@@ -64,18 +64,25 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 				return entry, nil, "", "", err
 			}
 		}
-		var units, total int64
-		err = tx.QueryRow(ctx, `SELECT share_units,
-		 (SELECT sum(share_units) FROM pool_contract_participants WHERE contract_id=$1)
-		 FROM pool_contract_participants WHERE contract_id=$1 AND participant_id=$2 AND binding_id=$3`,
-			p.ContractID, env.member.ID, env.member.Binding.ID).Scan(&units, &total)
-		if errors.Is(err, pgx.ErrNoRows) {
-			calibrate = false
-			continue
+		var share weeklyWalletShare
+		var found bool
+		if manual != nil {
+			share, found = manual.previewShares[weeklyWalletShareKey{p.ContractID, env.member.ID, env.member.Binding.ID}]
 		}
-		if err != nil {
-			return entry, nil, "", "", err
+		if !found {
+			err = tx.QueryRow(ctx, `SELECT share_units,
+			 (SELECT sum(share_units) FROM pool_contract_participants WHERE contract_id=$1)
+			 FROM pool_contract_participants WHERE contract_id=$1 AND participant_id=$2 AND binding_id=$3`,
+				p.ContractID, env.member.ID, env.member.Binding.ID).Scan(&share.units, &share.total)
+			if errors.Is(err, pgx.ErrNoRows) {
+				calibrate = false
+				continue
+			}
+			if err != nil {
+				return entry, nil, "", "", err
+			}
 		}
+		units, total := share.units, share.total
 		if p.ID == anchor {
 			anchorFound, actorID = true, actor.ID
 		}

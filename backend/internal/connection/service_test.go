@@ -21,6 +21,10 @@ import (
 	"sub-pool/backend/internal/testdb"
 )
 
+func New(pool *pgxpool.Pool, identity *auth.Service, key []byte, allowLoopbackHTTP bool) (*Service, error) {
+	return NewWithUpstreamTimeouts(pool, identity, key, allowLoopbackHTTP, DefaultUpstreamReadTimeout, DefaultUpstreamConnectTimeout)
+}
+
 func setup(t *testing.T) (*Service, *pgxpool.Pool, string) {
 	t.Helper()
 	pool := testdb.Open(t)

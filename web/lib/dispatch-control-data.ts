@@ -1,4 +1,4 @@
-import { glossary, uiCopy } from "@/lib/glossary";
+import { uiCopy } from "@/lib/glossary";
 import type { DispatchControl, DispatchEvent, DispatchHistory, DispatchPause } from "@sub-pool/contracts/dispatch";
 import { DispatchReadError } from "./dispatch-data";
 

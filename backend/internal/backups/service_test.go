@@ -57,7 +57,7 @@ func setup(t *testing.T) fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := connection.New(pool, identity, fixtureKey, true)
+	c, err := connection.NewWithUpstreamTimeouts(pool, identity, fixtureKey, true, connection.DefaultUpstreamReadTimeout, connection.DefaultUpstreamConnectTimeout)
 	if err != nil {
 		t.Fatal(err)
 	}

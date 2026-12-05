@@ -75,11 +75,8 @@ func (s *Service) loadArchiveCandidate(ctx context.Context, tx pgx.Tx, shape sch
 		if err != nil {
 			return streamFooter{}, err
 		}
-		candidate, err := compatibleSnapshot(shape, data)
+		candidate, err := validateLegacyCandidate(ctx, tx, shape, data)
 		if err != nil {
-			return streamFooter{}, err
-		}
-		if err = validateRows(ctx, tx, shape, candidate); err != nil {
 			return streamFooter{}, err
 		}
 		return streamFooter{Manifest: manifest(data), Sequences: candidate.Sequences}, nil
@@ -106,6 +103,53 @@ func (s *Service) preflightFile(ctx context.Context, token, id string, file io.R
 	return s.preflightStream(ctx, token, id, file, "")
 }
 
+func (s *Service) retryPreflight(ctx context.Context, tx pgx.Tx, token, actorID, id, digest string, file io.Reader) (Plan, bool, error) {
+	var owner, previousHash string
+	err := tx.QueryRow(ctx, `SELECT actor_id,file_sha256 FROM restore_plans WHERE id=$1`, id).Scan(&owner, &previousHash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Plan{}, false, nil
+	}
+	if err != nil {
+		return Plan{}, false, err
+	}
+	if owner != actorID {
+		return Plan{}, true, auth.ErrConflict
+	}
+	if digest == "" {
+		h := sha256.New()
+		if _, err = io.Copy(h, file); err != nil {
+			return Plan{}, true, err
+		}
+		digest = fmt.Sprintf("%x", h.Sum(nil))
+	}
+	if previousHash != digest {
+		return Plan{}, true, auth.ErrConflict
+	}
+	out, err := scanPlan(tx.QueryRow(ctx, `SELECT `+planColumns+` FROM restore_plans WHERE id=$1`, id))
+	if err == nil {
+		err = s.finish(ctx, tx, token)
+	}
+	return out, true, err
+}
+
+func recordPreflight(ctx context.Context, tx pgx.Tx, shape schema, actorID, id string, pending []string) (Plan, error) {
+	blockers, err := restoreBlockers(ctx, tx, shape, true)
+	if err != nil {
+		return Plan{}, err
+	}
+	for _, reason := range pending {
+		if reason = "BACKUP_" + reason; !slices.Contains(blockers, reason) {
+			blockers = append(blockers, reason)
+		}
+	}
+	out := Plan{State: "ready", Reason: "READY", Blockers: blockers}
+	outcome := "succeeded"
+	if len(blockers) != 0 {
+		out.State, out.Reason, outcome = "blocked", "RESTORE_BLOCKED", "denied"
+	}
+	return out, journal(ctx, tx, &actorID, nil, "backup.preflight", outcome, id)
+}
+
 func (s *Service) preflightStream(ctx context.Context, token, id string, file io.Reader, sourceID string) (Plan, error) {
 	if !objectID.MatchString(id) {
 		return Plan{}, auth.ErrInput
@@ -118,7 +162,7 @@ func (s *Service) preflightStream(ctx context.Context, token, id string, file io
 	if s.aead == nil {
 		return Plan{}, ErrKey
 	}
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,772))`, id); err != nil {
+	if _, err = tx.Exec(ctx, preflightLockSQL, id); err != nil {
 		return Plan{}, err
 	}
 	var upload storedUpload
@@ -145,30 +189,8 @@ func (s *Service) preflightStream(ctx context.Context, token, id string, file io
 			file = strings.NewReader(*legacy)
 		}
 	}
-	var owner, previousHash string
-	err = tx.QueryRow(ctx, `SELECT actor_id,file_sha256 FROM restore_plans WHERE id=$1`, id).Scan(&owner, &previousHash)
-	if err == nil {
-		if owner != actor.ID {
-			return Plan{}, auth.ErrConflict
-		}
-		if sourceID == "" {
-			digest := sha256.New()
-			if _, err = io.Copy(digest, file); err != nil {
-				return Plan{}, err
-			}
-			upload.sum = fmt.Sprintf("%x", digest.Sum(nil))
-		}
-		if previousHash != upload.sum {
-			return Plan{}, auth.ErrConflict
-		}
-		out, err := scanPlan(tx.QueryRow(ctx, `SELECT `+planColumns+` FROM restore_plans WHERE id=$1`, id))
-		if err == nil {
-			err = s.finish(ctx, tx, token)
-		}
+	if out, found, err := s.retryPreflight(ctx, tx, token, actor.ID, id, upload.sum, file); found || err != nil {
 		return planForSession(out, token), err
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return Plan{}, err
 	}
 	shape, err := readSchema(ctx, tx)
 	if err != nil {
@@ -196,26 +218,14 @@ func (s *Service) preflightStream(ctx context.Context, token, id string, file io
 		upload = storedUpload{writer.id, writer.size, fmt.Sprintf("%x", writer.sum.Sum(nil))}
 	}
 
-	blockers, err := restoreBlockers(ctx, tx, shape, true)
+	decision, err := recordPreflight(ctx, tx, shape, actor.ID, id, footer.Pending)
 	if err != nil {
-		return Plan{}, err
-	}
-	for _, reason := range footer.Pending {
-		if reason = "BACKUP_" + reason; !slices.Contains(blockers, reason) {
-			blockers = append(blockers, reason)
-		}
-	}
-	state, reason, outcome := "ready", "READY", "succeeded"
-	if len(blockers) != 0 {
-		state, reason, outcome = "blocked", "RESTORE_BLOCKED", "denied"
-	}
-	if err = journal(ctx, tx, &actor.ID, nil, "backup.preflight", outcome, id); err != nil {
 		return Plan{}, err
 	}
 	var beforeID *string
 	var targetBasis string
 	var targetTables []TableCount
-	if state == "ready" {
+	if decision.State == "ready" {
 		backupID, err := newID()
 		if err != nil {
 			return Plan{}, err
@@ -248,7 +258,7 @@ func (s *Service) preflightStream(ctx context.Context, token, id string, file io
 	_, err = tx.Exec(ctx, `INSERT INTO restore_plans
 		(id,created_at,expires_at,actor_id,actor_username,file_sha256,blob_id,file_bytes,manifest,target_basis,before_archive_id,state,reason,blockers,cleared_tables)
 		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`, id, now, now.Add(10*time.Minute), actor.ID, actor.Username,
-		upload.sum, upload.id, upload.size, metadata, targetBasis, beforeID, state, reason, blockers, cleared)
+		upload.sum, upload.id, upload.size, metadata, targetBasis, beforeID, decision.State, decision.Reason, decision.Blockers, cleared)
 	if err != nil {
 		return Plan{}, err
 	}
