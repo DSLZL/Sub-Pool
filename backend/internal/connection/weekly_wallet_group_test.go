@@ -424,7 +424,6 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool
 			UPDATE usage_day_jobs j SET work_capture_id=CASE WHEN j.work_capture_id=previous.id THEN replacement.id ELSE j.work_capture_id END,
 			 published_capture_id=CASE WHEN j.published_capture_id=previous.id THEN replacement.id ELSE j.published_capture_id END
 			FROM previous,replacement WHERE j.account_id=$1 AND j.day=$2::text::date`, a.ID, starts[8].Format(weeklyDate))
-			exec(t, db, "UPDATE monitoring_config SET stale_after_seconds=$1 WHERE singleton", policy.StaleAfterSeconds)
 			for range 12 {
 				estimateCursor = collectWeeklyTestRound(t, s, ctx, estimateCursor)
 			}

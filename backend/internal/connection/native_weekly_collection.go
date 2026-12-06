@@ -179,6 +179,8 @@ type nativeWeeklyJob struct {
 	Retry  time.Time
 	Work   nativeWeeklyWork
 	Result *NativeWeeklyRecord
+
+	revalidating bool
 }
 
 func readNativeWeeklyWork(ctx context.Context, tx pgx.Tx, account, key string) (pending, latest *nativeWeeklyJob, err error) {
@@ -206,17 +208,36 @@ func readNativeWeeklyWork(ctx context.Context, tx pgx.Tx, account, key string) (
 func (s *Service) prepareNativeWeekly(ctx context.Context, tx pgx.Tx, a storedAccount, c storedConfig, policy MonitoringConfig) (*nativeWeeklyJob, error) {
 	now := s.monitoringNow()
 	view, plan, err := readNativeWeeklyPlan(ctx, tx, a, c, policy, now)
-	if err != nil || len(plan.Points) == 0 || view.State == "source_stale" {
+	if err != nil || len(plan.Points) == 0 {
 		return nil, err
 	}
-	window := usageDayRange{Start: plan.Period.StartAt, End: plan.through().At}
-	if err = queueWeeklyUsage(ctx, tx, c, a, window, now, view.Observation.At.Add(time.Duration(policy.StaleAfterSeconds)*time.Second), true, false, nil); err != nil {
-		return nil, err
+	revalidating := view.State == "source_stale"
+	if !revalidating {
+		window := usageDayRange{Start: plan.Period.StartAt, End: plan.through().At}
+		if err = queueWeeklyUsage(ctx, tx, c, a, window, now, view.Observation.At.Add(time.Duration(policy.StaleAfterSeconds)*time.Second), true, false, nil); err != nil {
+			return nil, err
+		}
 	}
 	key := plan.key()
 	pending, latest, err := readNativeWeeklyWork(ctx, tx, a.ID, key)
 	if err != nil {
 		return nil, err
+	}
+	if revalidating {
+		if latest == nil || plan.CostVersion != latest.Work.Plan.CostVersion {
+			return nil, nil
+		}
+		capacity, valid := latest.Work.WalletCapacity.Rational()
+		if !valid || capacity.Sign() <= 0 {
+			return nil, nil
+		}
+		matches, err := plan.includesSaved(ctx, tx, latest.Work.Plan, true)
+		if err != nil || !matches || latest.Work.Plan.through().At.After(now) {
+			return nil, err
+		}
+		// Recheck local usage against the already qualified observations for this cycle.
+		plan.Points = latest.Work.Plan.Points
+		key = plan.key()
 	}
 	if latest != nil && plan.sameCheckpoints(latest.Work.Plan) && plan.includesCompleted(latest.Work.Plan) {
 		current, err := nativeWeeklyLocalCurrent(ctx, tx, a, c, latest.Work)
@@ -240,7 +261,7 @@ func (s *Service) prepareNativeWeekly(ctx context.Context, tx pgx.Tx, a storedAc
 			return nil, err
 		}
 		if pending.Work.Local != nil && plan.CostVersion == pending.Work.Plan.CostVersion &&
-			matches && (!exhausted || plan.sameCheckpoints(pending.Work.Plan)) {
+			matches && (!(exhausted || revalidating) || plan.sameCheckpoints(pending.Work.Plan)) {
 			if exhausted {
 				current, err := nativeWeeklyLocalCurrent(ctx, tx, a, c, pending.Work)
 				if err != nil || current {
@@ -251,13 +272,14 @@ func (s *Service) prepareNativeWeekly(ctx context.Context, tx pgx.Tx, a storedAc
 			if now.Before(pending.Retry) {
 				return nil, nil
 			}
+			pending.revalidating = revalidating
 			return pending, nil
 		}
 		if _, err = tx.Exec(ctx, `DELETE FROM native_weekly_estimates WHERE id=$1 AND result IS NULL`, pending.ID); err != nil {
 			return nil, err
 		}
 	}
-	job := &nativeWeeklyJob{Work: newNativeLocalWeeklyWork(plan, latest)}
+	job := &nativeWeeklyJob{Work: newNativeLocalWeeklyWork(plan, latest), revalidating: revalidating}
 	// Release the plan's queue key when its published usage proof has been replaced.
 	if _, err = tx.Exec(ctx, `UPDATE native_weekly_estimates SET
 		basis_key=encode(sha256(convert_to(basis_key||':'||id::text,'UTF8')),'hex')
@@ -384,7 +406,7 @@ func (s *Service) saveNativeWeeklyWork(ctx context.Context, account string, job 
 	if err != nil {
 		return err
 	}
-	if plan.CostVersion != w.Plan.CostVersion || !matches || view.State == "source_stale" {
+	if plan.CostVersion != w.Plan.CostVersion || !matches || (view.State == "source_stale" && !job.revalidating) {
 		return tx.Commit(ctx)
 	}
 	if w.done() {
