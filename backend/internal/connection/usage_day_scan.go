@@ -35,6 +35,8 @@ type usageDayCheckpoint struct {
 	WeeklyOnly bool             `json:"weekly_only,omitempty"`
 	Repair     []usageDayRepair `json:"repair,omitempty"`
 	NextRepair int              `json:"next_repair,omitempty"`
+
+	SettlementCutoff *time.Time `json:"settlement_cutoff,omitempty"`
 }
 
 type usageDayRepair struct {
@@ -68,7 +70,7 @@ func (b *usageDayBatch) changed(now time.Time) {
 }
 
 func (p usageDayCheckpoint) restart() usageDayCheckpoint {
-	return (usageDayCheckpoint{Weekly: p.Weekly, WeeklyOnly: p.WeeklyOnly}).withPageSize(p.pageSize())
+	return (usageDayCheckpoint{Weekly: p.Weekly, WeeklyOnly: p.WeeklyOnly, SettlementCutoff: p.SettlementCutoff}).withPageSize(p.pageSize())
 }
 
 func (p usageDayCheckpoint) pageSize() int {

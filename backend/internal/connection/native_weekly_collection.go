@@ -210,7 +210,7 @@ func (s *Service) prepareNativeWeekly(ctx context.Context, tx pgx.Tx, a storedAc
 		return nil, err
 	}
 	window := usageDayRange{Start: plan.Period.StartAt, End: plan.through().At}
-	if err = queueWeeklyUsage(ctx, tx, c, a, window, now, view.Observation.At.Add(time.Duration(policy.StaleAfterSeconds)*time.Second), true, false); err != nil {
+	if err = queueWeeklyUsage(ctx, tx, c, a, window, now, view.Observation.At.Add(time.Duration(policy.StaleAfterSeconds)*time.Second), true, false, nil); err != nil {
 		return nil, err
 	}
 	key := plan.key()

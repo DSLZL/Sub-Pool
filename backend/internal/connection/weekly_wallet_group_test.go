@@ -20,14 +20,19 @@ import (
 )
 
 func TestWeeklyWalletGroupNativeSettlement(t *testing.T) {
-	t.Run("manual", func(t *testing.T) { testWeeklyWalletGroupNativeSettlement(t, false) })
-	t.Run("automatic", func(t *testing.T) { testWeeklyWalletGroupNativeSettlement(t, true) })
+	t.Run("manual", func(t *testing.T) { testWeeklyWalletGroupNativeSettlement(t, false, false) })
+	t.Run("automatic", func(t *testing.T) { testWeeklyWalletGroupNativeSettlement(t, true, false) })
+	t.Run("only contributions with usage evidence", func(t *testing.T) { testWeeklyWalletGroupNativeSettlement(t, true, true) })
 }
 
-func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
+func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool) {
 	s, db, token := setup(t)
 	ctx := context.Background()
 	startA := time.Now().UTC().Truncate(time.Minute).Add(-48 * time.Hour)
+	expectedCredit := 68.33
+	if partial {
+		expectedCredit = 60.83
+	}
 	starts := map[int]time.Time{8: startA, 9: startA.Add(-24 * time.Hour), 10: startA.Add(-12 * time.Hour)}
 	points := map[int]time.Time{8: starts[8].Add(time.Hour), 9: starts[9].Add(time.Hour), 10: starts[10].Add(time.Hour)}
 	percent := map[int]int{8: 10, 9: 8, 10: 8}
@@ -103,8 +108,8 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 				Operation string  `json:"operation"`
 				Notes     string  `json:"notes"`
 			}
-			if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&in) != nil || in.Balance != 68.33 || in.Operation != "add" || in.Notes == "" {
-				t.Errorf("wanted one credit of 68.33, got %+v", in)
+			if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&in) != nil || in.Balance != expectedCredit || in.Operation != "add" || in.Notes == "" {
+				t.Errorf("wanted one credit of %v, got %+v", expectedCredit, in)
 				http.Error(w, "bad adjustment", http.StatusBadRequest)
 				return
 			}
@@ -218,7 +223,10 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 		t.Fatal(err)
 	}
 	mu.Lock()
-	points[8], percent[8] = points[8].Add(time.Minute), 51
+	points[8] = points[8].Add(time.Minute)
+	if !partial {
+		percent[8] = 51
+	}
 	mu.Unlock()
 	collectObservation(t, s, db, token, c, a)
 	exec(t, db, `UPDATE monitoring_config SET stale_after_seconds=interval_seconds WHERE singleton`)
@@ -388,6 +396,54 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic bool) {
 			if _, err = s.ConfigureWeeklyWallet(ctx, token, WeeklyWalletInput{ID: poolID, PoolRevision: status.PoolRevision, Revision: status.Revision, AutoAllocate: true}); err != nil {
 				t.Fatal(err)
 			}
+		}
+		if partial {
+			waiting, err := s.applyWeeklyWallet(ctx, pool.PoolID, member.ID, nil)
+			if err != nil || waiting.State != "waiting_evidence" || len(waiting.settlementDemands) != 3 {
+				t.Fatalf("expected initially incomplete settlement coverage: %+v %v", waiting, err)
+			}
+			mu.Lock()
+			blockB, hideProof = true, false
+			mu.Unlock()
+			exec(t, db, "UPDATE usage_day_jobs SET retry_at=now()+interval '1 hour',reason='QUEUED' WHERE account_id=$1", b.ID)
+			for range 12 {
+				collectUsageTestRound(t, s, ctx)
+			}
+			// Publish the same facts under a new capture so the saved estimate has to be recomputed.
+			exec(t, db, `WITH previous AS (
+			 SELECT u.* FROM usage_day_jobs j JOIN usage_captures u ON u.id=COALESCE(j.work_capture_id,j.published_capture_id)
+			 WHERE j.account_id=$1 AND j.day=$2::text::date
+			), replacement AS (
+			 INSERT INTO usage_captures(account_id,actor_id,captured_at,snapshot,collection_day,staging)
+			 SELECT account_id,actor_id,captured_at,snapshot,collection_day,staging FROM previous RETURNING id
+			), facts AS (
+			 INSERT INTO usage_capture_facts(capture_id,upstream_id,fact)
+			 SELECT replacement.id,f.upstream_id,f.fact FROM previous
+			 JOIN usage_capture_facts f ON f.capture_id=previous.id CROSS JOIN replacement
+			)
+			UPDATE usage_day_jobs j SET work_capture_id=CASE WHEN j.work_capture_id=previous.id THEN replacement.id ELSE j.work_capture_id END,
+			 published_capture_id=CASE WHEN j.published_capture_id=previous.id THEN replacement.id ELSE j.published_capture_id END
+			FROM previous,replacement WHERE j.account_id=$1 AND j.day=$2::text::date`, a.ID, starts[8].Format(weeklyDate))
+			exec(t, db, "UPDATE monitoring_config SET stale_after_seconds=$1 WHERE singleton", policy.StaleAfterSeconds)
+			for range 12 {
+				estimateCursor = collectWeeklyTestRound(t, s, ctx, estimateCursor)
+			}
+			got, err := s.applyWeeklyWallet(ctx, pool.PoolID, member.ID, nil)
+			if err != nil || got.State != "applied" || got.Issuance == nil || got.Issuance.Amount != "60.83" || len(got.Issuance.Contributions) != 2 ||
+				len(got.settlementDemands) != 1 || got.settlementDemands[0].Account.ID != b.ID {
+				t.Fatalf("incomplete usage blocked ready contributions or was overpaid: %+v %v", got, err)
+			}
+			for _, item := range got.Issuance.Contributions {
+				if item.AccountID == a.ID && equalStringPtr(item.EstimateID, &qualifiedID) {
+					t.Fatal("settlement reused the estimate from before its usage capture was refreshed")
+				}
+			}
+			var evidence []weeklySettlementUsage
+			if err := db.QueryRow(ctx, "SELECT snapshot->'settlement_usage' FROM weekly_wallet_issuances WHERE id=$1", got.ID).Scan(&evidence); err != nil ||
+				len(evidence) != 2 || evidence[0].AccountID == b.ID || evidence[1].AccountID == b.ID {
+				t.Fatalf("wrong persisted usage evidence: %+v %v", evidence, err)
+			}
+			return
 		}
 		concurrent, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 		if err != nil || concurrent.Proposal == nil || concurrent.Proposal.Basis == nil {

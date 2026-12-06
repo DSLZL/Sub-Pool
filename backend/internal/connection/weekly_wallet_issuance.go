@@ -96,11 +96,33 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 		}
 		return entry, err
 	}
-	entry, _, _, _, err = s.weeklyIssuanceCandidate(ctx, tx, env, pool, manual)
+	var issues []weeklyIssuanceIssue
+	entry, issues, _, _, err = s.weeklyIssuanceCandidate(ctx, tx, env, pool, manual)
 	if err != nil {
 		return entry, err
 	}
+	if manual == nil {
+		for _, issue := range issues {
+			switch issue.Reason {
+			case "usage_unavailable":
+				reason = "USAGE_UNAVAILABLE"
+			case "usage_conflict":
+				reason = "USAGE_CONFLICT"
+			}
+		}
+		if reason != "" {
+			statusConfig, started = env.config, time.Now().UTC()
+		}
+		for _, demand := range entry.settlementDemands {
+			if err = queueWeeklyUsage(ctx, tx, env.config, demand.Account, demand.Key.Range, entry.RecordedAt, demand.expires, true, demand.stale, &demand.Key.Range.End); err != nil {
+				return entry, err
+			}
+		}
+	}
 	if manual == nil && entry.State != "ready" && entry.State != "reclaim_ready" {
+		if len(entry.settlementDemands) != 0 {
+			return entry, tx.Commit(ctx)
+		}
 		return entry, nil
 	}
 	c := env.config
@@ -233,6 +255,11 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 		}
 		return nil, err
 	}
+	cutoffs := make(map[weeklyWalletAccountKey]time.Time, len(entry.issuanceRecord.SettlementUsage))
+	for _, usage := range entry.issuanceRecord.SettlementUsage {
+		cutoffs[usage.weeklyWalletAccountKey] = usage.Cutoff
+	}
+	env.settlementCutoffs = cutoffs
 	current, _, actor, grant, err := s.weeklyIssuanceCandidate(ctx, tx, env, pool, manual)
 	if err != nil {
 		return nil, err
@@ -345,6 +372,7 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 		authorityErr = err
 	}
 	if active {
+		env.settlementCutoffs = cutoffs
 		current, _, _, _, err := s.weeklyIssuanceCandidate(ctx, dispatch, env, pool, manual)
 		if err != nil {
 			if !auth.BackgroundAuthorityLost(err) {
@@ -364,6 +392,11 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 					}
 				}
 				now := time.Now()
+				for _, usage := range entry.issuanceRecord.SettlementUsage {
+					if s.monitoringNow().After(usage.Cutoff.Add(time.Duration(env.policy.StaleAfterSeconds) * time.Second)) {
+						return false, nil
+					}
+				}
 				for _, part := range entry.Issuance.Contributions {
 					if !now.Before(part.End) {
 						return false, nil

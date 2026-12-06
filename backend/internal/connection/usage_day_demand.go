@@ -36,9 +36,12 @@ func usageDayScanRanges(ctx context.Context, tx pgx.Tx, policy MonitoringConfig,
 		if err != nil || !view.activeCycle(now) || !view.Period.EndAt.Equal(demand.ExpiresAt) {
 			return nil, err
 		}
-		estimate, err := readNativeWeeklyResult(ctx, tx, a, c, plan, false, true)
-		if err != nil || estimate == nil {
-			return nil, err
+		// A pinned settlement request was queued with a qualifying estimate before collection could replace its capture.
+		if j.checkpoint.SettlementCutoff == nil {
+			estimate, err := readNativeWeeklyResult(ctx, tx, a, c, plan, false, true)
+			if err != nil || estimate == nil {
+				return nil, err
+			}
 		}
 	} else {
 		verified, err := currentNativePassiveSnapshot(ctx, tx, a, c)
@@ -57,7 +60,7 @@ func usageDayScanRanges(ctx context.Context, tx pgx.Tx, policy MonitoringConfig,
 	return mergeUsageDayRanges(ranges...), nil
 }
 
-func queueWeeklyUsage(ctx context.Context, tx pgx.Tx, c storedConfig, a storedAccount, window usageDayRange, now, expires time.Time, wake, walletSettlement bool) error {
+func queueWeeklyUsage(ctx context.Context, tx pgx.Tx, c storedConfig, a storedAccount, window usageDayRange, now, expires time.Time, wake, walletSettlement bool, settlementCutoff *time.Time) error {
 	if !window.Start.Before(window.End) || window.End.After(now) || !now.Before(expires) || window.End.Sub(window.Start) > 31*24*time.Hour {
 		return nil
 	}
@@ -68,7 +71,7 @@ func queueWeeklyUsage(ctx context.Context, tx pgx.Tx, c storedConfig, a storedAc
 		demand := usageDayDemand{ConnectionRevision: c.Revision, AccountRevision: a.Revision, ExpiresAt: expires,
 			Ranges: []usageDayRange{part}, WalletSettlement: walletSettlement}
 		if errors.Is(err, pgx.ErrNoRows) {
-			p := usageDayCheckpoint{Weekly: &demand, WeeklyOnly: true}
+			p := usageDayCheckpoint{Weekly: &demand, WeeklyOnly: true, SettlementCutoff: settlementCutoff}
 			_, err = tx.Exec(ctx, `INSERT INTO usage_day_jobs(source_id,account_id,day,connection_revision,fingerprint,scheduled,checkpoint)
 				VALUES($1,$2,$3,$4,$5,true,$6) ON CONFLICT DO NOTHING`, a.SourceID, a.ID, day, c.Revision, a.fingerprint, p)
 			if err != nil {
@@ -90,11 +93,15 @@ func queueWeeklyUsage(ctx context.Context, tx pgx.Tx, c storedConfig, a storedAc
 			demand.Ranges = mergeUsageDayRanges(append(slices.Clone(previous.Ranges), part)...)
 			demand.ExpiresAt = maxTime(previous.ExpiresAt, expires)
 			if j.state != "blocked" && j.reason != "SCOPED_READ" &&
+				(settlementCutoff == nil || j.checkpoint.SettlementCutoff != nil && j.checkpoint.SettlementCutoff.Equal(*settlementCutoff)) &&
 				slices.Equal(demand.Ranges, previous.Ranges) && demand.ExpiresAt.Equal(previous.ExpiresAt) {
 				continue
 			}
 		}
 		j.checkpoint.Weekly = &demand
+		if settlementCutoff != nil {
+			j.checkpoint.SettlementCutoff = settlementCutoff
+		}
 		requeue := j.state == "complete" || j.state == "blocked"
 		if requeue && !j.scheduled {
 			j.checkpoint.WeeklyOnly = true

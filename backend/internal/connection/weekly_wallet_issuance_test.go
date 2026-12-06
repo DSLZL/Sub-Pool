@@ -70,3 +70,54 @@ func TestWeeklyIssuancePrecisionLeavesTheTail(t *testing.T) {
 		t.Fatalf("incorrect issuance precision boundary: %+v %v", plan, issues)
 	}
 }
+
+func TestWeeklyIssuanceDeductsUncoveredSettlementUsage(t *testing.T) {
+	start := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	key := weeklyWalletAccountKey{"pool", "account"}
+	cycle := weeklyWalletCycle{weeklyWalletAccountKey: key, Start: start, End: start.Add(nativeWeek)}
+	posted, confirmed := start.Add(time.Hour), start.Add(2*time.Hour)
+	for _, tc := range []struct {
+		name, advance, before, after, historical, want, covered, debt, tail string
+	}{
+		{"no prepay", "", "20", "0", "", "80", "0", "0", "0"},
+		{"covered by prepay", "50", "0", "20", "", "50", "20", "0", "0"},
+		{"before and after prepay", "50", "20", "10", "", "30", "10", "0", "0"},
+		{"use exceeds the confirmed prepay", "50", "0", "70", "", "30", "50", "0", "0"},
+		{"no new credit or historical debt", "50", "60", "15", "", "0", "15", "0", "0"},
+		{"historical offset and tail", "", "20.005", "0", "5", "74.99", "0", "0", "0.005"},
+		{"confirmed advance exceeds gross", "110", "20", "0", "", "0", "0", "10", "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var book weeklyIssuanceBook
+			if tc.advance != "" {
+				book = append(book, weeklyIssuancePosition{
+					weeklyIssuanceContribution: weeklyIssuanceContribution{weeklyWalletCycle: cycle, Phase: "advance", Amount: tc.advance},
+					origin:                     "issuance:1:0", recordedAt: posted, confirmedAt: &confirmed,
+				})
+			}
+			if tc.historical != "" {
+				past := weeklyWalletCycle{weeklyWalletAccountKey: key, Start: start.Add(-nativeWeek), End: start}
+				book = append(book, weeklyIssuancePosition{
+					weeklyIssuanceContribution: weeklyIssuanceContribution{weeklyWalletCycle: past, Phase: "settlement", Debt: tc.historical},
+					origin:                     "issuance:2:0",
+				})
+			}
+			spent := weeklyWalletAmount(tc.before)
+			spent.Add(spent, weeklyWalletAmount(tc.after))
+			usage := &weeklySettlementUsage{Spent: usageDecimal(spent), AdvanceSpent: "0", uses: []weeklyWalletUse{
+				{"1", key, start, tc.before}, {"2", key, confirmed.Add(time.Second), tc.after},
+			}}
+			plan := weeklyIssuancePlan{Contributions: []weeklyIssuanceContribution{{
+				weeklyWalletCycle: cycle, Phase: "settlement", Gross: "100", settlementUsage: usage,
+			}}}
+			issues := book.apply(&plan)
+			if len(issues) != 0 || len(plan.Contributions) != 1 {
+				t.Fatalf("settlement not ready: %+v, %+v", plan, issues)
+			}
+			item := plan.Contributions[0]
+			if plan.Amount != tc.want || usage.AdvanceSpent != tc.covered || item.Debt != tc.debt || item.Tail != tc.tail {
+				t.Fatalf("got amount %s, prepay coverage %s, debt %s, tail %s", plan.Amount, usage.AdvanceSpent, item.Debt, item.Tail)
+			}
+		})
+	}
+}

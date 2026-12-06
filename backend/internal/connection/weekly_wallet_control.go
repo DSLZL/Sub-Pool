@@ -327,6 +327,8 @@ type weeklyWalletEntry struct {
 	basis          string
 	issuanceRecord weeklyIssuanceRecord
 	calibration    *weeklyCalibration
+
+	settlementDemands []weeklySettlementDemand
 }
 
 func (entry weeklyWalletEntry) MarshalJSON() ([]byte, error) {

@@ -18,6 +18,9 @@ import (
 
 func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, anchor string, manual *weeklyWalletManual) (weeklyWalletEntry, []weeklyIssuanceIssue, string, string, error) {
 	now := s.monitoringNow().Truncate(time.Microsecond)
+	if env.estimates == nil {
+		env.estimates = make(map[string]*weeklyWalletEstimate)
+	}
 	entry := weeklyWalletEntry{ParticipantID: env.member.ID, Name: env.member.Name, RecordedAt: now, State: "unavailable"}
 	var issues []weeklyIssuanceIssue
 	var actorID string
@@ -115,6 +118,20 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 			if err != nil {
 				return entry, nil, "", "", err
 			}
+			if manual == nil && item != nil && item.Phase == "settlement" {
+				usage, demand, err := readWeeklySettlementUsage(ctx, tx, env, item.weeklyWalletCycle, account, item.ContractID, now)
+				if err != nil {
+					return entry, nil, "", "", err
+				}
+				if demand != nil {
+					entry.settlementDemands = append(entry.settlementDemands, *demand)
+				}
+				if usage == nil {
+					issues = append(issues, weeklyIssuanceIssue{weeklyWalletGroupIssue: weeklyWalletGroupIssue{key, "usage_unavailable"}, Usage: item.Usage})
+					continue
+				}
+				item.settlementUsage = usage
+			}
 			if reason != "" {
 				issue := weeklyIssuanceIssue{weeklyWalletGroupIssue: weeklyWalletGroupIssue{key, reason}}
 				if item != nil {
@@ -169,6 +186,10 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 					if entry.State == "waiting_estimate" {
 						entry.State = "waiting_actual_cost"
 					}
+				case "usage_unavailable", "usage_conflict":
+					if entry.State == "waiting_estimate" || entry.State == "waiting_actual_cost" {
+						entry.State = "waiting_evidence"
+					}
 				}
 			}
 		}
@@ -177,6 +198,11 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 	entry.State, entry.Issuance = "ready", plan
 	summarizeWeeklyIssuance(&entry)
 	entry.issuanceRecord = weeklyIssuanceRecord{Authority: authority, PolicyRevision: env.policy.Revision}
+	for _, item := range plan.Contributions {
+		if item.settlementUsage != nil {
+			entry.issuanceRecord.SettlementUsage = append(entry.issuanceRecord.SettlementUsage, *item.settlementUsage)
+		}
+	}
 	if entry.calibration != nil {
 		entry.issuanceRecord.Calibration = &entry.calibration.scope
 		if len(plan.Contributions) == 0 {
@@ -221,6 +247,9 @@ func weeklyIssuanceBasis(env weeklyWalletGroupEnvironment, anchor string, record
 	}
 	if record.Calibration != nil {
 		terms = append(terms, record.Calibration)
+	}
+	if len(record.SettlementUsage) != 0 {
+		terms = append(terms, record.SettlementUsage)
 	}
 	basis, err := json.Marshal(terms)
 	if err != nil {

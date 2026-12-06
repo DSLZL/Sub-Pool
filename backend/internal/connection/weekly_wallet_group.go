@@ -24,6 +24,8 @@ type weeklyWalletGroupEnvironment struct {
 	policy    MonitoringConfig
 	pools     []weeklyWalletRef
 	estimates map[string]*weeklyWalletEstimate
+
+	settlementCutoffs map[weeklyWalletAccountKey]time.Time
 }
 
 func weeklyWalletGroupRequired(ctx context.Context, tx pgx.Tx, participant string) (bool, error) {

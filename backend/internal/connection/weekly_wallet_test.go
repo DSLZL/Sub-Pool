@@ -48,6 +48,10 @@ func TestWeeklyWalletWorkerNativeAdvanceSettlementAndNoReplay(t *testing.T) {
 	}
 }
 
+func TestWeeklyWalletAutoSettlementRechecksUsageAndRecordsZeroOnce(t *testing.T) {
+	testWeeklyWalletSettlement(t, false, "0.2.24", "usage-changed")
+}
+
 func requireWeeklyIssuanceBlock(t *testing.T, err error, reason string) {
 	t.Helper()
 	var failure *auth.Failure
@@ -178,6 +182,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 	var walletReadStarted, allowWalletRead chan struct{}
 	var writeStarted, allowWrite, ledgerStarted, allowLedger chan struct{}
 	var interruptDispatch context.CancelFunc
+	var lateWalletUse time.Time
 	waitRead := func(r *http.Request, started *chan struct{}, release chan struct{}) bool {
 		if *started == nil {
 			return true
@@ -287,11 +292,17 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 				{"id": 2, "account_id": 8, "user_id": 21, "model": "gpt-5", "created_at": start.Add(time.Hour), "total_cost": 4, "actual_cost": cost, "billing_type": 1},
 				{"id": 3, "account_id": 8, "user_id": 21, "model": "gpt-5", "created_at": start.Add(2 * time.Hour), "total_cost": 4, "actual_cost": cost, "billing_type": 0},
 			}
+			date := r.URL.Query().Get("start_date")
+			if date != start.Format(weeklyDate) {
+				items = items[:0]
+			}
+			if !lateWalletUse.IsZero() && date == lateWalletUse.Format(weeklyDate) {
+				items = append(items, map[string]any{"id": 4, "account_id": 8, "user_id": 21, "model": "gpt-5",
+					"created_at": lateWalletUse, "total_cost": 13, "actual_cost": 13, "billing_type": 0})
+			}
 			size, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
 			total := len(items)
-			if r.URL.Query().Get("start_date") != start.Format(weeklyDate) {
-				items, total = items[:0], 0
-			} else if r.URL.Query().Get("sort_order") == "desc" {
+			if total != 0 && r.URL.Query().Get("sort_order") == "desc" {
 				items = items[total-1:]
 			}
 			respond(w, map[string]any{"items": items, "total": total, "page": 1, "page_size": size})
@@ -1146,6 +1157,85 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 			len(view.NativeWeekly.Allocation.Members) != 1 || view.NativeWeekly.Allocation.Members[0].Remaining != nil {
 			t.Fatalf("idle success did not retain authorized capacity through the final projection: %+v %v", view.NativeWeekly, err)
 		}
+		control := status()
+		calibrate := false
+		if _, err := s.ConfigureWeeklyWallet(ctx, token, WeeklyWalletInput{
+			ID: pool.PoolID, PoolRevision: control.PoolRevision, Revision: control.Revision, AutoAllocate: true, CalibrateBalance: &calibrate,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var advanceConfirmed time.Time
+		if err := db.QueryRow(ctx, "SELECT MAX(recorded_at) FROM wallet_application_results WHERE application_id=$1", control.Issuances[0].ApplicationID).Scan(&advanceConfirmed); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		lateWalletUse = advanceConfirmed.UTC().Add(time.Microsecond)
+		mu.Unlock()
+		var cutoff time.Time
+		for range 2 {
+			waiting, err := s.applyWeeklyWallet(ctx, pool.PoolID, member.ID, nil)
+			if err != nil || waiting.State != "waiting_evidence" || len(waiting.settlementDemands) != 1 || len(status().Issuances) != 1 {
+				t.Fatalf("automatic settlement skipped usage collection: %+v %v", waiting, err)
+			}
+			requested := waiting.settlementDemands[0].Key.Range.End
+			if !cutoff.IsZero() && !requested.Equal(cutoff) {
+				t.Fatalf("pending collection cutoff moved from %v to %v", cutoff, requested)
+			}
+			cutoff = requested
+		}
+		for range 3 {
+			collectUsageTestRound(t, s, ctx)
+		}
+		var savedUse time.Time
+		if err := db.QueryRow(ctx, `SELECT (f.fact->>'created_at')::timestamptz
+			FROM usage_day_jobs j JOIN usage_capture_facts f ON f.capture_id=COALESCE(j.work_capture_id,j.published_capture_id)
+			WHERE j.account_id=$1 AND f.upstream_id=4`, a.ID).Scan(&savedUse); err != nil || !savedUse.Equal(lateWalletUse) || !savedUse.Before(cutoff) {
+			t.Fatalf("late usage did not reach the confirmed cutoff: saved=%s late=%s cutoff=%s err=%v", savedUse, lateWalletUse, cutoff, err)
+		}
+		if scenario == "usage-changed" {
+			readStarted, readRelease := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(readRelease) })
+			defer release()
+			mu.Lock()
+			walletReadStarted, allowWalletRead = readStarted, readRelease
+			mu.Unlock()
+			done := make(chan error, 1)
+			go func() { done <- s.runWeeklyWallet(ctx, pool.PoolID, member.ID) }()
+			select {
+			case <-readStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("auto settlement did not reach the wallet check")
+			}
+			exec(t, db, `UPDATE usage_capture_facts f SET fact=jsonb_set(fact,'{metrics,actual_cost}','"30"')
+			 FROM usage_day_jobs j WHERE f.capture_id=COALESCE(j.work_capture_id,j.published_capture_id)
+			 AND j.account_id=$1 AND f.upstream_id=4`, a.ID)
+			release()
+			if err := <-done; err != nil || len(status().Issuances) != 1 {
+				t.Fatalf("obsolete usage basis reserved a formal issuance: %v", err)
+			}
+			background, err := s.GetMonitoringBackground(ctx, token)
+			lastError := background.Tasks[backgroundIssuance].LastError
+			if err != nil || lastError == nil || lastError.Code != "BASIS_CHANGED" {
+				t.Fatalf("obsolete usage basis did not invalidate dispatch: %+v %v", lastError, err)
+			}
+			settled, err := s.applyWeeklyWallet(ctx, pool.PoolID, member.ID, nil)
+			if err != nil || settled.State != "applied" || settled.ApplicationID != nil || settled.Issuance == nil || settled.Issuance.Amount != "0" {
+				t.Fatalf("usage exhausted the allowance but did not record a zero settlement: %+v %v", settled, err)
+			}
+			s, err = New(db, s.auth, bytes.Repeat([]byte{7}, 32), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			step()
+			history := status().Issuances
+			mu.Lock()
+			sent := writes
+			mu.Unlock()
+			if len(history) != 2 || history[0].ID != settled.ID || sent != 1 {
+				t.Fatal("restarting replayed a zero settlement", history, sent)
+			}
+			return
+		}
 	}
 	if _, err = s.GetWeeklyWalletRecommendation(ctx, "", member.ID); !errors.Is(err, auth.ErrUnauthorized) {
 		t.Fatal("unauthenticated reader saw the recommendation", err)
@@ -1266,6 +1356,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 		_, err = s.ApplyWeeklyWallet(ctx, token, request)
 		requireWeeklyIssuanceBlock(t, err, "PENDING_ADJUSTMENT")
 	} else {
+		settlementAmount = "17"
 		dispatch, abort := context.WithCancel(ctx)
 		mu.Lock()
 		interruptDispatch = abort
@@ -1288,7 +1379,17 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 	last := now.Issuances[0]
 	if len(now.Entries) != historical || len(now.Issuances) != 2 || last.State != "unknown" || last.Phase != "settlement" ||
 		last.Issuance.Contributions[0].Gross != "30" || last.Issuance.Amount != settlementAmount || last.Issuance.Balance != nil {
-		t.Fatal("uncertain or inexact native settlement", now)
+		t.Fatalf("uncertain or inexact native settlement: plan=%+v status=%+v expected amount=%s", last.Issuance, now, settlementAmount)
+	}
+	if automatic {
+		var usage []weeklySettlementUsage
+		if err = db.QueryRow(ctx, "SELECT snapshot->'settlement_usage' FROM weekly_wallet_issuances WHERE id=$1", last.ID).Scan(&usage); err != nil {
+			t.Fatal(err)
+		}
+		if len(usage) != 1 || usage[0].Spent != "13" || usage[0].AdvanceSpent != "10" ||
+			len(usage[0].Captures) < 2 || !usage[0].Cutoff.After(lateWalletUse) {
+			t.Fatalf("receipt did not retain the settlement usage: %+v", usage)
+		}
 	}
 	s, err = New(db, s.auth, bytes.Repeat([]byte{7}, 32), true)
 	if err != nil {

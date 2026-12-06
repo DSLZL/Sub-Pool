@@ -49,6 +49,8 @@ type weeklyIssuanceContribution struct {
 	Advance    string                 `json:"advance_origin,omitempty"`
 	Usage      *weeklyIssuanceUsage   `json:"usage,omitempty"`
 	conflict   *weeklyWalletCycleConflict
+
+	settlementUsage *weeklySettlementUsage
 }
 
 type weeklyIssuancePlan struct {
@@ -86,6 +88,8 @@ type weeklyIssuanceRecord struct {
 	WalletGrant    string                    `json:"wallet_grant_id,omitempty"`
 	PolicyRevision string                    `json:"policy_revision,omitempty"`
 	Calibration    *weeklyCalibrationScope   `json:"calibration,omitempty"`
+
+	SettlementUsage []weeklySettlementUsage `json:"settlement_usage,omitempty"`
 }
 
 type weeklyIssuancePosition struct {
@@ -169,10 +173,12 @@ func (book weeklyIssuanceBook) apply(plan *weeklyIssuancePlan) []weeklyIssuanceI
 		item.Prior, item.Debt, item.Tail = "0", "0", "0"
 		item.Offsets = []weeklyIssuanceOffset{}
 		net := weeklyWalletAmount(item.Gross)
+		var advance *weeklyIssuancePosition
 		for _, position := range book {
 			if position.retry || item.Phase != "settlement" || position.Phase != "advance" || position.weeklyWalletAccountKey != item.weeklyWalletAccountKey || !position.phaseEnd().Equal(item.phaseEnd()) {
 				continue
 			}
+			advance = &position
 			item.Advance, item.Prior = position.origin, position.Amount
 			net.Sub(net, weeklyWalletAmount(position.Amount))
 			for _, previous := range position.Offsets {
@@ -182,6 +188,22 @@ func (book weeklyIssuanceBook) apply(plan *weeklyIssuancePlan) []weeklyIssuanceI
 		if net.Sign() < 0 {
 			item.Debt = usageDecimal(new(big.Rat).Neg(net))
 			net.SetInt64(0)
+		}
+		if usage := item.settlementUsage; usage != nil {
+			uncovered := weeklyWalletAmount(usage.Spent)
+			if advance != nil && weeklyWalletAmount(advance.Amount).Sign() > 0 {
+				spent, certain := allocateWeeklyCreditUses([]weeklyIssuancePosition{*advance}, usage.uses, make(map[string]*big.Rat))
+				if !certain {
+					issues = append(issues, weeklyIssuanceIssue{weeklyWalletGroupIssue: weeklyWalletGroupIssue{item.weeklyWalletAccountKey, "usage_conflict"}, Usage: item.Usage})
+					continue
+				}
+				usage.AdvanceSpent = usageDecimal(&spent[0])
+				uncovered.Sub(uncovered, &spent[0])
+			}
+			net.Sub(net, uncovered)
+			if net.Sign() < 0 {
+				net.SetInt64(0)
+			}
 		}
 		for _, position := range book {
 			debt := debts[position.origin]

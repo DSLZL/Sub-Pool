@@ -78,7 +78,7 @@ func (s *Service) processWeeklyWalletUsage(ctx context.Context, after string) (s
 			}
 			expires = view.Period.EndAt
 		}
-		if err = queueWeeklyUsage(ctx, tx, c, request.Account, request.Key.Range, now, expires, false, stale); err != nil {
+		if err = queueWeeklyUsage(ctx, tx, c, request.Account, request.Key.Range, now, expires, false, stale, nil); err != nil {
 			return member, err
 		}
 	}

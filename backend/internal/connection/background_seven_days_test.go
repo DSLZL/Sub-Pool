@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -250,8 +251,25 @@ func TestBackgroundSevenDaysAfterAPILogout(t *testing.T) {
 	var result WeeklyWalletStatus
 	post("/pools/weekly-wallet", map[string]string{"id": pool.PoolID}, &result)
 	if len(result.Issuances) != 1 || result.Issuances[0].State != "applied" ||
-		result.Issuances[0].Issuance == nil || result.Issuances[0].Issuance.Amount != "20" || adjustments.Load() != 1 {
+		result.Issuances[0].Issuance == nil || adjustments.Load() != 1 {
 		t.Fatalf("unexpected automatic issuance/read-back: %+v, %d upstream adjustments", result.Issuances, adjustments.Load())
+	}
+	entry := result.Issuances[0]
+	var usage []weeklySettlementUsage
+	if err := db.QueryRow(ctx, "SELECT snapshot->'settlement_usage' FROM weekly_wallet_issuances WHERE id=$1", entry.ID).Scan(&usage); err != nil ||
+		len(usage) != 1 || usage[0].AccountID != account.ID || len(entry.Issuance.Contributions) != 1 {
+		t.Fatalf("missing automatic usage evidence: %+v %v", usage, err)
+	}
+	spent := 0
+	for day := range 7 {
+		loggedAt := start.AddDate(0, 0, day).Add(12*time.Hour - time.Millisecond)
+		if loggedAt.Before(usage[0].Cutoff) {
+			spent += 2
+		}
+	}
+	if spent == 0 || usage[0].Spent != strconv.Itoa(spent) || entry.Issuance.Contributions[0].Gross != "20" ||
+		entry.Issuance.Amount != strconv.Itoa(20-spent) {
+		t.Fatalf("background did not settle the unspent weekly amount: expected use=%d, usage=%+v, plan=%+v", spent, usage, entry.Issuance)
 	}
 	var view ManagedView
 	before = upstreamReads.Load()
