@@ -1,24 +1,6 @@
 package auth
 
-import (
-	"context"
-	"encoding/json"
-	"net/http"
-)
-
-// HandleJSON keeps domain routes on the same strict cookie, Origin and error boundary.
-func (h *Handler) HandleJSON(w http.ResponseWriter, r *http.Request, method string, names []string, run func(context.Context, string, map[string]json.RawMessage) (any, error)) {
-	h.HandleJSONLimit(w, r, method, 65536, names, nil, run)
-}
-
-// HandleJSONLimit changes only the body bound for domains that transport protected files.
-func (h *Handler) HandleJSONLimit(w http.ResponseWriter, r *http.Request, method string, limit int64, names, optional []string, run func(context.Context, string, map[string]json.RawMessage) (any, error)) {
-	h.handleJSON(w, r, method, limit, names, optional, run)
-}
-
-func (h *Handler) HandleJSONOptional(w http.ResponseWriter, r *http.Request, method string, names, optional []string, run func(context.Context, string, map[string]json.RawMessage) (any, error)) {
-	h.handleJSON(w, r, method, 65536, names, optional, run)
-}
+import "net/http"
 
 func (h *Handler) domainRequest(w http.ResponseWriter, r *http.Request, method string) (*http.Request, string, error) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -62,16 +44,17 @@ func (h *Handler) HandleBrowserTransfer(w http.ResponseWriter, r *http.Request, 
 	}
 }
 
-func (h *Handler) handleJSON(w http.ResponseWriter, r *http.Request, method string, limit int64, names, optional []string, run func(context.Context, string, map[string]json.RawMessage) (any, error)) {
+// HandleJSON keeps domain routes on the same strict cookie, Origin and error boundary.
+func (h *Handler) HandleJSON(w http.ResponseWriter, r *http.Request, method string, options JSONOptions, run JSONHandler) {
 	ctx := r.Context()
 	r, token, err := h.domainRequest(w, r, method)
 	if err != nil {
 		failure(ctx, w, err)
 		return
 	}
-	var fields map[string]json.RawMessage
+	var input JSONInput
 	if method == http.MethodPost {
-		fields, err = readFieldsWithOptional(w, r, limit, names, optional)
+		input, err = readJSON(w, r, options)
 		if err != nil {
 			failure(ctx, w, err)
 			return
@@ -85,7 +68,7 @@ func (h *Handler) handleJSON(w http.ResponseWriter, r *http.Request, method stri
 		failure(ctx, w, err)
 		return
 	}
-	result, err := run(r.Context(), token, fields)
+	result, err := run(r.Context(), token, input)
 	if err != nil {
 		failure(ctx, w, err)
 		return

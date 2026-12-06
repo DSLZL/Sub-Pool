@@ -2,7 +2,6 @@ package connection
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"time"
 
@@ -28,37 +27,33 @@ func (h *AccountsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/accounts/refresh", "/api/v1/accounts/models":
 		names = []string{"id", "revision", "source_id", "connection_revision"}
 	default:
-		h.Boundary.HandleJSON(w, r, r.Method, nil, func(context.Context, string, map[string]json.RawMessage) (any, error) { return nil, auth.ErrNotFound })
+		h.Boundary.HandleJSON(w, r, r.Method, auth.JSONOptions{}, func(context.Context, string, auth.JSONInput) (any, error) { return nil, auth.ErrNotFound })
 		return
 	}
-	h.Boundary.HandleJSON(w, r, http.MethodPost, names, func(ctx context.Context, token string, fields map[string]json.RawMessage) (any, error) {
+	h.Boundary.HandleJSON(w, r, http.MethodPost, auth.JSONOptions{Required: names}, func(ctx context.Context, token string, fields auth.JSONInput) (any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
-		var input struct {
-			AdoptInput
-			ID       string `json:"id"`
-			Revision string `json:"revision"`
-			After    string `json:"after"`
-			Search   string `json:"search"`
-			Limit    int    `json:"limit"`
-		}
-		body, err := json.Marshal(fields)
-		if err != nil || json.Unmarshal(body, &input) != nil {
-			return nil, auth.ErrInput
-		}
 		switch r.URL.Path {
 		case "/api/v1/accounts/list":
-			return h.Service.ListManaged(ctx, token, input.After, input.Search, input.Limit)
+			in, err := auth.Decode[searchPageInput](fields)
+			if err != nil {
+				return nil, err
+			}
+			return h.Service.ListManaged(ctx, token, in.After, in.Search, in.Limit)
 		case "/api/v1/accounts/get":
-			return h.Service.GetManaged(ctx, token, input.ID)
+			in, err := auth.Decode[idInput](fields)
+			if err != nil {
+				return nil, err
+			}
+			return h.Service.GetManaged(ctx, token, in.ID)
 		case "/api/v1/accounts/adopt":
-			return h.Service.Adopt(ctx, token, input.AdoptInput)
+			return auth.DecodeJSON(h.Service.Adopt)(ctx, token, fields)
 		case "/api/v1/accounts/update":
-			return h.Service.UpdateManaged(ctx, token, ManagedUpdate{ID: input.ID, Revision: input.Revision, Name: input.Name, Monitoring: input.Monitoring, SourceMode: input.SourceMode})
+			return auth.DecodeJSON(h.Service.UpdateManaged)(ctx, token, fields)
 		case "/api/v1/accounts/refresh":
-			return h.Service.RefreshManaged(ctx, token, AccountReadInput{ID: input.ID, Revision: input.Revision, SourceID: input.SourceID, ConnectionRevision: input.ConnectionRevision})
+			return auth.DecodeJSON(h.Service.RefreshManaged)(ctx, token, fields)
 		default:
-			return h.Service.ManagedModels(ctx, token, AccountReadInput{ID: input.ID, Revision: input.Revision, SourceID: input.SourceID, ConnectionRevision: input.ConnectionRevision})
+			return auth.DecodeJSON(h.Service.ManagedModels)(ctx, token, fields)
 		}
 	})
 }

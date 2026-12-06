@@ -217,7 +217,7 @@ func (s *Service) dispatchNativeWalletAdjustment(ctx context.Context, tx pgx.Tx,
 	if ready, err := canSend(); err != nil || !ready {
 		return false, err
 	}
-	_, check := s.upstream.requestWithKey(ctx, http.MethodPost, c.BaseURL, "/api/v1/admin/users/"+out.Details.UpstreamUserID+"/balance", kind, secret, "wallet.write", body, true, key)
+	_, check := s.upstream.request(ctx, http.MethodPost, c.BaseURL, "/api/v1/admin/users/"+out.Details.UpstreamUserID+"/balance", kind, secret, "wallet.write", body, true, key)
 	if !check.attempted {
 		out.Reason = check.Reason
 	}

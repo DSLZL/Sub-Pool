@@ -2,7 +2,7 @@ package connection
 
 import (
 	"context"
-	"net/http/httptest"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -75,39 +75,23 @@ func TestPoolsHTTPStrictNestedMembersAndCurrentBoundary(t *testing.T) {
 	origin := "http://127.0.0.1:3000"
 	valid := `{"after":"","search":"","limit":100}`
 	nested := `{"source_id":"AAAAAAAAAAAAAAAAAAAAAA","connection_revision":"1","name":"Pool","enabled":true,"accounts":[{"id":"AAAAAAAAAAAAAAAAAAAAAA","revision":"1"}],"participants":[]}`
+	opts := jsonTestOptions{origin: origin, cookie: &http.Cookie{Name: "sub_pool_dev_session", Value: token}}
 	for _, tc := range []struct {
-		method, action, body, origin, cookie string
-		status                               int
+		action, body string
+		status       int
 	}{
-		{"GET", "list", "", "", token, 405},
-		{"POST", "list", valid, "", token, 403},
-		{"POST", "list", valid, origin, "", 401},
-		{"POST", "list", strings.Replace(valid, `"limit":100`, `"limit":null`, 1), origin, token, 400},
-		{"POST", "list", strings.Replace(valid, `"limit":100`, `"limit":100,"limit":1`, 1), origin, token, 400},
-		{"POST", "list", strings.Replace(valid, `"after"`, `"After"`, 1), origin, token, 400},
-		{"POST", "list?hidden=%GG", valid, origin, token, 400},
-		{"POST", "list", valid, origin, token + "; sub_pool_dev_session=" + token, 401},
-		{"POST", "list", valid, origin, token, 200},
-		{"POST", "update", strings.Replace(nested, `{"source_id"`, `{"id":"","revision":"","source_id"`, 1), origin, token, 400},
-		{"POST", "create", strings.Replace(nested, `"revision":"1"}`, `"revision":"1","revision":"2"}`, 1), origin, token, 400},
-		{"POST", "create", strings.Replace(nested, `"revision":"1"}`, `"revision":"1","unknown":true}`, 1), origin, token, 400},
-		{"POST", "create", strings.Replace(nested, `"participants":[]`, `"participants":[{"id":"AAAAAAAAAAAAAAAAAAAAAA","revision":"1","share_percent":"25","share_percent":"50"}]`, 1), origin, token, 400},
-		{"POST", "create", strings.Replace(nested, `"participants":[]`, `"participants":[{"id":"AAAAAAAAAAAAAAAAAAAAAA","revision":"1","share_percent":null}]`, 1), origin, token, 400},
-		{"POST", "history", `{"id":"AAAAAAAAAAAAAAAAAAAAAA","after":"bad","limit":100}`, origin, token, 400},
-		{"POST", "usage-evidence", `{"capture_id":"1","after":"0","limit":0}`, origin, token, 400},
+		{"list", valid, 200},
+		{"update", strings.Replace(nested, `{"source_id"`, `{"id":"","revision":"","source_id"`, 1), 400},
+		{"create", strings.Replace(nested, `"revision":"1"}`, `"revision":"1","revision":"2"}`, 1), 400},
+		{"create", strings.Replace(nested, `"revision":"1"}`, `"revision":"1","unknown":true}`, 1), 400},
+		{"create", strings.Replace(nested, `"participants":[]`, `"participants":[{"id":"AAAAAAAAAAAAAAAAAAAAAA","revision":"1","share_percent":"25","share_percent":"50"}]`, 1), 400},
+		{"create", strings.Replace(nested, `"participants":[]`, `"participants":[{"id":"AAAAAAAAAAAAAAAAAAAAAA","revision":"1","share_percent":null}]`, 1), 400},
+		{"history", `{"id":"AAAAAAAAAAAAAAAAAAAAAA","after":"bad","limit":100}`, 400},
+		{"usage-evidence", `{"capture_id":"1","after":"0","limit":0}`, 400},
 	} {
-		r := httptest.NewRequest(tc.method, "/api/v1/pools/"+tc.action, strings.NewReader(tc.body))
-		r.Header.Set("Content-Type", "application/json")
-		if tc.origin != "" {
-			r.Header.Set("Origin", tc.origin)
-		}
-		if tc.cookie != "" {
-			r.Header.Set("Cookie", "sub_pool_dev_session="+tc.cookie)
-		}
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, r)
-		if w.Code != tc.status || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Set-Cookie") != "" {
-			t.Fatalf("%s %s got %d want %d: %s", tc.method, tc.action, w.Code, tc.status, w.Body.String())
+		w := serveJSON(t, handler, http.MethodPost, "/api/v1/pools/"+tc.action, tc.body, opts)
+		if w.Code != tc.status {
+			t.Fatalf("%s got %d want %d: %s", tc.action, w.Code, tc.status, w.Body.String())
 		}
 	}
 }

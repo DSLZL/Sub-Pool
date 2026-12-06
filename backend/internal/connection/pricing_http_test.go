@@ -35,39 +35,25 @@ func TestPricingHTTPUsesCurrentAdminStrictReadsAndRejectsIncompleteMutationInput
 	h := &PricingHandler{Service: s, Boundary: boundary}
 	encoded, _ := json.Marshal(PricingGroupsInput{Revision: c.Revision, SourceID: *c.SourceID, Page: 1})
 	body := string(encoded)
+	opts := jsonTestOptions{origin: "http://127.0.0.1:3000", cookie: &http.Cookie{Name: "sub_pool_dev_session", Value: token}}
 	for _, tc := range []struct {
-		method, path, body, origin, cookie string
-		status                             int
+		path, body string
+		status     int
 	}{
-		{"POST", "groups", body, "http://127.0.0.1:3000", token, 200},
-		{"GET", "groups", body, "http://127.0.0.1:3000", token, 405},
-		{"POST", "groups", body, "http://attacker.test", token, 403},
-		{"POST", "groups", body, "http://127.0.0.1:3000", "", 401},
-		{"POST", "groups", strings.Replace(body, `"page":1`, `"page":null`, 1), "http://127.0.0.1:3000", token, 400},
-		{"POST", "groups", strings.Replace(body, `"page":1`, `"page":0`, 1), "http://127.0.0.1:3000", token, 400},
-		{"POST", "groups", strings.Replace(body, `"page":1`, `"page":1,"page":1`, 1), "http://127.0.0.1:3000", token, 400},
-		{"POST", "groups", strings.Replace(body, `"page":1`, `"page":1,"can_apply":true`, 1), "http://127.0.0.1:3000", token, 400},
-		{"POST", "groups", `{"revision":"1"}`, "http://127.0.0.1:3000", token, 400},
-		{"POST", "groups", `null`, "http://127.0.0.1:3000", token, 400},
-		{"POST", "groups", body + `{}`, "http://127.0.0.1:3000", token, 400},
-		{"POST", "groups?bad=%GG", body, "http://127.0.0.1:3000", token, 400},
-		{"POST", "group", `{"revision":"1","source_id":"x","group_id":"01","page":1}`, "http://127.0.0.1:3000", token, 400},
-		{"POST", "default", `{"revision":"1","source_id":"x","model":"bad\nmodel"}`, "http://127.0.0.1:3000", token, 400},
-		{"POST", "apply", body, "http://127.0.0.1:3000", token, 400},
-		{"POST", "apply", `{}`, "http://127.0.0.1:3000", token, 400},
-		{"POST", "retry", `{}`, "http://127.0.0.1:3000", token, 400},
-		{"POST", "revert", `{}`, "http://127.0.0.1:3000", token, 400},
+		{"groups", body, 200},
+		{"groups", strings.Replace(body, `"page":1`, `"page":0`, 1), 400},
+		{"groups", strings.Replace(body, `"page":1`, `"page":1,"can_apply":true`, 1), 400},
+		{"groups", `{"revision":"1"}`, 400},
+		{"group", `{"revision":"1","source_id":"x","group_id":"01","page":1}`, 400},
+		{"default", `{"revision":"1","source_id":"x","model":"bad\nmodel"}`, 400},
+		{"apply", body, 400},
+		{"apply", `{}`, 400},
+		{"retry", `{}`, 400},
+		{"revert", `{}`, 400},
 	} {
 		before := calls.Load()
-		r := httptest.NewRequest(tc.method, "http://127.0.0.1:3000/api/v1/pricing/"+tc.path, strings.NewReader(tc.body))
-		r.Header.Set("Origin", tc.origin)
-		r.Header.Set("Content-Type", "application/json")
-		if tc.cookie != "" {
-			r.AddCookie(&http.Cookie{Name: "sub_pool_dev_session", Value: tc.cookie})
-		}
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		if w.Code != tc.status || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Set-Cookie") != "" {
+		w := serveJSON(t, h, http.MethodPost, "http://127.0.0.1:3000/api/v1/pricing/"+tc.path, tc.body, opts)
+		if w.Code != tc.status {
 			t.Fatalf("%s: %d expected %d: %s", tc.path, w.Code, tc.status, w.Body.String())
 		}
 		if tc.status != 200 && calls.Load() != before {

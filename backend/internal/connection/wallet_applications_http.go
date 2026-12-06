@@ -2,7 +2,6 @@ package connection
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"time"
 
@@ -28,52 +27,36 @@ func (h *WalletApplicationsHandler) ServeHTTP(w http.ResponseWriter, r *http.Req
 	case "/api/v1/wallet-applications/automation/history":
 		names = []string{"after", "limit"}
 	default:
-		h.Boundary.HandleJSON(w, r, r.Method, nil, func(context.Context, string, map[string]json.RawMessage) (any, error) { return nil, auth.ErrNotFound })
+		h.Boundary.HandleJSON(w, r, r.Method, auth.JSONOptions{}, func(context.Context, string, auth.JSONInput) (any, error) { return nil, auth.ErrNotFound })
 		return
 	}
-	h.Boundary.HandleJSON(w, r, http.MethodPost, names, func(ctx context.Context, token string, fields map[string]json.RawMessage) (any, error) {
+	h.Boundary.HandleJSON(w, r, http.MethodPost, auth.JSONOptions{Required: names}, func(ctx context.Context, token string, fields auth.JSONInput) (any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
-		body, err := json.Marshal(fields)
-		if err != nil {
-			return nil, auth.ErrInput
-		}
 		switch r.URL.Path {
 		case "/api/v1/wallet-applications/automation/history":
-			var in struct {
-				After string `json:"after"`
-				Limit int    `json:"limit"`
-			}
-			if decode(body, &in) != nil {
-				return nil, auth.ErrInput
+			in, err := auth.Decode[pageInput](fields)
+			if err != nil {
+				return nil, err
 			}
 			return h.Service.ListWalletAutomation(ctx, token, in.After, in.Limit)
 		case "/api/v1/wallet-applications/request", "/api/v1/wallet-applications/adjust":
-			var in WalletApplicationInput
-			if decode(body, &in) != nil {
-				return nil, auth.ErrInput
-			}
-			if r.URL.Path == "/api/v1/wallet-applications/adjust" && !validNativeDelta(in.NativeDelta) {
+			in, err := auth.Decode[WalletApplicationInput](fields)
+			if err != nil || r.URL.Path == "/api/v1/wallet-applications/adjust" && !validNativeDelta(in.NativeDelta) {
 				return nil, auth.ErrInput
 			}
 			return h.Service.RequestWalletApplication(ctx, token, in)
 		case "/api/v1/wallet-applications/get", "/api/v1/wallet-applications/reconcile":
-			var in struct {
-				ID string `json:"id"`
-			}
-			if decode(body, &in) != nil {
-				return nil, auth.ErrInput
+			in, err := auth.Decode[idInput](fields)
+			if err != nil {
+				return nil, err
 			}
 			if r.URL.Path == "/api/v1/wallet-applications/reconcile" {
 				return h.Service.ReconcileWalletApplication(ctx, token, in.ID)
 			}
 			return h.Service.GetWalletApplication(ctx, token, in.ID)
 		default:
-			var in WalletApplicationQuery
-			if decode(body, &in) != nil {
-				return nil, auth.ErrInput
-			}
-			return h.Service.ListWalletApplications(ctx, token, in)
+			return auth.DecodeJSON(h.Service.ListWalletApplications)(ctx, token, fields)
 		}
 	})
 }

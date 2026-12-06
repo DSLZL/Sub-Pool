@@ -2,7 +2,6 @@ package connection
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"time"
 
@@ -12,6 +11,39 @@ import (
 type Handler struct {
 	Service  *Service
 	Boundary *auth.Handler
+}
+
+type idInput struct {
+	ID string `json:"id"`
+}
+
+type idRevisionInput struct {
+	idInput
+	Revision string `json:"revision"`
+}
+
+type accountIDInput struct {
+	AccountID string `json:"account_id"`
+}
+
+type pageInput struct {
+	After string `json:"after"`
+	Limit int    `json:"limit"`
+}
+
+type searchPageInput struct {
+	pageInput
+	Search string `json:"search"`
+}
+
+type idPageInput struct {
+	idInput
+	pageInput
+}
+
+type accountPageInput struct {
+	accountIDInput
+	pageInput
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -31,51 +63,38 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/settings/update":
 		names = []string{"revision", "timezone"}
 	default:
-		h.Boundary.HandleJSON(w, r, r.Method, nil, func(context.Context, string, map[string]json.RawMessage) (any, error) { return nil, auth.ErrNotFound })
+		h.Boundary.HandleJSON(w, r, r.Method, auth.JSONOptions{}, func(context.Context, string, auth.JSONInput) (any, error) { return nil, auth.ErrNotFound })
 		return
 	}
-	h.Boundary.HandleJSON(w, r, method, names, func(ctx context.Context, token string, fields map[string]json.RawMessage) (any, error) {
+	h.Boundary.HandleJSON(w, r, method, auth.JSONOptions{Required: names}, func(ctx context.Context, token string, fields auth.JSONInput) (any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
-		switch r.URL.Path {
-		case "/api/v1/connection/write-grants":
-			return h.Service.GetWriteGrants(ctx, token)
-		case "/api/v1/connection/write-grants/update":
-			var input WriteGrantUpdate
-			body, err := json.Marshal(fields)
-			if err != nil || json.Unmarshal(body, &input) != nil {
-				return nil, auth.ErrInput
-			}
-			return h.Service.UpdateWriteGrant(ctx, token, input)
-		}
-		var input struct {
-			SaveInput
-			SourceID string `json:"source_id"`
-			Page     int    `json:"page"`
-			Search   string `json:"search"`
-			Timezone string `json:"timezone"`
-		}
-		if method == http.MethodPost {
-			body, err := json.Marshal(fields)
-			if err != nil || json.Unmarshal(body, &input) != nil {
-				return nil, auth.ErrInput
-			}
-		}
 		switch r.URL.Path {
 		case "/api/v1/connection":
 			return h.Service.Get(ctx, token)
 		case "/api/v1/connection/impact":
 			return h.Service.GetConnectionImpact(ctx, token)
+		case "/api/v1/connection/write-grants":
+			return h.Service.GetWriteGrants(ctx, token)
+		case "/api/v1/connection/write-grants/update":
+			return auth.DecodeJSON(h.Service.UpdateWriteGrant)(ctx, token, fields)
 		case "/api/v1/connection/save":
-			return h.Service.Save(ctx, token, input.SaveInput)
+			return auth.DecodeJSON(h.Service.Save)(ctx, token, fields)
 		case "/api/v1/connection/test":
-			return h.Service.Test(ctx, token, TestInput{Revision: input.Revision, BaseURL: input.BaseURL, Credential: input.Credential})
+			return auth.DecodeJSON(h.Service.Test)(ctx, token, fields)
 		case "/api/v1/connection/discover":
-			return h.Service.Discover(ctx, token, DiscoverInput{Revision: input.Revision, SourceID: input.SourceID, Page: input.Page, Search: input.Search})
+			return auth.DecodeJSON(h.Service.Discover)(ctx, token, fields)
 		case "/api/v1/settings":
 			return h.Service.GetSettings(ctx, token)
 		default:
-			return h.Service.UpdateSettings(ctx, token, input.Revision, input.Timezone)
+			in, err := auth.Decode[struct {
+				Revision string `json:"revision"`
+				Timezone string `json:"timezone"`
+			}](fields)
+			if err != nil {
+				return nil, err
+			}
+			return h.Service.UpdateSettings(ctx, token, in.Revision, in.Timezone)
 		}
 	})
 }

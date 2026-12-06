@@ -124,7 +124,7 @@ func TestBackupHTTPTransportsActualLargeFileAndKeepsStrictJSON(t *testing.T) {
 	}
 	called := false
 	ordinary := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h.Boundary.HandleJSON(w, r, http.MethodPost, []string{"payload"}, func(context.Context, string, map[string]json.RawMessage) (any, error) {
+		h.Boundary.HandleJSON(w, r, http.MethodPost, auth.JSONOptions{Required: []string{"payload"}}, func(context.Context, string, auth.JSONInput) (any, error) {
 			called = true
 			return struct{}{}, nil
 		})

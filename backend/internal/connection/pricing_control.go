@@ -386,7 +386,7 @@ func (s *Service) executePricing(ctx context.Context, conn *pgxpool.Conn, token,
 			return PricingOperation{}, err
 		}
 		c, kind, secret := gate.config, gate.kind, gate.secret
-		body, write := s.upstream.request(ctx, http.MethodPut, c.BaseURL, "/api/v1/admin/groups/"+p.GroupID, kind, secret, "pricing.group.write", pricingPatch(before, target), true)
+		body, write := s.upstream.request(ctx, http.MethodPut, c.BaseURL, "/api/v1/admin/groups/"+p.GroupID, kind, secret, "pricing.group.write", pricingPatch(before, target), true, "")
 		p.State, p.Reason = "needs_review", "WRITE_RESULT_UNKNOWN"
 		if write.State == "denied" {
 			p.State, p.Reason = "rejected", "UPSTREAM_REJECTED"

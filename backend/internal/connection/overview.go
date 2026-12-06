@@ -69,9 +69,9 @@ type OverviewHandler struct {
 }
 
 func (h *OverviewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	h.Boundary.HandleJSON(w, r, http.MethodPost, []string{"wallet_after"}, func(ctx context.Context, token string, fields map[string]json.RawMessage) (any, error) {
+	h.Boundary.HandleJSON(w, r, http.MethodPost, auth.JSONOptions{Required: []string{"wallet_after"}}, func(ctx context.Context, token string, fields auth.JSONInput) (any, error) {
 		var after string
-		if json.Unmarshal(fields["wallet_after"], &after) != nil {
+		if json.Unmarshal(fields.Field("wallet_after"), &after) != nil {
 			return nil, auth.ErrInput
 		}
 		return h.Service.GetOverview(ctx, token, after)

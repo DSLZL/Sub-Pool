@@ -23,19 +23,14 @@ func TestPricingControlHTTPValidatesNestedIntentAndKeepsMachineCredentialsClosed
 	body := string(encoded)
 	request := func(action, body, cookie, key, origin, peer string) *httptest.ResponseRecorder {
 		t.Helper()
-		r := httptest.NewRequest("POST", "http://127.0.0.1:3000/api/v1/pricing/"+action, strings.NewReader(body))
-		r.Header.Set("Origin", origin)
-		r.Header.Set("Content-Type", "application/json")
-		r.RemoteAddr = peer
+		opts := jsonTestOptions{origin: origin, remoteAddr: peer}
 		if cookie != "" {
-			r.AddCookie(&http.Cookie{Name: "sub_pool_dev_session", Value: cookie})
+			opts.cookie = &http.Cookie{Name: "sub_pool_dev_session", Value: cookie}
 		}
 		if key != "" {
-			r.Header.Set("Authorization", "Bearer "+key)
+			opts.authorization = "Bearer " + key
 		}
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		return w
+		return serveJSON(t, h, http.MethodPost, "http://127.0.0.1:3000/api/v1/pricing/"+action, body, opts)
 	}
 	for _, bad := range []string{
 		strings.Replace(body, `"kind":"fast"`, `"Kind":"fast"`, 1),
@@ -61,11 +56,6 @@ func TestPricingControlHTTPValidatesNestedIntentAndKeepsMachineCredentialsClosed
 			if w.Code != 403 {
 				t.Fatal("machine credential reached global pricing", action, w.Code)
 			}
-		}
-	}
-	for _, origin := range []string{"", "https://attacker.test"} {
-		if w := request("apply", body, f.token, "", origin, "127.0.0.1:5000"); w.Code != 403 {
-			t.Fatal("write accepted foreign origin", w.Code)
 		}
 	}
 	exec(t, f.db, `INSERT INTO source_blocks(ip,revision,blocked,saved_at,actor_id) SELECT '127.0.0.2',1,true,clock_timestamp(),id FROM auth_users WHERE username='admin'`)

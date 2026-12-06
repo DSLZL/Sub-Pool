@@ -2,7 +2,6 @@ package connection
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"sub-pool/backend/internal/auth"
 	"time"
@@ -33,51 +32,54 @@ func (h *ObservationsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	case "/api/v1/observations/revoke":
 		names = []string{"account_id", "revision", "reason"}
 	default:
-		h.Boundary.HandleJSON(w, r, r.Method, nil, func(context.Context, string, map[string]json.RawMessage) (any, error) { return nil, auth.ErrNotFound })
+		h.Boundary.HandleJSON(w, r, r.Method, auth.JSONOptions{}, func(context.Context, string, auth.JSONInput) (any, error) { return nil, auth.ErrNotFound })
 		return
 	}
-	h.Boundary.HandleJSON(w, r, http.MethodPost, names, func(ctx context.Context, token string, fields map[string]json.RawMessage) (any, error) {
+	h.Boundary.HandleJSON(w, r, http.MethodPost, auth.JSONOptions{Required: names}, func(ctx context.Context, token string, fields auth.JSONInput) (any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
-		var input struct {
-			ObservationQuery
-			ID                 string `json:"id"`
-			Revision           string `json:"revision"`
-			ObservationID      string `json:"observation_id"`
-			Excluded           bool   `json:"excluded"`
-			Reason             string `json:"reason"`
-			StartObservationID string `json:"start_observation_id"`
-			EndObservationID   string `json:"end_observation_id"`
-			WindowKind         string `json:"window_kind"`
-			SettingsRevision   string `json:"settings_revision"`
-		}
-		body, err := json.Marshal(fields)
-		if err != nil || json.Unmarshal(body, &input) != nil {
-			return nil, auth.ErrInput
-		}
 		switch r.URL.Path {
 		case "/api/v1/observations/list":
-			return h.Service.ListObservations(ctx, token, input.ObservationQuery)
+			return auth.DecodeJSON(h.Service.ListObservations)(ctx, token, fields)
 		case "/api/v1/observations/list-usage":
-			return h.Service.ListObservationUsage(ctx, token, input.ObservationQuery)
+			return auth.DecodeJSON(h.Service.ListObservationUsage)(ctx, token, fields)
 		case "/api/v1/observations/daily-history":
-			return h.Service.GetDailyObservationHistory(ctx, token, DailyObservationQuery{AccountID: input.AccountID, StartAt: input.StartAt, EndAt: input.EndAt, SettingsRevision: input.SettingsRevision})
-		case "/api/v1/observations/get":
-			return h.Service.GetObservation(ctx, token, input.ID)
-		case "/api/v1/observations/estimate-link":
-			return h.Service.GetObservationEstimateLink(ctx, token, input.ID)
-		case "/api/v1/observations/recommendation-link":
-			return h.Service.GetObservationRecommendationLink(ctx, token, input.ID)
-		case "/api/v1/observations/usage-evidence":
-			return h.Service.GetObservationUsageEvidence(ctx, token, input.ID)
+			return auth.DecodeJSON(h.Service.GetDailyObservationHistory)(ctx, token, fields)
 		case "/api/v1/observations/events":
-			return h.Service.ListObservationEvents(ctx, token, input.AccountID, input.After, input.Limit)
+			in, err := auth.Decode[accountPageInput](fields)
+			if err != nil {
+				return nil, err
+			}
+			return h.Service.ListObservationEvents(ctx, token, in.AccountID, in.After, in.Limit)
 		case "/api/v1/observations/state":
-			return h.Service.GetObservationManagement(ctx, token, input.AccountID)
+			in, err := auth.Decode[accountIDInput](fields)
+			if err != nil {
+				return nil, err
+			}
+			return h.Service.GetObservationManagement(ctx, token, in.AccountID)
 		case "/api/v1/observations/review":
-			return h.Service.ReviewObservation(ctx, token, ObservationReviewInput{AccountID: input.AccountID, Revision: input.Revision, ObservationID: input.ObservationID, Excluded: input.Excluded, Reason: input.Reason})
+			return auth.DecodeJSON(h.Service.ReviewObservation)(ctx, token, fields)
+		case "/api/v1/observations/start", "/api/v1/observations/revoke":
+			in, err := auth.Decode[ObservationStartInput](fields)
+			if err != nil {
+				return nil, err
+			}
+			return h.Service.ChangeObservationStart(ctx, token, in, r.URL.Path == "/api/v1/observations/revoke")
 		default:
-			return h.Service.ChangeObservationStart(ctx, token, ObservationStartInput{AccountID: input.AccountID, Revision: input.Revision, StartObservationID: input.StartObservationID, EndObservationID: input.EndObservationID, WindowKind: input.WindowKind, Reason: input.Reason}, r.URL.Path == "/api/v1/observations/revoke")
+			in, err := auth.Decode[idInput](fields)
+			if err != nil {
+				return nil, err
+			}
+			switch r.URL.Path {
+			case "/api/v1/observations/get":
+				return h.Service.GetObservation(ctx, token, in.ID)
+			case "/api/v1/observations/estimate-link":
+				return h.Service.GetObservationEstimateLink(ctx, token, in.ID)
+			case "/api/v1/observations/recommendation-link":
+				return h.Service.GetObservationRecommendationLink(ctx, token, in.ID)
+			default:
+				return h.Service.GetObservationUsageEvidence(ctx, token, in.ID)
+			}
 		}
 	})
 }

@@ -416,7 +416,7 @@ func (s *Service) executeDispatch(ctx context.Context, conn *pgxpool.Conn, token
 		} else {
 			c, a, kind, secret := preflight.config, preflight.account, preflight.kind, preflight.secret
 			payload := []byte(fmt.Sprintf(`{"schedulable":%t}`, target))
-			body, check := s.upstream.request(ctx, http.MethodPost, c.BaseURL, "/api/v1/admin/accounts/"+a.UpstreamID+"/schedulable", kind, secret, "dispatch.scheduling.write", payload, true)
+			body, check := s.upstream.request(ctx, http.MethodPost, c.BaseURL, "/api/v1/admin/accounts/"+a.UpstreamID+"/schedulable", kind, secret, "dispatch.scheduling.write", payload, true, "")
 			written, valid := inspectDispatchNative(body, a, secret)
 			p.State, p.Reason = "needs_review", "WRITE_RESULT_UNKNOWN"
 			if check.State == "available" && valid && written.schedulable == target && written.updatedAt.After(native.updatedAt) {

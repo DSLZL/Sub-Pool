@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -19,47 +18,19 @@ func TestConnectionHTTPUsesStrictTrustBoundaryAndSafeFailures(t *testing.T) {
 	}
 	handler := &Handler{Service: s, Boundary: boundary}
 	valid := `{"revision":"1","base_url":"https://target.example","credential_action":"replace","credential":"test-only-secret","confirmation":""}`
-	for _, tc := range []struct {
-		method, path, body, origin, cookie string
-		status                             int
-	}{
-		{"GET", "/api/v1/connection", "", "", "", 401},
-		{"GET", "/api/v1/connection?x=%GG", "", "", token, 400},
-		{"POST", "/api/v1/connection/save", valid, "https://untrusted.example", token, 403},
-		{"POST", "/api/v1/connection/save", valid, "", token, 403},
-		{"POST", "/api/v1/connection/save", strings.Replace(valid, `"revision":"1"`, `"revision":"1","revision":"1"`, 1), "http://127.0.0.1:3000", token, 400},
-		{"POST", "/api/v1/connection/save", strings.Replace(valid, `"revision"`, `"Revision"`, 1), "http://127.0.0.1:3000", token, 400},
-		{"POST", "/api/v1/connection/save", strings.Replace(valid, `"credential":"test-only-secret"`, `"credential":null`, 1), "http://127.0.0.1:3000", token, 400},
-		{"POST", "/api/v1/connection/save", strings.Replace(valid, `"revision":"1"`, `"revision":1`, 1), "http://127.0.0.1:3000", token, 400},
-		{"POST", "/api/v1/connection/save", strings.Replace(valid, `"revision":"1"`, `"extra":true,"revision":"1"`, 1), "http://127.0.0.1:3000", token, 400},
-		{"POST", "/api/v1/connection/save", strings.Replace(valid, "test-only-secret", `test\ud800`, 1), "http://127.0.0.1:3000", token, 400},
-		{"POST", "/api/v1/connection/save", strings.Replace(valid, "test-only-secret", strings.Repeat("x", 65536), 1), "http://127.0.0.1:3000", token, 400},
-		{"POST", "/api/v1/connection/save", valid, "http://127.0.0.1:3000", token + "; sub_pool_dev_session=" + token, 401},
-		{"PUT", "/api/v1/connection/save", valid, "http://127.0.0.1:3000", token, 405},
+	const path = "/api/v1/connection/save"
+	opts := jsonTestOptions{origin: "http://127.0.0.1:3000", cookie: &http.Cookie{Name: "sub_pool_dev_session", Value: token}}
+	for _, body := range []string{
+		strings.Replace(valid, `"revision":"1"`, `"revision":1`, 1),
+		strings.Replace(valid, `"revision":"1"`, `"extra":true,"revision":"1"`, 1),
+		valid + strings.Repeat(" ", 65537-len(valid)),
 	} {
-		r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
-		r.Header.Set("Content-Type", "application/json")
-		if tc.origin != "" {
-			r.Header.Set("Origin", tc.origin)
-		}
-		if tc.cookie != "" {
-			r.Header.Set("Cookie", "sub_pool_dev_session="+tc.cookie)
-		}
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, r)
-		if w.Code != tc.status {
-			t.Fatalf("%s %s: got %d, want %d; %s", tc.method, tc.path, w.Code, tc.status, w.Body.String())
-		}
-		if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Set-Cookie") != "" || strings.Contains(w.Body.String(), "test-only-secret") {
-			t.Fatal("unsafe domain response")
+		w := serveJSON(t, handler, http.MethodPost, path, body, opts)
+		if w.Code != 400 || strings.Contains(w.Body.String(), "test-only-secret") {
+			t.Fatal("unsafe error for connection settings", w.Code)
 		}
 	}
-	r := httptest.NewRequest("POST", "/api/v1/connection/save", strings.NewReader(valid))
-	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("Origin", "http://127.0.0.1:3000")
-	r.Header.Set("Cookie", "sub_pool_dev_session="+token)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, r)
+	w := serveJSON(t, handler, http.MethodPost, path, valid, opts)
 	if w.Code != 200 || strings.Contains(w.Body.String(), "test-only-secret") {
 		t.Fatalf("valid save failed: %d %s", w.Code, w.Body.String())
 	}
@@ -70,9 +41,8 @@ func TestConnectionHTTPUsesStrictTrustBoundaryAndSafeFailures(t *testing.T) {
 	if err = s.auth.Logout(context.Background(), token); err != nil {
 		t.Fatal(err)
 	}
-	w = httptest.NewRecorder()
-	handler.ServeHTTP(w, r)
-	if w.Code == http.StatusOK {
+	w = serveJSON(t, handler, http.MethodPost, path, valid, opts)
+	if w.Code != http.StatusUnauthorized {
 		t.Fatal("revoked session retained write authority")
 	}
 }

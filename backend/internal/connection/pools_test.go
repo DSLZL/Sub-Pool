@@ -42,11 +42,11 @@ func TestPoolSharePercentAndNestedBoundary(t *testing.T) {
 		`[{"id":"x","revision":null}]`,
 		`[null]`, `null`, `{}`,
 	} {
-		if validatePoolMemberJSON(map[string]json.RawMessage{"accounts": json.RawMessage(raw)}) == nil {
+		if validatePoolMemberJSON(json.RawMessage(raw), nil) == nil {
 			t.Fatalf("ambiguous nested member accepted: %s", raw)
 		}
 	}
-	if validatePoolMemberJSON(map[string]json.RawMessage{"participants": json.RawMessage(`[]`)}) != nil {
+	if validatePoolMemberJSON(nil, json.RawMessage(`[]`)) != nil {
 		t.Fatal("explicit empty membership was lost")
 	}
 }

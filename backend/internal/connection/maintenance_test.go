@@ -305,6 +305,13 @@ func TestMaintenanceQueuedAuthorityAndInterruptedRecoveryDoNotReplay(t *testing.
 			} else if p.State != "failed" || p.ResultID != nil {
 				t.Fatal("unqualified/crashed queued work was applied", p)
 			}
+			if condition == "demoted" {
+				var failures int
+				err = conn.QueryRow(ctx, `SELECT count(*) FROM management_events WHERE target_type='maintenance' AND target_id=$1 AND action='maintenance.apply' AND outcome='failed'`, p.ID).Scan(&failures)
+				if err != nil || p.Reason != "ACTOR_UNAVAILABLE" || failures != 1 {
+					t.Fatalf("authority loss receipt: reason=%s events=%d err=%v", p.Reason, failures, err)
+				}
+			}
 			processed, err := s.processMaintenance(ctx, conn)
 			if err != nil || processed {
 				t.Fatal("terminal job was automatically replayed", processed, err)

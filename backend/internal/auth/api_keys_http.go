@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"slices"
 	"strings"
@@ -162,36 +161,46 @@ func (h *Handler) serveAPIKeys(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/api-keys/rotate", "/api/v1/api-keys/revoke":
 		names = []string{"id", "revision"}
 	default:
-		h.HandleJSON(w, r, r.Method, nil, func(context.Context, string, map[string]json.RawMessage) (any, error) { return nil, ErrNotFound })
+		h.HandleJSON(w, r, r.Method, JSONOptions{}, func(context.Context, string, JSONInput) (any, error) { return nil, ErrNotFound })
 		return
 	}
-	h.HandleJSON(w, r, method, names, func(ctx context.Context, token string, fields map[string]json.RawMessage) (any, error) {
+	h.HandleJSON(w, r, method, JSONOptions{Required: names}, func(ctx context.Context, token string, fields JSONInput) (any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
-		var input struct {
-			ID       string `json:"id"`
-			Revision string `json:"revision"`
-			Name     string `json:"name"`
-			Mode     string `json:"mode"`
-			After    string `json:"after"`
-			Limit    int    `json:"limit"`
-		}
-		body, err := json.Marshal(fields)
-		if err != nil || method == http.MethodPost && json.Unmarshal(body, &input) != nil {
-			return nil, ErrInput
-		}
 		switch r.URL.Path {
 		case "/api/v1/api-keys/access":
 			return h.service.CurrentAccess(ctx, token)
 		case "/api/v1/api-keys/catalog":
 			return h.service.APIKeyCatalog(ctx, token)
 		case "/api/v1/api-keys/list":
+			input, err := Decode[struct {
+				After string `json:"after"`
+				Limit int    `json:"limit"`
+			}](fields)
+			if err != nil {
+				return nil, err
+			}
 			return h.service.ListAPIKeys(ctx, token, input.After, input.Limit)
 		case "/api/v1/api-keys/create":
+			input, err := Decode[struct {
+				Name string `json:"name"`
+				Mode string `json:"mode"`
+			}](fields)
+			if err != nil {
+				return nil, err
+			}
 			return h.service.IssueAPIKey(ctx, token, input.Name, input.Mode)
-		case "/api/v1/api-keys/rotate":
-			return h.service.RotateAPIKey(ctx, token, input.ID, input.Revision)
 		default:
+			input, err := Decode[struct {
+				ID       string `json:"id"`
+				Revision string `json:"revision"`
+			}](fields)
+			if err != nil {
+				return nil, err
+			}
+			if r.URL.Path == "/api/v1/api-keys/rotate" {
+				return h.service.RotateAPIKey(ctx, token, input.ID, input.Revision)
+			}
 			return h.service.RevokeAPIKey(ctx, token, input.ID, input.Revision)
 		}
 	})

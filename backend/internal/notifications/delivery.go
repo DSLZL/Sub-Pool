@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"strconv"
 	"time"
+
+	"sub-pool/backend/internal/auth"
 )
 
 type delivery struct {
@@ -61,7 +63,7 @@ func (s *Service) send(ctx context.Context, c storedConfig, secret string, n sto
 	if e != nil || len(data) > 64<<10 {
 		return delivery{state: "unknown", reason: "REMOTE_PROTOCOL_UNKNOWN"}
 	}
-	fields, e := objectFields(data, "id")
+	fields, e := auth.ObjectFields(data, []string{"id"}, nil, false)
 	var id string
 	if e != nil || json.Unmarshal(fields["id"], &id) != nil || !providerID.MatchString(id) {
 		return delivery{state: "unknown", reason: "REMOTE_PROTOCOL_UNKNOWN"}

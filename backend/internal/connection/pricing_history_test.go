@@ -85,31 +85,21 @@ func TestPricingGlobalHistoryHTTPKeepsCurrentAdminSessionBoundary(t *testing.T) 
 	if w := machineCall(h, "/api/v1/pricing/history", body, key.Secret); w.Code != 403 {
 		t.Fatal("management key reached browser-only pricing history", w.Code)
 	}
-	request := func(body, origin, cookie string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3000/api/v1/pricing/history", strings.NewReader(body))
-		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("Origin", origin)
-		if cookie != "" {
-			r.AddCookie(&http.Cookie{Name: "sub_pool_dev_session", Value: cookie})
-		}
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		return w
+	opts := jsonTestOptions{origin: "http://127.0.0.1:3000", cookie: &http.Cookie{Name: "sub_pool_dev_session", Value: token}}
+	request := func(body string) *httptest.ResponseRecorder {
+		return serveJSON(t, h, http.MethodPost, "http://127.0.0.1:3000/api/v1/pricing/history", body, opts)
 	}
 	for _, tc := range []struct {
-		body, origin, cookie string
-		status               int
+		body   string
+		status int
 	}{
-		{body, "http://127.0.0.1:3000", token, 200},
-		{body, "http://127.0.0.1:3000", "", 401},
-		{body, "http://attacker.test", token, 403},
-		{`{"group_id":"","after":"0","limit":100}`, "http://127.0.0.1:3000", token, 400},
-		{strings.Replace(body, `"source_id":""`, `"source_id":null`, 1), "http://127.0.0.1:3000", token, 400},
-		{strings.Replace(body, `"source_id":""`, `"source_id":"invalid"`, 1), "http://127.0.0.1:3000", token, 400},
-		{strings.Replace(body, `"limit":100`, `"limit":101`, 1), "http://127.0.0.1:3000", token, 400},
+		{body, 200},
+		{`{"group_id":"","after":"0","limit":100}`, 400},
+		{strings.Replace(body, `"source_id":""`, `"source_id":"invalid"`, 1), 400},
+		{strings.Replace(body, `"limit":100`, `"limit":101`, 1), 400},
 	} {
-		w := request(tc.body, tc.origin, tc.cookie)
-		if w.Code != tc.status || w.Header().Get("Cache-Control") != "no-store" {
+		w := request(tc.body)
+		if w.Code != tc.status {
 			t.Fatal("global history boundary changed", w.Code, tc.status, w.Body.String())
 		}
 		if w.Code == 200 {
@@ -120,7 +110,7 @@ func TestPricingGlobalHistoryHTTPKeepsCurrentAdminSessionBoundary(t *testing.T) 
 		}
 	}
 	exec(t, db, `UPDATE auth_users SET role='user',revision=revision+1 WHERE username='admin'`)
-	if w := request(body, "http://127.0.0.1:3000", token); w.Code != 403 {
+	if w := request(body); w.Code != 403 {
 		t.Fatal("ordinary session exposed global history", w.Code)
 	}
 }

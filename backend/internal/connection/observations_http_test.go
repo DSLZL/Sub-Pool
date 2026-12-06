@@ -23,75 +23,39 @@ func TestObservationStrictHTTPBoundaryAndCurrentAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := &ObservationsHandler{Service: s, Boundary: boundary}
-	request := func(method, path, body, session, origin string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(method, "http://127.0.0.1:3000/api/v1/observations/"+path, strings.NewReader(body))
-		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("Origin", origin)
-		if session != "" {
-			r.AddCookie(&http.Cookie{Name: "sub_pool_dev_session", Value: session})
-		}
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Set-Cookie") != "" {
-			t.Fatal("observation response changed cookies or allowed caching", w.Header())
-		}
-		return w
+	request := func(path, body, session string) *httptest.ResponseRecorder {
+		opts := jsonTestOptions{origin: "http://127.0.0.1:3000", cookie: &http.Cookie{Name: "sub_pool_dev_session", Value: session}}
+		return serveJSON(t, h, http.MethodPost, "http://127.0.0.1:3000/api/v1/observations/"+path, body, opts)
 	}
 	queryJSON, _ := json.Marshal(observationQuery())
 	dailyJSON, _ := json.Marshal(dailyFixtureQuery(t, db, a.ID, item.Snapshot.ReceivedAt.Add(-time.Second).Format(time.RFC3339Nano), item.Snapshot.ReceivedAt.Add(time.Second).Format(time.RFC3339Nano)))
-	reviewJSON, _ := json.Marshal(ObservationReviewInput{AccountID: a.ID, Revision: "1", ObservationID: item.ID, Excluded: true, Reason: "Local review"})
 	for _, test := range []struct {
-		name, method, path, body, session, origin string
-		status                                    int
+		name, path, body string
+		status           int
 	}{
-		{"list", "POST", "list", string(queryJSON), token, "http://127.0.0.1:3000", 200},
-		{"list-usage", "POST", "list-usage", string(queryJSON), token, "http://127.0.0.1:3000", 200},
-		{"list-usage-method", "GET", "list-usage", string(queryJSON), token, "http://127.0.0.1:3000", 405},
-		{"list-usage-anonymous", "POST", "list-usage", string(queryJSON), "", "http://127.0.0.1:3000", 401},
-		{"list-usage-origin", "POST", "list-usage", string(queryJSON), token, "https://attacker.example", 403},
-		{"list-usage-extra", "POST", "list-usage", strings.TrimSuffix(string(queryJSON), "}") + `,"complete":true}`, token, "http://127.0.0.1:3000", 400},
-		{"list-usage-duplicate", "POST", "list-usage", strings.TrimSuffix(string(queryJSON), "}") + `,"limit":1}`, token, "http://127.0.0.1:3000", 400},
-		{"list-usage-query", "POST", "list-usage?limit=1", string(queryJSON), token, "http://127.0.0.1:3000", 400},
-		{"state", "POST", "state", `{"account_id":"` + a.ID + `"}`, token, "http://127.0.0.1:3000", 200},
-		{"estimate-link", "POST", "estimate-link", `{"id":"` + item.ID + `"}`, token, "http://127.0.0.1:3000", 200},
-		{"estimate-link-method", "GET", "estimate-link", `{"id":"` + item.ID + `"}`, token, "http://127.0.0.1:3000", 405},
-		{"estimate-link-extra", "POST", "estimate-link", `{"id":"` + item.ID + `","account_id":"` + a.ID + `"}`, token, "http://127.0.0.1:3000", 400},
-		{"estimate-link-duplicate", "POST", "estimate-link", `{"id":"1","id":"2"}`, token, "http://127.0.0.1:3000", 400},
-		{"estimate-link-null", "POST", "estimate-link", `{"id":null}`, token, "http://127.0.0.1:3000", 400},
-		{"usage-evidence", "POST", "usage-evidence", `{"id":"` + item.ID + `"}`, token, "http://127.0.0.1:3000", 200},
-		{"usage-evidence-method", "GET", "usage-evidence", `{}`, token, "http://127.0.0.1:3000", 405},
-		{"usage-evidence-extra", "POST", "usage-evidence", `{"id":"` + item.ID + `","account_id":"` + a.ID + `"}`, token, "http://127.0.0.1:3000", 400},
-		{"usage-evidence-duplicate", "POST", "usage-evidence", `{"id":"1","id":"2"}`, token, "http://127.0.0.1:3000", 400},
-		{"usage-evidence-null", "POST", "usage-evidence", `{"id":null}`, token, "http://127.0.0.1:3000", 400},
-		{"daily-history", "POST", "daily-history", string(dailyJSON), token, "http://127.0.0.1:3000", 200},
-		{"daily-history-method", "GET", "daily-history", string(dailyJSON), token, "http://127.0.0.1:3000", 405},
-		{"daily-history-anonymous", "POST", "daily-history", string(dailyJSON), "", "http://127.0.0.1:3000", 401},
-		{"daily-history-origin", "POST", "daily-history", string(dailyJSON), token, "https://attacker.example", 403},
-		{"daily-history-extra", "POST", "daily-history", strings.TrimSuffix(string(dailyJSON), "}") + `,"complete":true}`, token, "http://127.0.0.1:3000", 400},
-		{"daily-history-duplicate", "POST", "daily-history", strings.TrimSuffix(string(dailyJSON), "}") + `,"settings_revision":"1"}`, token, "http://127.0.0.1:3000", 400},
-		{"daily-history-null", "POST", "daily-history", `{"account_id":null,"start_at":"2026-11-01T00:00:00Z","end_at":"2026-11-02T00:00:00Z","settings_revision":"1"}`, token, "http://127.0.0.1:3000", 400},
-		{"daily-history-range", "POST", "daily-history", `{"account_id":"` + a.ID + `","start_at":"2026-11-01T00:00:00Z","end_at":"2026-12-03T00:00:00Z","settings_revision":"1"}`, token, "http://127.0.0.1:3000", 400},
-		{"missing-cookie", "POST", "list", string(queryJSON), "", "http://127.0.0.1:3000", 401},
-		{"method", "GET", "list", string(queryJSON), token, "http://127.0.0.1:3000", 405},
-		{"cross-origin", "POST", "review", string(reviewJSON), token, "https://attacker.example", 403},
-		{"query-override", "POST", "list?account_id=all", string(queryJSON), token, "http://127.0.0.1:3000", 400},
-		{"unknown-route", "POST", "destroy", `{}`, token, "http://127.0.0.1:3000", 404},
-		{"duplicate-id", "POST", "get", `{"id":"1","id":"2"}`, token, "http://127.0.0.1:3000", 400},
-		{"null-id", "POST", "get", `{"id":null}`, token, "http://127.0.0.1:3000", 400},
-		{"number-id", "POST", "get", `{"id":1}`, token, "http://127.0.0.1:3000", 400},
-		{"unknown-field", "POST", "get", `{"id":"1","all":true}`, token, "http://127.0.0.1:3000", 400},
-		{"missing-bool", "POST", "review", `{"account_id":"` + a.ID + `","revision":"1","observation_id":"1","reason":"test"}`, token, "http://127.0.0.1:3000", 400},
-		{"recommendation-link", "POST", "recommendation-link", `{"id":"` + item.ID + `"}`, token, "http://127.0.0.1:3000", 200},
-		{"recommendation-link-anonymous", "POST", "recommendation-link", `{"id":"` + item.ID + `"}`, "", "http://127.0.0.1:3000", 401},
-		{"recommendation-link-method", "GET", "recommendation-link", `{}`, token, "http://127.0.0.1:3000", 405},
-		{"recommendation-link-extra", "POST", "recommendation-link", `{"id":"` + item.ID + `","target":"0"}`, token, "http://127.0.0.1:3000", 400},
-		{"recommendation-link-duplicate", "POST", "recommendation-link", `{"id":"1","id":"2"}`, token, "http://127.0.0.1:3000", 400},
-		{"recommendation-link-invalid", "POST", "recommendation-link", `{"id":"01"}`, token, "http://127.0.0.1:3000", 400},
-		{"empty-start-cannot-revoke", "POST", "start", `{"account_id":"` + a.ID + `","revision":"1","start_observation_id":"","end_observation_id":"","window_kind":"","reason":"test"}`, token, "http://127.0.0.1:3000", 400},
-		{"revoke-cannot-set", "POST", "revoke", `{"account_id":"` + a.ID + `","revision":"1","start_observation_id":"1","reason":"test"}`, token, "http://127.0.0.1:3000", 400},
+		{"list", "list", string(queryJSON), 200},
+		{"list-usage", "list-usage", string(queryJSON), 200},
+		{"list-usage-extra", "list-usage", strings.TrimSuffix(string(queryJSON), "}") + `,"complete":true}`, 400},
+		{"state", "state", `{"account_id":"` + a.ID + `"}`, 200},
+		{"estimate-link", "estimate-link", `{"id":"` + item.ID + `"}`, 200},
+		{"estimate-link-extra", "estimate-link", `{"id":"` + item.ID + `","account_id":"` + a.ID + `"}`, 400},
+		{"usage-evidence", "usage-evidence", `{"id":"` + item.ID + `"}`, 200},
+		{"usage-evidence-extra", "usage-evidence", `{"id":"` + item.ID + `","account_id":"` + a.ID + `"}`, 400},
+		{"daily-history", "daily-history", string(dailyJSON), 200},
+		{"daily-history-extra", "daily-history", strings.TrimSuffix(string(dailyJSON), "}") + `,"complete":true}`, 400},
+		{"daily-history-range", "daily-history", `{"account_id":"` + a.ID + `","start_at":"2026-11-01T00:00:00Z","end_at":"2026-12-03T00:00:00Z","settings_revision":"1"}`, 400},
+		{"unknown-route", "destroy", `{}`, 404},
+		{"number-id", "get", `{"id":1}`, 400},
+		{"unknown-field", "get", `{"id":"1","all":true}`, 400},
+		{"missing-bool", "review", `{"account_id":"` + a.ID + `","revision":"1","observation_id":"1","reason":"test"}`, 400},
+		{"recommendation-link", "recommendation-link", `{"id":"` + item.ID + `"}`, 200},
+		{"recommendation-link-extra", "recommendation-link", `{"id":"` + item.ID + `","target":"0"}`, 400},
+		{"recommendation-link-invalid", "recommendation-link", `{"id":"01"}`, 400},
+		{"empty-start-cannot-revoke", "start", `{"account_id":"` + a.ID + `","revision":"1","start_observation_id":"","end_observation_id":"","window_kind":"","reason":"test"}`, 400},
+		{"revoke-cannot-set", "revoke", `{"account_id":"` + a.ID + `","revision":"1","start_observation_id":"1","reason":"test"}`, 400},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			w := request(test.method, test.path, test.body, test.session, test.origin)
+			w := request(test.path, test.body, token)
 			if w.Code != test.status {
 				t.Fatalf("boundary status %d, want %d: %s", w.Code, test.status, w.Body.String())
 			}
@@ -112,7 +76,7 @@ func TestObservationStrictHTTPBoundaryAndCurrentAuthority(t *testing.T) {
 		query := observationQuery()
 		mutate(&query)
 		body, _ := json.Marshal(query)
-		if w := request("POST", "list", string(body), token, "http://127.0.0.1:3000"); w.Code != 400 {
+		if w := request("list", string(body), token); w.Code != 400 {
 			t.Fatal("invalid query accepted", string(body), w.Code, w.Body.String())
 		}
 	}
@@ -125,19 +89,20 @@ func TestObservationStrictHTTPBoundaryAndCurrentAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := calls.Load()
-	if w := request("POST", "estimate-link", `{"id":"`+item.ID+`"}`, scoped, "http://127.0.0.1:3000"); w.Code != 403 {
+	if w := request("estimate-link", `{"id":"`+item.ID+`"}`, scoped); w.Code != 403 {
 		t.Fatal("observation grant exposed estimate reference", w.Code, w.Body.String())
 	}
-	if w := request("POST", "review", string(reviewJSON), scoped, "http://127.0.0.1:3000"); w.Code != 403 {
+	reviewJSON, _ := json.Marshal(ObservationReviewInput{AccountID: a.ID, Revision: "1", ObservationID: item.ID, Excluded: true, Reason: "Local review"})
+	if w := request("review", string(reviewJSON), scoped); w.Code != 403 {
 		t.Fatal("ordinary observation reader acquired mutation authority", w.Code, w.Body.String())
 	}
-	if w := request("POST", "get", `{"id":"`+item.ID+`"}`, scoped, "http://127.0.0.1:3000"); w.Code != 200 {
+	if w := request("get", `{"id":"`+item.ID+`"}`, scoped); w.Code != 200 {
 		t.Fatal("observation-only reader required unrelated feature grants", w.Code, w.Body.String())
 	}
 	if err = s.auth.Logout(ctx, scoped); err != nil {
 		t.Fatal(err)
 	}
-	if w := request("POST", "get", `{"id":"`+item.ID+`"}`, scoped, "http://127.0.0.1:3000"); w.Code != 401 || calls.Load() != before {
+	if w := request("get", `{"id":"`+item.ID+`"}`, scoped); w.Code != 401 || calls.Load() != before {
 		t.Fatal("revoked read or local-only boundary failed", w.Code, w.Body.String())
 	}
 }

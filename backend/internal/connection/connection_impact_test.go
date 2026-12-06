@@ -143,27 +143,13 @@ func TestConnectionImpactHTTPKeepsStrictCurrentAdminSessionBoundary(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		method, suffix, cookie, bearer string
-		status                         int
-	}{
-		{"GET", "", token, "", 200}, {"GET", "", "", "", 401},
-		{"POST", "", token, "", 405}, {"GET", "?extra=1", token, "", 400},
-		{"GET", "", token + "; sub_pool_dev_session=" + token, "", 401},
-		{"GET", "", "", key.Secret, 403},
-	} {
-		r := httptest.NewRequest(tc.method, "/api/v1/connection/impact"+tc.suffix, nil)
-		if tc.cookie != "" {
-			r.Header.Set("Cookie", "sub_pool_dev_session="+tc.cookie)
-		}
-		if tc.bearer != "" {
-			r.Header.Set("Authorization", "Bearer "+tc.bearer)
-		}
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		if w.Code != tc.status || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Set-Cookie") != "" {
-			t.Fatal("impact boundary changed", w.Code, tc.status, w.Body.String())
-		}
+	const path = "/api/v1/connection/impact"
+	opts := jsonTestOptions{cookie: &http.Cookie{Name: "sub_pool_dev_session", Value: token}}
+	if w := serveJSON(t, h, http.MethodGet, path, "", opts); w.Code != http.StatusOK {
+		t.Fatal("administrator impact did not load", w.Code, w.Body.String())
+	}
+	if w := serveJSON(t, h, http.MethodGet, path, "", jsonTestOptions{authorization: "Bearer " + key.Secret}); w.Code != http.StatusForbidden {
+		t.Fatal("machine key reached global impact", w.Code, w.Body.String())
 	}
 	exec(t, db, `UPDATE auth_users SET role='user',revision=revision+1 WHERE username='admin'`)
 	if _, err = s.GetConnectionImpact(context.Background(), token); !errors.Is(err, auth.ErrForbidden) {

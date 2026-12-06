@@ -1,17 +1,13 @@
 package auth
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
-	"mime"
 	"net/http"
 	"net/netip"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -141,68 +137,13 @@ func validJSONUnicode(body []byte) bool {
 	return true
 }
 
-func readFields(w http.ResponseWriter, r *http.Request, limit int64, names ...string) (map[string]json.RawMessage, error) {
-	return readFieldsWithOptional(w, r, limit, names, nil)
-}
-
-func readFieldsWithOptional(w http.ResponseWriter, r *http.Request, limit int64, required, optional []string) (map[string]json.RawMessage, error) {
-	if len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Content-Encoding") != "" {
-		return nil, ErrInput
-	}
-	media, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || media != "application/json" || len(params) > 1 || len(params) == 1 && !strings.EqualFold(params["charset"], "utf-8") {
-		return nil, ErrInput
-	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
-	if err != nil || !validJSONUnicode(body) {
-		return nil, ErrInput
-	}
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	token, err := decoder.Token()
-	if err != nil || token != json.Delim('{') {
-		return nil, ErrInput
-	}
-	values := make(map[string]json.RawMessage, len(required)+len(optional))
-	for decoder.More() {
-		key, err := decoder.Token()
-		if err != nil {
-			return nil, ErrInput
-		}
-		name, ok := key.(string)
-		if !ok {
-			return nil, ErrInput
-		}
-		if _, duplicate := values[name]; duplicate || !slices.Contains(required, name) && !slices.Contains(optional, name) {
-			return nil, ErrInput
-		}
-		var value json.RawMessage
-		if err := decoder.Decode(&value); err != nil || bytes.Equal(value, []byte("null")) {
-			return nil, ErrInput
-		}
-		values[name] = value
-	}
-	token, err = decoder.Token()
-	if err != nil || token != json.Delim('}') {
-		return nil, ErrInput
-	}
-	for _, name := range required {
-		if _, ok := values[name]; !ok {
-			return nil, ErrInput
-		}
-	}
-	if _, err = decoder.Token(); err != io.EOF {
-		return nil, ErrInput
-	}
-	return values, nil
-}
-
 func readInput(w http.ResponseWriter, r *http.Request, names ...string) (map[string]string, error) {
-	fields, err := readFields(w, r, 4096, names...)
+	input, err := readJSON(w, r, JSONOptions{Required: names, Limit: 4096})
 	if err != nil {
 		return nil, err
 	}
-	values := make(map[string]string, len(fields))
-	for key, raw := range fields {
+	values := make(map[string]string, len(input.fields))
+	for key, raw := range input.fields {
 		var value string
 		if err := json.Unmarshal(raw, &value); err != nil {
 			return nil, ErrInput

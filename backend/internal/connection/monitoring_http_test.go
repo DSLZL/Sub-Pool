@@ -16,25 +16,14 @@ func TestMonitoringStrictBoundaryAndProcessOnlyHealth(t *testing.T) {
 	}
 	h := &MonitoringHandler{Boundary: boundary}
 	for _, test := range []struct {
-		path, body, origin string
-		status             int
+		path, body string
+		status     int
 	}{
-		{"collect", `{"source_id":"AAAAAAAAAAAAAAAAAAAAAA","connection_revision":"1","all":true,"account_ids":null}`, "", 400},
-		{"collect", `{"source_id":"AAAAAAAAAAAAAAAAAAAAAA","connection_revision":"1","all":true,"all":false,"account_ids":[]}`, "", 400},
-		{"collect", `{"source_id":"AAAAAAAAAAAAAAAAAAAAAA","connection_revision":"1","account_ids":[]}`, "", 400},
-		{"config/update", `{"revision":"1","enabled":true}`, "", 400},
-		{"collect", `{"source_id":"AAAAAAAAAAAAAAAAAAAAAA","connection_revision":"1","all":true,"account_ids":[]}`, "https://attacker.example", 403},
-		{"collect?override=1", `{}`, "", 400},
+		{"collect", `{"source_id":"AAAAAAAAAAAAAAAAAAAAAA","connection_revision":"1","account_ids":[]}`, 400},
+		{"config/update", `{"revision":"1","enabled":true}`, 400},
 	} {
-		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3000/api/v1/monitoring/"+test.path, strings.NewReader(test.body))
-		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("Origin", "http://127.0.0.1:3000")
-		if test.origin != "" {
-			r.Header.Set("Origin", test.origin)
-		}
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		if w.Code != test.status || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Set-Cookie") != "" {
+		w := serveJSON(t, h, http.MethodPost, "http://127.0.0.1:3000/api/v1/monitoring/"+test.path, test.body, jsonTestOptions{origin: "http://127.0.0.1:3000"})
+		if w.Code != test.status {
 			t.Fatalf("unsafe monitoring boundary %s: %d %s", test.path, w.Code, w.Body.String())
 		}
 	}

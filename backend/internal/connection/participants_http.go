@@ -2,7 +2,6 @@ package connection
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"time"
 
@@ -46,77 +45,93 @@ func (h *ParticipantsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			names = append(names, "start_at", "end_at")
 		}
 	default:
-		h.Boundary.HandleJSON(w, r, r.Method, nil, func(context.Context, string, map[string]json.RawMessage) (any, error) { return nil, auth.ErrNotFound })
+		h.Boundary.HandleJSON(w, r, r.Method, auth.JSONOptions{}, func(context.Context, string, auth.JSONInput) (any, error) { return nil, auth.ErrNotFound })
 		return
 	}
-	h.Boundary.HandleJSONOptional(w, r, http.MethodPost, names, optional, func(ctx context.Context, token string, fields map[string]json.RawMessage) (any, error) {
+	h.Boundary.HandleJSON(w, r, http.MethodPost, auth.JSONOptions{Required: names, Optional: optional}, func(ctx context.Context, token string, fields auth.JSONInput) (any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
-		var input struct {
-			ParticipantUpdate
-			After                string   `json:"after"`
-			Search               string   `json:"search"`
-			Limit                int      `json:"limit"`
-			Page                 int      `json:"page"`
-			Confirmation         string   `json:"confirmation"`
-			AccountID            string   `json:"account_id"`
-			AccountIDs           []string `json:"account_ids"`
-			Basis                string   `json:"basis"`
-			ParticipantBreakdown string   `json:"participant_breakdown"`
-			FallbackLatest       bool     `json:"fallback_latest"`
-			IncludePoolShares    bool     `json:"include_pool_shares"`
-			IncludeBindingOwners bool     `json:"include_binding_owners"`
-			CaptureIDs           []string `json:"capture_ids"`
-			ParticipantID        string   `json:"participant_id"`
-			Model                string   `json:"model"`
-			APIKeyID             string   `json:"api_key_id"`
-			Grain                string   `json:"grain"`
-			StartAt              string   `json:"start_at"`
-			EndAt                string   `json:"end_at"`
-		}
-		body, err := json.Marshal(fields)
-		if err != nil || json.Unmarshal(body, &input) != nil {
-			return nil, auth.ErrInput
-		}
 		switch r.URL.Path {
 		case "/api/v1/participants/candidates":
-			return h.Service.DiscoverUsers(ctx, token, DiscoverInput{SourceID: input.SourceID, Revision: input.Revision, Page: input.Page, Search: input.Search,
-				includeBindingOwners: input.IncludeBindingOwners})
+			in, err := auth.Decode[struct {
+				DiscoverInput
+				IncludeBindingOwners bool `json:"include_binding_owners"`
+			}](fields)
+			if err != nil {
+				return nil, err
+			}
+			in.DiscoverInput.includeBindingOwners = in.IncludeBindingOwners
+			return h.Service.DiscoverUsers(ctx, token, in.DiscoverInput)
 		case "/api/v1/participants/create", "/api/v1/participants/update":
-			if r.URL.Path == "/api/v1/participants/update" && (!managedID(input.ID) || !validRevision(input.Revision)) {
+			in, err := auth.Decode[ParticipantUpdate](fields)
+			if err != nil || r.URL.Path == "/api/v1/participants/update" && (!managedID(in.ID) || !validRevision(in.Revision)) {
 				return nil, auth.ErrInput
 			}
-			return h.Service.SaveParticipant(ctx, token, input.ParticipantUpdate)
+			return h.Service.SaveParticipant(ctx, token, in)
 		case "/api/v1/participants/list":
-			return h.Service.listParticipants(ctx, token, input.After, input.Search, input.Limit, input.IncludePoolShares)
+			in, err := auth.Decode[struct {
+				searchPageInput
+				IncludePoolShares bool `json:"include_pool_shares"`
+			}](fields)
+			if err != nil {
+				return nil, err
+			}
+			return h.Service.listParticipants(ctx, token, in.After, in.Search, in.Limit, in.IncludePoolShares)
 		case "/api/v1/participants/get":
-			return h.Service.GetParticipant(ctx, token, input.ID)
-		case "/api/v1/participants/delete":
-			err := h.Service.DeleteParticipant(ctx, token, input.ID, input.Revision, input.Confirmation)
+			in, err := auth.Decode[idInput](fields)
+			if err != nil {
+				return nil, err
+			}
+			return h.Service.GetParticipant(ctx, token, in.ID)
+		case "/api/v1/participants/delete", "/api/v1/participants/exit":
+			in, err := auth.Decode[struct {
+				idRevisionInput
+				Confirmation string `json:"confirmation"`
+			}](fields)
+			if err != nil {
+				return nil, err
+			}
+			if r.URL.Path == "/api/v1/participants/exit" {
+				return h.Service.ExitParticipant(ctx, token, in.ID, in.Revision, in.Confirmation)
+			}
+			err = h.Service.DeleteParticipant(ctx, token, in.ID, in.Revision, in.Confirmation)
 			return map[string]bool{"deleted": err == nil}, err
-		case "/api/v1/participants/exit":
-			return h.Service.ExitParticipant(ctx, token, input.ID, input.Revision, input.Confirmation)
-		case "/api/v1/participants/exit-result":
-			return h.Service.GetParticipantExit(ctx, token, input.ID, input.Revision)
-		case "/api/v1/participants/delete-result":
-			return h.Service.GetParticipantDeletion(ctx, token, input.ID, input.Revision)
+		case "/api/v1/participants/exit-result", "/api/v1/participants/delete-result":
+			in, err := auth.Decode[idRevisionInput](fields)
+			if err != nil {
+				return nil, err
+			}
+			if r.URL.Path == "/api/v1/participants/exit-result" {
+				return h.Service.GetParticipantExit(ctx, token, in.ID, in.Revision)
+			}
+			return h.Service.GetParticipantDeletion(ctx, token, in.ID, in.Revision)
 		case "/api/v1/participants/bindings":
-			return h.Service.ListParticipantBindings(ctx, token, input.ID, input.After, input.Limit)
+			in, err := auth.Decode[idPageInput](fields)
+			if err != nil {
+				return nil, err
+			}
+			return h.Service.ListParticipantBindings(ctx, token, in.ID, in.After, in.Limit)
 		case "/api/v1/participants/usage/captures":
-			return h.Service.ListAttributedCaptures(ctx, token, input.AccountID, input.After, input.Limit)
-		default:
-			if r.URL.Path != "/api/v1/participants/usage/view" && (input.StartAt == "" || input.EndAt == "") {
+			in, err := auth.Decode[accountPageInput](fields)
+			if err != nil {
+				return nil, err
+			}
+			return h.Service.ListAttributedCaptures(ctx, token, in.AccountID, in.After, in.Limit)
+		case "/api/v1/participants/usage/recorded":
+			in, err := auth.Decode[RecordedUsageQuery](fields)
+			if err != nil || in.StartAt == "" || in.EndAt == "" {
 				return nil, auth.ErrInput
 			}
-			query := AttributedUsageQuery{CaptureIDs: input.CaptureIDs, ParticipantID: input.ParticipantID, Model: input.Model, APIKeyID: input.APIKeyID, Grain: input.Grain, After: input.After, Limit: input.Limit, StartAt: input.StartAt, EndAt: input.EndAt}
-			if r.URL.Path == "/api/v1/participants/usage/recorded" {
-				return h.Service.GetRecordedUsage(ctx, token, RecordedUsageQuery{AttributedUsageQuery: query, AccountIDs: input.AccountIDs, Basis: input.Basis,
-					ParticipantBreakdown: input.ParticipantBreakdown, FallbackLatest: input.FallbackLatest})
+			return h.Service.GetRecordedUsage(ctx, token, in)
+		default:
+			in, err := auth.Decode[AttributedUsageQuery](fields)
+			if err != nil || r.URL.Path != "/api/v1/participants/usage/view" && (in.StartAt == "" || in.EndAt == "") {
+				return nil, auth.ErrInput
 			}
 			if r.URL.Path == "/api/v1/participants/usage/history" {
-				return h.Service.GetUsageHistory(ctx, token, query)
+				return h.Service.GetUsageHistory(ctx, token, in)
 			}
-			return h.Service.GetAttributedUsage(ctx, token, query)
+			return h.Service.GetAttributedUsage(ctx, token, in)
 		}
 	})
 }

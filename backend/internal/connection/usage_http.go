@@ -2,7 +2,6 @@ package connection
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"time"
 
@@ -24,42 +23,25 @@ func (h *UsageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/usage/captures/get":
 		names = []string{"id", "after", "limit", "model", "user_id", "api_key_id", "grain"}
 	default:
-		h.Boundary.HandleJSON(w, r, r.Method, nil, func(context.Context, string, map[string]json.RawMessage) (any, error) { return nil, auth.ErrNotFound })
+		h.Boundary.HandleJSON(w, r, r.Method, auth.JSONOptions{}, func(context.Context, string, auth.JSONInput) (any, error) { return nil, auth.ErrNotFound })
 		return
 	}
-	h.Boundary.HandleJSON(w, r, http.MethodPost, names, func(ctx context.Context, token string, fields map[string]json.RawMessage) (any, error) {
+	h.Boundary.HandleJSON(w, r, http.MethodPost, auth.JSONOptions{Required: names}, func(ctx context.Context, token string, fields auth.JSONInput) (any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
-		body, err := json.Marshal(fields)
-		if err != nil {
-			return nil, auth.ErrInput
-		}
 		switch r.URL.Path {
-		case "/api/v1/usage/days/queue", "/api/v1/usage/days/status":
-			var input UsageCaptureInput
-			if json.Unmarshal(body, &input) != nil {
-				return nil, auth.ErrInput
-			}
-			if r.URL.Path == "/api/v1/usage/days/queue" {
-				return h.Service.QueueUsageDays(ctx, token, input)
-			}
-			return h.Service.UsageDayStatus(ctx, token, input)
+		case "/api/v1/usage/days/queue":
+			return auth.DecodeJSON(h.Service.QueueUsageDays)(ctx, token, fields)
+		case "/api/v1/usage/days/status":
+			return auth.DecodeJSON(h.Service.UsageDayStatus)(ctx, token, fields)
 		case "/api/v1/usage/captures/list":
-			var input struct {
-				AccountID string `json:"account_id"`
-				After     string `json:"after"`
-				Limit     int    `json:"limit"`
+			in, err := auth.Decode[accountPageInput](fields)
+			if err != nil {
+				return nil, err
 			}
-			if json.Unmarshal(body, &input) != nil {
-				return nil, auth.ErrInput
-			}
-			return h.Service.ListUsageCaptures(ctx, token, input.AccountID, input.After, input.Limit)
+			return h.Service.ListUsageCaptures(ctx, token, in.AccountID, in.After, in.Limit)
 		default:
-			var input UsageQuery
-			if json.Unmarshal(body, &input) != nil {
-				return nil, auth.ErrInput
-			}
-			return h.Service.GetUsageCapture(ctx, token, input)
+			return auth.DecodeJSON(h.Service.GetUsageCapture)(ctx, token, fields)
 		}
 	})
 }

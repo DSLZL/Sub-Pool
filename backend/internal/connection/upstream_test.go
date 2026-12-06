@@ -355,7 +355,7 @@ func TestUpstreamEnvelopeRequiresUnambiguousCanonicalFields(t *testing.T) {
 					if method == http.MethodPut {
 						payload = []byte(`{}`)
 					}
-					body, check := newUpstreamClient(DefaultUpstreamReadTimeout, DefaultUpstreamConnectTimeout).request(context.Background(), method, server.URL, "/fixed", "api_key", "envelope-test-only", "test.envelope", payload, true)
+					body, check := newUpstreamClient(DefaultUpstreamReadTimeout, DefaultUpstreamConnectTimeout).request(context.Background(), method, server.URL, "/fixed", "api_key", "envelope-test-only", "test.envelope", payload, true, "")
 					if calls.Load() != 1 || check.HTTPStatus == nil || *check.HTTPStatus != http.StatusOK {
 						t.Fatal("ambiguous acknowledgement replayed or lost its actual HTTP status")
 					}

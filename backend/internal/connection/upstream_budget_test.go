@@ -152,7 +152,7 @@ func TestUpstreamBudgetSharesLimitsAndCooldownAcrossPools(t *testing.T) {
 			reused.Store(true)
 		}
 	}})
-	_, check := b.request(traceCtx, http.MethodGet, upstream.URL, "/disconnect", "", "", "budget.fixture", nil, false)
+	_, check := b.request(traceCtx, http.MethodGet, upstream.URL, "/disconnect", "", "", "budget.fixture", nil, false, "")
 	mu.Lock()
 	after := len(starts)
 	mu.Unlock()

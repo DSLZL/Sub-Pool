@@ -285,7 +285,7 @@ func TestUpstreamWritesStaySingleDispatch(t *testing.T) {
 					}
 				},
 			})
-			_, check := u.requestWithKey(ctx, tc.method, server.URL, "/write", "api_key", "fixture", "wallet.write", []byte(payload), true, tc.key)
+			_, check := u.request(ctx, tc.method, server.URL, "/write", "api_key", "fixture", "wallet.write", []byte(payload), true, tc.key)
 			if !reused.Load() || writes.Load() != 1 || check.Reason != tc.reason {
 				t.Fatalf("reused=%v writes=%d check=%+v", reused.Load(), writes.Load(), check)
 			}

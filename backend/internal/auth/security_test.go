@@ -115,7 +115,7 @@ func TestSecuritySourceRulesProtectTheAdministratorAndEverySharedBoundary(t *tes
 	}
 	var dispatched bool
 	domain := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h.HandleJSON(w, r, "POST", nil, func(context.Context, string, map[string]json.RawMessage) (any, error) {
+		h.HandleJSON(w, r, "POST", JSONOptions{}, func(context.Context, string, JSONInput) (any, error) {
 			dispatched = true
 			return struct{}{}, nil
 		})
@@ -126,11 +126,14 @@ func TestSecuritySourceRulesProtectTheAdministratorAndEverySharedBoundary(t *tes
 	if w := sourceRequest(h, "/api/v1/auth/login", `{"username":"admin","password":"OriginalPassword123"}`, "", "127.0.0.1", rule.IP); w.Code != 403 {
 		t.Fatal("blocked login was allowed")
 	}
+	if w := sourceRequest(h, "/api/v1/auth/login", `{"username":"","password":""}`, "", "127.0.0.1", rule.IP); w.Code != 403 || !strings.Contains(w.Body.String(), "SOURCE_BLOCKED") {
+		t.Fatal("blocked source was evaluated after credential validation")
+	}
 	if _, _, err := s.Login(context.Background(), "admin", testPassword, netip.MustParseAddr(rule.IP)); !errors.Is(err, ErrSourceBlocked) {
 		t.Fatal("direct login bypassed durable source rules")
 	}
 	var count int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM auth_events WHERE action='login' AND outcome='blocked' AND source_ip=$1`, rule.IP).Scan(&count); err != nil || count != 2 {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM auth_events WHERE action='login' AND outcome='blocked' AND source_ip=$1`, rule.IP).Scan(&count); err != nil || count != 3 {
 		t.Fatal("blocked login attempts were not recorded")
 	}
 	if _, err := s.UpdateSource(ctx, token, SourceUpdate{IP: rule.IP, Revision: "0", Blocked: false}); !errors.Is(err, ErrConflict) {

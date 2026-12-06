@@ -2,7 +2,6 @@ package connection
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"sub-pool/backend/internal/auth"
 	"time"
@@ -25,33 +24,35 @@ func (h *EstimatesHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/estimates/weekly-history":
 		names = []string{"account_id", "before"}
 	default:
-		h.Boundary.HandleJSON(w, r, r.Method, nil, func(context.Context, string, map[string]json.RawMessage) (any, error) { return nil, auth.ErrNotFound })
+		h.Boundary.HandleJSON(w, r, r.Method, auth.JSONOptions{}, func(context.Context, string, auth.JSONInput) (any, error) { return nil, auth.ErrNotFound })
 		return
 	}
-	h.Boundary.HandleJSON(w, r, http.MethodPost, names, func(ctx context.Context, token string, fields map[string]json.RawMessage) (any, error) {
+	h.Boundary.HandleJSON(w, r, http.MethodPost, auth.JSONOptions{Required: names}, func(ctx context.Context, token string, fields auth.JSONInput) (any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
-		var in struct {
-			AccountID   string `json:"account_id"`
-			After       string `json:"after"`
-			Limit       int    `json:"limit"`
-			WindowKind  string `json:"window_kind"`
-			PeriodEndAt string `json:"period_end_at"`
-			ID          string `json:"id"`
-			Before      string `json:"before"`
-		}
-		body, err := json.Marshal(fields)
-		if err != nil || json.Unmarshal(body, &in) != nil {
-			return nil, auth.ErrInput
-		}
 		switch r.URL.Path {
 		case "/api/v1/estimates/current":
+			in, err := auth.Decode[accountIDInput](fields)
+			if err != nil {
+				return nil, err
+			}
 			return h.Service.GetEstimateCurrent(ctx, token, in.AccountID)
 		case "/api/v1/estimates/record":
+			in, err := auth.Decode[idInput](fields)
+			if err != nil {
+				return nil, err
+			}
 			return h.Service.GetEstimateRecord(ctx, token, in.ID)
 		case "/api/v1/estimates/history":
-			return h.Service.ListEstimateHistory(ctx, token, EstimateHistoryInput{AccountID: in.AccountID, After: in.After, Limit: in.Limit, WindowKind: in.WindowKind, PeriodEndAt: in.PeriodEndAt})
+			return auth.DecodeJSON(h.Service.ListEstimateHistory)(ctx, token, fields)
 		default:
+			in, err := auth.Decode[struct {
+				accountIDInput
+				Before string `json:"before"`
+			}](fields)
+			if err != nil {
+				return nil, err
+			}
 			return h.Service.ListNativeWeeklyHistory(ctx, token, in.AccountID, in.Before)
 		}
 	})

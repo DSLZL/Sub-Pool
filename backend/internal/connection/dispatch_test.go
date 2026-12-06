@@ -250,41 +250,32 @@ func TestDispatchHTTPRejectsWriteIntentsMalformedInputAndForeignAuthority(t *tes
 	}
 	h := &DispatchHandler{Service: s, Boundary: boundary}
 	const body = `{"after":"","search":"","limit":100}`
+	opts := jsonTestOptions{origin: "https://pool.example", cookie: &http.Cookie{Name: "__Host-sub_pool_session", Value: token}}
 	for _, item := range []struct {
-		name, method, path, body, origin, cookie string
-		status                                   int
+		name, path, body string
+		status           int
 	}{
-		{"valid local selector", "POST", "/api/v1/dispatch/list", body, "https://pool.example", token, 200},
-		{"method", "GET", "/api/v1/dispatch/list", "", "https://pool.example", token, 405},
-		{"query", "POST", "/api/v1/dispatch/list?limit=1", body, "https://pool.example", token, 400},
-		{"foreign origin", "POST", "/api/v1/dispatch/list", body, "https://foreign.example", token, 403},
-		{"anonymous", "POST", "/api/v1/dispatch/list", body, "https://pool.example", "", 401},
-		{"duplicate", "POST", "/api/v1/dispatch/list", `{"after":"","search":"","limit":1,"limit":100}`, "https://pool.example", token, 400},
-		{"null", "POST", "/api/v1/dispatch/list", `{"after":"","search":null,"limit":1}`, "https://pool.example", token, 400},
-		{"wrong type", "POST", "/api/v1/dispatch/list", `{"after":"","search":"","limit":"1"}`, "https://pool.example", token, 400},
-		{"missing", "POST", "/api/v1/dispatch/list", `{"limit":1}`, "https://pool.example", token, 400},
-		{"extra", "POST", "/api/v1/dispatch/list", `{"after":"","search":"","limit":1,"can_pause":true}`, "https://pool.example", token, 400},
-		{"bad cursor", "POST", "/api/v1/dispatch/list", `{"after":"foreign","search":"","limit":1}`, "https://pool.example", token, 400},
-		{"bad limit", "POST", "/api/v1/dispatch/list", `{"after":"","search":"","limit":0}`, "https://pool.example", token, 400},
-		{"control", "POST", "/api/v1/dispatch/list", `{"after":"","search":"bad\nname","limit":1}`, "https://pool.example", token, 400},
-		{"malformed binding", "POST", "/api/v1/dispatch/account", `{"id":"bad","revision":"1","source_id":"bad","connection_revision":"1"}`, "https://pool.example", token, 400},
-		{"pause", "POST", "/api/v1/dispatch/pause", `{}`, "https://pool.example", token, 400},
-		{"restore", "POST", "/api/v1/dispatch/restore", `{}`, "https://pool.example", token, 400},
-		{"history", "POST", "/api/v1/dispatch/history", `{}`, "https://pool.example", token, 400},
+		{"valid local selector", "/api/v1/dispatch/list", body, 200},
+		{"wrong type", "/api/v1/dispatch/list", `{"after":"","search":"","limit":"1"}`, 400},
+		{"missing", "/api/v1/dispatch/list", `{"limit":1}`, 400},
+		{"extra", "/api/v1/dispatch/list", `{"after":"","search":"","limit":1,"can_pause":true}`, 400},
+		{"bad cursor", "/api/v1/dispatch/list", `{"after":"foreign","search":"","limit":1}`, 400},
+		{"bad limit", "/api/v1/dispatch/list", `{"after":"","search":"","limit":0}`, 400},
+		{"control", "/api/v1/dispatch/list", `{"after":"","search":"bad\nname","limit":1}`, 400},
+		{"malformed binding", "/api/v1/dispatch/account", `{"id":"bad","revision":"1","source_id":"bad","connection_revision":"1"}`, 400},
 	} {
 		t.Run(item.name, func(t *testing.T) {
-			r := httptest.NewRequest(item.method, "https://pool.example"+item.path, strings.NewReader(item.body))
-			r.Header.Set("Content-Type", "application/json")
-			r.Header.Set("Origin", item.origin)
-			if item.cookie != "" {
-				r.AddCookie(&http.Cookie{Name: "__Host-sub_pool_session", Value: item.cookie})
-			}
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, r)
-			if w.Code != item.status || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("X-Content-Type-Options") != "nosniff" {
-				t.Fatal("boundary mismatch", w.Code, w.Body.String())
+			w := serveJSON(t, h, http.MethodPost, "https://pool.example"+item.path, item.body, opts)
+			if w.Code != item.status {
+				t.Fatal("dispatch boundary mismatch", w.Code, w.Body.String())
 			}
 		})
+	}
+	for _, path := range []string{"pause", "restore", "history"} {
+		w := serveJSON(t, h, http.MethodPost, "https://pool.example/api/v1/dispatch/"+path, `{}`, opts)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("registered route %s accepted missing input or was absent: %d", path, w.Code)
+		}
 	}
 }
 

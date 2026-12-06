@@ -150,26 +150,8 @@ func (s *Service) unprotect(file string) (snapshot, error) {
 }
 
 func rowFields(body json.RawMessage, columns []string) bool {
-	d := json.NewDecoder(bytes.NewReader(body))
-	token, err := d.Token()
-	if err != nil || token != json.Delim('{') {
-		return false
-	}
-	seen := map[string]bool{}
-	for d.More() {
-		token, err = d.Token()
-		key, ok := token.(string)
-		if err != nil || !ok || seen[key] || !slices.Contains(columns, key) {
-			return false
-		}
-		seen[key] = true
-		var value json.RawMessage
-		if d.Decode(&value) != nil {
-			return false
-		}
-	}
-	token, err = d.Token()
-	return err == nil && token == json.Delim('}') && len(seen) == len(columns) && d.Decode(new(any)) == io.EOF
+	fields, err := auth.ObjectFields(body, columns, nil, true)
+	return err == nil && len(fields) == len(columns)
 }
 
 func capture(ctx context.Context, tx pgx.Tx, shape schema, includeSecrets bool) (snapshot, error) {

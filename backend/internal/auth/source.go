@@ -16,6 +16,8 @@ type RequestSource struct {
 	Kind   string  `json:"kind"`
 }
 
+const sourceBlockedSQL = `SELECT EXISTS(SELECT 1 FROM source_blocks WHERE ip=$1::inet AND ` + SourceBlockActive + `)`
+
 type sourceKey struct{}
 
 // ObservedSource exposes only the source already resolved by the trusted HTTP boundary.
@@ -116,7 +118,7 @@ func (h *Handler) prepareSource(r *http.Request) (*http.Request, error) {
 	}
 	if source.IP != nil {
 		var blocked bool
-		err := h.service.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM source_blocks WHERE ip=$1::inet AND `+SourceBlockActive+`)`, *source.IP).Scan(&blocked)
+		err := h.service.pool.QueryRow(ctx, sourceBlockedSQL, *source.IP).Scan(&blocked)
 		if err != nil {
 			return r, err
 		}

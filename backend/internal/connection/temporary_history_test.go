@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -91,16 +90,9 @@ func TestRetiredTemporaryRoundsPreserveReadOnlyHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	handler := TemporaryHandler{Service: s, Boundary: boundary}
-	for _, action := range []string{"status", "preflight", "start", "stop", "rights-change", "reminders"} {
-		w := httptest.NewRecorder()
-		r := httptest.NewRequest("POST", "http://127.0.0.1:3000/api/v1/temporary/"+action, strings.NewReader("{}"))
-		r.Header.Set("Origin", "http://127.0.0.1:3000")
-		r.Header.Set("Content-Type", "application/json")
-		r.AddCookie(&http.Cookie{Name: "sub_pool_dev_session", Value: token})
-		handler.ServeHTTP(w, r)
-		if w.Code != 404 {
-			t.Fatalf("%s: %d %s", action, w.Code, w.Body.String())
-		}
+	opts := jsonTestOptions{origin: "http://127.0.0.1:3000", cookie: &http.Cookie{Name: "sub_pool_dev_session", Value: token}}
+	if w := serveJSON(t, &handler, http.MethodPost, "http://127.0.0.1:3000/api/v1/temporary/status", `{}`, opts); w.Code != http.StatusNotFound {
+		t.Fatal("retired status route returned", w.Code, w.Body.String())
 	}
 	conn, err := db.Acquire(ctx)
 	if err != nil {

@@ -2,7 +2,6 @@ package connection
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"time"
 
@@ -27,33 +26,41 @@ func (h *WalletsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/wallets/refresh":
 		names = []string{"participant_id", "participant_revision", "binding_id", "connection_revision", "source_id", "latest_id"}
 	default:
-		h.Boundary.HandleJSON(w, r, r.Method, nil, func(context.Context, string, map[string]json.RawMessage) (any, error) { return nil, auth.ErrNotFound })
+		h.Boundary.HandleJSON(w, r, r.Method, auth.JSONOptions{}, func(context.Context, string, auth.JSONInput) (any, error) { return nil, auth.ErrNotFound })
 		return
 	}
-	h.Boundary.HandleJSONOptional(w, r, http.MethodPost, names, optional, func(ctx context.Context, token string, fields map[string]json.RawMessage) (any, error) {
+	h.Boundary.HandleJSON(w, r, http.MethodPost, auth.JSONOptions{Required: names, Optional: optional}, func(ctx context.Context, token string, fields auth.JSONInput) (any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
-		var in struct {
-			WalletExpected
-			After string `json:"after"`
-			Limit int    `json:"limit"`
-			Kind  string `json:"kind"`
-			Start string `json:"start_at"`
-			End   string `json:"end_at"`
-		}
-		body, err := json.Marshal(fields)
-		if err != nil || json.Unmarshal(body, &in) != nil {
-			return nil, auth.ErrInput
-		}
 		switch r.URL.Path {
 		case "/api/v1/wallets/list":
+			in, err := auth.Decode[pageInput](fields)
+			if err != nil {
+				return nil, err
+			}
 			return h.Service.ListWallets(ctx, token, in.After, in.Limit)
 		case "/api/v1/wallets/get":
+			in, err := auth.Decode[struct {
+				ParticipantID string `json:"participant_id"`
+			}](fields)
+			if err != nil {
+				return nil, err
+			}
 			return h.Service.GetWallet(ctx, token, in.ParticipantID)
 		case "/api/v1/wallets/history":
+			in, err := auth.Decode[struct {
+				pageInput
+				ParticipantID string `json:"participant_id"`
+				Kind          string `json:"kind"`
+				Start         string `json:"start_at"`
+				End           string `json:"end_at"`
+			}](fields)
+			if err != nil {
+				return nil, err
+			}
 			return h.Service.listWalletHistory(ctx, token, in.ParticipantID, in.Kind, in.After, in.Limit, in.Start, in.End)
 		default:
-			return h.Service.RefreshWallet(ctx, token, in.WalletExpected)
+			return auth.DecodeJSON(h.Service.RefreshWallet)(ctx, token, fields)
 		}
 	})
 }

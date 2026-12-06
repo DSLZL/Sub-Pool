@@ -2,7 +2,6 @@ package connection
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"time"
 
@@ -48,48 +47,58 @@ func (h *MonitoringHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/monitoring/accounts/get":
 		names = []string{"id"}
 	default:
-		h.Boundary.HandleJSON(w, r, r.Method, nil, func(context.Context, string, map[string]json.RawMessage) (any, error) { return nil, auth.ErrNotFound })
+		h.Boundary.HandleJSON(w, r, r.Method, auth.JSONOptions{}, func(context.Context, string, auth.JSONInput) (any, error) { return nil, auth.ErrNotFound })
 		return
 	}
-	h.Boundary.HandleJSONOptional(w, r, method, names, optional, func(ctx context.Context, token string, fields map[string]json.RawMessage) (any, error) {
+	h.Boundary.HandleJSON(w, r, method, auth.JSONOptions{Required: names, Optional: optional}, func(ctx context.Context, token string, fields auth.JSONInput) (any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
-		var input struct {
-			MonitoringConfig
-			CollectInput
-			ID     string `json:"id"`
-			After  string `json:"after"`
-			Limit  int    `json:"limit"`
-			Notice string `json:"notice"`
-		}
-		body, err := json.Marshal(fields)
-		if err != nil || json.Unmarshal(body, &input) != nil {
-			return nil, auth.ErrInput
-		}
 		switch r.URL.Path {
 		case "/api/v1/monitoring/config":
 			return h.Service.GetMonitoringConfig(ctx, token)
 		case "/api/v1/monitoring/config/update":
-			_, enabled := fields["usage_enabled"]
-			_, interval := fields["usage_interval_seconds"]
-			if enabled != interval || interval && input.UsageIntervalSeconds == 0 {
+			in, err := auth.Decode[MonitoringConfig](fields)
+			if err != nil {
+				return nil, err
+			}
+			enabled := fields.Field("usage_enabled") != nil
+			interval := fields.Field("usage_interval_seconds") != nil
+			if enabled != interval || interval && in.UsageIntervalSeconds == 0 {
 				return nil, auth.ErrInput
 			}
-			return h.Service.UpdateMonitoringConfig(ctx, token, input.MonitoringConfig)
+			return h.Service.UpdateMonitoringConfig(ctx, token, in)
 		case "/api/v1/monitoring/status":
 			return h.Service.GetMonitoringStatus(ctx, token)
 		case "/api/v1/monitoring/background":
 			return h.Service.GetMonitoringBackground(ctx, token)
 		case "/api/v1/monitoring/notice/dismiss":
-			return h.Service.DismissMonitoringNotice(ctx, token, input.Notice)
+			in, err := auth.Decode[struct {
+				Notice string `json:"notice"`
+			}](fields)
+			if err != nil {
+				return nil, err
+			}
+			return h.Service.DismissMonitoringNotice(ctx, token, in.Notice)
 		case "/api/v1/monitoring/collect":
-			return h.Service.QueueCollection(ctx, token, input.CollectInput)
+			return auth.DecodeJSON(h.Service.QueueCollection)(ctx, token, fields)
 		case "/api/v1/monitoring/runs/list":
-			return h.Service.ListCollectionRuns(ctx, token, input.After, input.Limit)
+			in, err := auth.Decode[pageInput](fields)
+			if err != nil {
+				return nil, err
+			}
+			return h.Service.ListCollectionRuns(ctx, token, in.After, in.Limit)
 		case "/api/v1/monitoring/runs/get":
-			return h.Service.GetCollectionRun(ctx, token, input.ID, input.After, input.Limit)
+			in, err := auth.Decode[idPageInput](fields)
+			if err != nil {
+				return nil, err
+			}
+			return h.Service.GetCollectionRun(ctx, token, in.ID, in.After, in.Limit)
 		default:
-			return h.Service.GetAccountObservation(ctx, token, input.ID)
+			in, err := auth.Decode[idInput](fields)
+			if err != nil {
+				return nil, err
+			}
+			return h.Service.GetAccountObservation(ctx, token, in.ID)
 		}
 	})
 }

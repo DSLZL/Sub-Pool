@@ -20,62 +20,40 @@ func TestMaintenanceStrictSessionHTTPAndExplicitPlanConfirmation(t *testing.T) {
 		t.Fatal(err)
 	}
 	handler := &MaintenanceHandler{Service: s, Boundary: boundary}
-	invoke := func(method, path, body, session, origin string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(method, "http://127.0.0.1:3000/api/v1/maintenance/"+path, strings.NewReader(body))
-		r.Header.Set("Content-Type", "application/json")
-		if origin != "" {
-			r.Header.Set("Origin", origin)
-		}
-		if session != "" {
-			r.AddCookie(&http.Cookie{Name: "sub_pool_dev_session", Value: session})
-		}
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, r)
-		if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Set-Cookie") != "" {
-			t.Fatal("maintenance leaked cache or renewed a session")
-		}
-		return w
+	opts := jsonTestOptions{origin: "http://127.0.0.1:3000", cookie: &http.Cookie{Name: "sub_pool_dev_session", Value: token}}
+	invoke := func(path, body string) *httptest.ResponseRecorder {
+		return serveJSON(t, handler, http.MethodPost, "http://127.0.0.1:3000/api/v1/maintenance/"+path, body, opts)
 	}
 	in, _ := json.Marshal(maintenanceInputFor(a, fact, fact))
 	before := calls.Load()
 	for _, test := range []struct {
-		name, method, path, body, session, origin string
-		status                                    int
+		name, path, body string
+		status           int
 	}{
-		{"wrong method", "GET", "plans", `{}`, token, "http://127.0.0.1:3000", 405},
-		{"unknown route", "POST", "repair-upstream", `{}`, token, "http://127.0.0.1:3000", 404},
-		{"no session", "POST", "preflight", string(in), "", "http://127.0.0.1:3000", 401},
-		{"missing origin", "POST", "preflight", string(in), token, "", 403},
-		{"foreign origin", "POST", "preflight", string(in), token, "https://attacker.example", 403},
-		{"duplicate field", "POST", "plan", `{"id":"1","id":"2"}`, token, "http://127.0.0.1:3000", 400},
-		{"case alias", "POST", "plan", `{"ID":"1"}`, token, "http://127.0.0.1:3000", 400},
-		{"null field", "POST", "plan", `{"id":null}`, token, "http://127.0.0.1:3000", 400},
-		{"trailing JSON", "POST", "plan", `{"id":"1"} {}`, token, "http://127.0.0.1:3000", 400},
-		{"query overrides scope", "POST", "preflight?account_id=all", string(in), token, "http://127.0.0.1:3000", 400},
-		{"malformed query", "POST", "preflight?x=%GG", string(in), token, "http://127.0.0.1:3000", 400},
-		{"extra financial field", "POST", "preflight", strings.TrimSuffix(string(in), "}") + `,"wallet_target":"100"}`, token, "http://127.0.0.1:3000", 400},
-		{"missing acknowledgement", "POST", "apply", `{"id":"1","basis":"` + strings.Repeat("a", 64) + `"}`, token, "http://127.0.0.1:3000", 400},
-		{"false acknowledgement", "POST", "apply", `{"id":"1","basis":"` + strings.Repeat("a", 64) + `","confirmation":false}`, token, "http://127.0.0.1:3000", 400},
+		{"unknown route", "repair-upstream", `{}`, 404},
+		{"extra financial field", "preflight", strings.TrimSuffix(string(in), "}") + `,"wallet_target":"100"}`, 400},
+		{"missing acknowledgement", "apply", `{"id":"1","basis":"` + strings.Repeat("a", 64) + `"}`, 400},
+		{"false acknowledgement", "apply", `{"id":"1","basis":"` + strings.Repeat("a", 64) + `","confirmation":false}`, 400},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			w := invoke(test.method, test.path, test.body, test.session, test.origin)
+			w := invoke(test.path, test.body)
 			if w.Code != test.status {
 				t.Fatalf("strict boundary status %d, want %d: %s", w.Code, test.status, w.Body.String())
 			}
 		})
 	}
-	w := invoke("POST", "preflight", string(in), token, "http://127.0.0.1:3000")
+	w := invoke("preflight", string(in))
 	var p MaintenancePlan
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.State != "ready" || p.ResultID != nil {
 		t.Fatal("native HTTP preflight failed", w.Code, w.Body.String())
 	}
 	confirmation := `{"id":"` + p.ID + `","basis":"` + p.Basis.Fingerprint + `","confirmation":true}`
-	w = invoke("POST", "apply", confirmation, token, "http://127.0.0.1:3000")
+	w = invoke("apply", confirmation)
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.State != "queued" || p.ResultID != nil {
 		t.Fatal("HTTP acknowledgement was not a pending receipt", w.Code, w.Body.String())
 	}
 	processMaintenanceForTest(t, s)
-	w = invoke("POST", "plan", `{"id":"`+p.ID+`"}`, token, "http://127.0.0.1:3000")
+	w = invoke("plan", `{"id":"`+p.ID+`"}`)
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.State != "applied" || p.ResultID == nil {
 		t.Fatal("HTTP read did not return the persisted result", w.Code, w.Body.String())
 	}

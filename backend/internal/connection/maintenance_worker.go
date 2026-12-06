@@ -189,18 +189,24 @@ func (s *Service) executeMaintenance(ctx context.Context, db workerDatabase, id 
 		_, err := s.auth.AuthorizeBackgroundAdmin(ctx, tx, actor, revision)
 		return err
 	}
+	finishUnauthorized := func(p *MaintenancePlan, cause error) error {
+		if !auth.BackgroundAuthorityLost(cause) {
+			return cause
+		}
+		if p == nil {
+			current, err := scanMaintenance(tx.QueryRow(ctx, `SELECT `+maintenanceColumns+` FROM maintenance_plans WHERE id=$1 AND state='running' FOR UPDATE`, id))
+			if errors.Is(err, auth.ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			p = &current
+		}
+		return finishMaintenance(ctx, tx, *p, "failed", "ACTOR_UNAVAILABLE", nil)
+	}
 	if err = authorize(); err != nil {
-		if !auth.BackgroundAuthorityLost(err) {
-			return err
-		}
-		p, e := scanMaintenance(tx.QueryRow(ctx, `SELECT `+maintenanceColumns+` FROM maintenance_plans WHERE id=$1 AND state='running' FOR UPDATE`, id))
-		if errors.Is(e, auth.ErrNotFound) {
-			return nil
-		}
-		if e != nil {
-			return e
-		}
-		return finishMaintenance(ctx, tx, p, "failed", "ACTOR_UNAVAILABLE", nil)
+		return finishUnauthorized(nil, err)
 	}
 	p, err := scanMaintenance(tx.QueryRow(ctx, `SELECT `+maintenanceColumns+` FROM maintenance_plans WHERE id=$1`, id))
 	if err != nil {
@@ -218,10 +224,7 @@ func (s *Service) executeMaintenance(ctx context.Context, db workerDatabase, id 
 		return tx.Commit(ctx)
 	}
 	if err = authorize(); err != nil {
-		if !auth.BackgroundAuthorityLost(err) {
-			return err
-		}
-		return finishMaintenance(ctx, tx, p, "failed", "ACTOR_UNAVAILABLE", nil)
+		return finishUnauthorized(&p, err)
 	}
 	if !time.Now().UTC().Before(p.ExpiresAt) {
 		return finishMaintenance(ctx, tx, p, "expired", "PLAN_EXPIRED", authorize)
@@ -234,10 +237,7 @@ func (s *Service) executeMaintenance(ctx context.Context, db workerDatabase, id 
 		return finishMaintenance(ctx, tx, p, "expired", "BASIS_CHANGED", authorize)
 	}
 	if err = authorize(); err != nil {
-		if !auth.BackgroundAuthorityLost(err) {
-			return err
-		}
-		return finishMaintenance(ctx, tx, p, "failed", "ACTOR_UNAVAILABLE", nil)
+		return finishUnauthorized(&p, err)
 	}
 	return finishMaintenance(ctx, tx, p, "applied", "APPLIED", authorize)
 }

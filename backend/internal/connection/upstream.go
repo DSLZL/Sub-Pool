@@ -124,7 +124,7 @@ func (u *upstreamClient) get(ctx context.Context, base, path, kind, secret, id s
 	deadline, _ := ctx.Deadline()
 	backoff := 250 * time.Millisecond
 	for retries := 0; ; retries++ {
-		body, check := u.request(ctx, http.MethodGet, base, path, kind, secret, id, nil, envelope)
+		body, check := u.request(ctx, http.MethodGet, base, path, kind, secret, id, nil, envelope, "")
 		if retries == 2 || ctx.Err() != nil || !check.canRetryRead() {
 			return body, check
 		}
@@ -170,11 +170,7 @@ func temporaryUpstreamError(err error) bool {
 		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
-func (u *upstreamClient) request(ctx context.Context, method, base, path, kind, secret, id string, payload []byte, envelope bool) (json.RawMessage, Check) {
-	return u.requestWithKey(ctx, method, base, path, kind, secret, id, payload, envelope, "")
-}
-
-func (u *upstreamClient) requestWithKey(ctx context.Context, method, base, path, kind, secret, id string, payload []byte, envelope bool, key string) (body json.RawMessage, check Check) {
+func (u *upstreamClient) request(ctx context.Context, method, base, path, kind, secret, id string, payload []byte, envelope bool, key string) (body json.RawMessage, check Check) {
 	check = unknown(id, "NOT_CONFIGURED")
 	var cause error
 	var relativeRetry bool
@@ -534,29 +530,24 @@ func (u *upstreamClient) diagnose(ctx context.Context, base, kind, secret string
 	var wg sync.WaitGroup
 	modeCheck := unknown("run_mode", "NOT_CONFIGURED")
 	var pricingCheck Check
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		result.RunMode, modeCheck = u.readRunMode(ctx, base, kind, secret)
-	}()
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		pricingCheck = u.diagnosePricing(ctx, base, kind, secret)
-	}()
+	})
 	for i := range paths {
 		result.Checks[i] = unknown(ids[i], "NOT_CONFIGURED")
 		if i > 0 && secret == "" {
 			continue
 		}
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
+		wg.Go(func() {
 			probeKind, probeSecret := kind, secret
 			if i == 0 {
 				probeKind, probeSecret = "", ""
 			}
 			data[i], result.Checks[i] = u.get(ctx, base, paths[i], probeKind, probeSecret, ids[i], i != 0)
-		}(i)
+		})
 	}
 	wg.Wait()
 	var usageItemBytes int
