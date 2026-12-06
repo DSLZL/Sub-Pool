@@ -208,10 +208,6 @@ func walletTimeBounds(start, end string) (*time.Time, *time.Time, error) {
 	return bounds[0], bounds[1], nil
 }
 
-func (s *Service) ListWalletHistory(ctx context.Context, token, id, kind, after string, limit int) (WalletHistory, error) {
-	return s.listWalletHistory(ctx, token, id, kind, after, limit, "", "")
-}
-
 func (s *Service) listWalletHistory(ctx context.Context, token, id, kind, after string, limit int, startAt, endAt string) (WalletHistory, error) {
 	if !managedID(id) || kind != "wallet" && kind != "recommendation" || !validUsageAfter(after) || limit < 1 || limit > 100 {
 		return WalletHistory{}, auth.ErrInput

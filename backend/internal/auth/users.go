@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"sub-pool/backend/internal/audit"
+	"sub-pool/backend/internal/identifier"
 )
 
 var (
@@ -183,16 +184,6 @@ func (a Access) CheckParticipant(id string) error {
 }
 
 // Unknown attribution must not expose a wider account or participant aggregate.
-func (a Access) CheckAttribution(accountID, participantID string) error {
-	if a.AllData {
-		return nil
-	}
-	if err := a.CheckAccount(accountID); err != nil {
-		return err
-	}
-	return a.CheckParticipant(participantID)
-}
-
 // Pass both columns for attributed facts; one column is only for that resource's own catalog.
 func (a Access) ScopeSQL(account, participant pgx.Identifier, position int) (string, []any, error) {
 	if position < 1 || position > 65534 || len(account)+len(participant) == 0 {
@@ -282,10 +273,6 @@ func readUser(ctx context.Context, tx pgx.Tx, id, role string, lock bool) (Manag
 	return user, err
 }
 
-func (s *Service) ListUsers(ctx context.Context, token, after, search string, limit int) (UserPage, error) {
-	return s.listUsers(ctx, token, after, search, limit, "user")
-}
-
 func (s *Service) listUsers(ctx context.Context, token, after, search string, limit int, role string) (UserPage, error) {
 	page := UserPage{Users: []UserSummary{}}
 	search = strings.ToLower(strings.TrimSpace(search))
@@ -334,10 +321,6 @@ func (s *Service) listUsers(ctx context.Context, token, after, search string, li
 		return UserPage{}, err
 	}
 	return page, nil
-}
-
-func (s *Service) GetUser(ctx context.Context, token, id string) (ManagedUser, error) {
-	return s.getUser(ctx, token, id, "user")
 }
 
 func (s *Service) getUser(ctx context.Context, token, id, role string) (ManagedUser, error) {
@@ -430,7 +413,7 @@ func (s *Service) CreateUser(ctx context.Context, token string, input UserCreate
 	if err != nil {
 		return user, err
 	}
-	id, err := randomValue(16)
+	id, err := identifier.New()
 	if err != nil {
 		return user, err
 	}
@@ -557,10 +540,6 @@ func (s *Service) UpdateUser(ctx context.Context, token string, input UserUpdate
 		return ManagedUser{}, err
 	}
 	return user, nil
-}
-
-func (s *Service) DeleteUser(ctx context.Context, token, id, revision, confirmation string) error {
-	return s.deleteUser(ctx, token, id, revision, confirmation, "user")
 }
 
 func (s *Service) deleteUser(ctx context.Context, token, id, revision, confirmation, role string) error {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -146,7 +147,7 @@ func TestBackupHTTPPreflightRejectsImportedCurrentSourceBlock(t *testing.T) {
 		w := httpRequest(h, "/api/v1/backups/preflight", jsonBody(map[string]any{"request_id": id(t), "content": file.Content}), cookie, "", testOrigin)
 		var p Plan
 		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.State != tc.state ||
-			contains(p.Blockers, "BACKUP_SOURCE_BLOCKED") != (tc.state == "blocked") || (p.BeforeArchiveID != nil) != (tc.state == "ready") {
+			slices.Contains(p.Blockers, "BACKUP_SOURCE_BLOCKED") != (tc.state == "blocked") || (p.BeforeArchiveID != nil) != (tc.state == "ready") {
 			t.Fatal("restore source gate disagreed with the candidate deadline", w.Code, p.State, p.Blockers)
 		}
 	}

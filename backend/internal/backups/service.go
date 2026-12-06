@@ -15,6 +15,7 @@ import (
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
 	"sub-pool/backend/internal/database"
+	"sub-pool/backend/internal/identifier"
 )
 
 var objectID = regexp.MustCompile(`^[A-Za-z0-9_-]{21}[AQgw]$`)
@@ -342,7 +343,7 @@ func (s *Service) Preflight(ctx context.Context, token, id, file string) (Plan, 
 	}
 	var before *string
 	if decision.State == "ready" {
-		beforeID, e := newID()
+		beforeID, e := identifier.New()
 		if e != nil {
 			return Plan{}, e
 		}

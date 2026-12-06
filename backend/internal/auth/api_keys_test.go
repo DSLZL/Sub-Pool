@@ -70,7 +70,7 @@ func TestAPIKeyOwnershipDigestLifecycleAndCurrentGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	access, err = s.CurrentAccess(keyCtx, key.Secret)
-	if err != nil || access.User.Revision != user.Revision || access.CheckAttribution(input.AccountIDs[0], input.ParticipantIDs[0]) != nil || access.CheckAttribution(input.AccountIDs[0], objectID(t)) == nil {
+	if err != nil || access.User.Revision != user.Revision || access.checkAttribution(input.AccountIDs[0], input.ParticipantIDs[0]) != nil || access.checkAttribution(input.AccountIDs[0], objectID(t)) == nil {
 		t.Fatal("dynamic independent scopes failed", err)
 	}
 	catalog, err := s.APIKeyCatalog(keyCtx, key.Secret)
@@ -155,7 +155,7 @@ func TestAPIKeyCredentialInvalidationAndManagementRole(t *testing.T) {
 				input.NewPassword = "ReplacementPassword234"
 				_, err = s.UpdateUser(ctx, admin, input)
 			case "delete":
-				err = s.DeleteUser(ctx, admin, user.ID, user.Revision, user.Username)
+				err = s.deleteUser(ctx, admin, user.ID, user.Revision, user.Username, "user")
 			default:
 				err = s.ChangePassword(ctx, member, testPassword, "ReplacementPassword234")
 			}

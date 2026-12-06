@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/timeutil"
 )
 
 type WalletReadSnapshot struct {
@@ -86,7 +87,7 @@ func scanWalletRead(row pgx.Row) (WalletRead, error) {
 	if err == nil {
 		err = json.Unmarshal(body, &out.WalletReadSnapshot)
 	}
-	out.AttemptedAt, out.ReadAt = out.AttemptedAt.UTC(), utc(out.ReadAt)
+	out.AttemptedAt, out.ReadAt = out.AttemptedAt.UTC(), timeutil.UTC(out.ReadAt)
 	return out, err
 }
 

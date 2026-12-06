@@ -84,17 +84,7 @@ func nativeWalletLockKey(source, user string) string {
 	return "native-wallet:" + source + ":" + user
 }
 
-func (s *Service) nativeWalletBalance(ctx context.Context, c storedConfig, kind, secret, user string) *string {
-	balance, _ := s.nativeWalletFields(ctx, c, kind, secret, user)
-	return balance
-}
-
-func (s *Service) nativeWalletFields(ctx context.Context, c storedConfig, kind, secret, user string) (*string, *string) {
-	balance, frozen, _ := s.nativeWalletUserFields(ctx, c, kind, secret, user)
-	return balance, frozen
-}
-
-func (s *Service) nativeWalletUserFields(ctx context.Context, c storedConfig, kind, secret, user string) (*string, *string, bool) {
+func (s *Service) nativeWalletFields(ctx context.Context, c storedConfig, kind, secret, user string) (*string, *string, bool) {
 	body, check := s.upstream.get(ctx, c.BaseURL, "/api/v1/admin/users/"+user, kind, secret, "users.balance.read", true)
 	if check.State != "available" {
 		return nil, nil, false
@@ -121,7 +111,7 @@ func (s *Service) observeNativeWalletApplication(ctx context.Context, c storedCo
 	if check.State != "available" || !found {
 		return
 	}
-	after, frozen := s.nativeWalletFields(ctx, c, kind, secret, user)
+	after, frozen, _ := s.nativeWalletFields(ctx, c, kind, secret, user)
 	if after != nil || out.Details.NativeAdjustment.WeeklyIssuance {
 		out.Details.NativeAdjustment.LedgerID, out.Details.NativeAdjustment.BalanceAfter = id, after
 		if out.Details.NativeAdjustment.WeeklyTarget != "" && after != nil && frozen != nil {
@@ -179,7 +169,7 @@ func (s *Service) sendNativeWalletAdjustment(ctx context.Context, tx pgx.Tx, c s
 		return nil
 	}
 	user := out.Details.UpstreamUserID
-	before := s.nativeWalletBalance(ctx, c, kind, secret, user)
+	before, _, _ := s.nativeWalletFields(ctx, c, kind, secret, user)
 	if before == nil {
 		return nil
 	}
@@ -192,14 +182,10 @@ func (s *Service) sendNativeWalletAdjustment(ctx context.Context, tx pgx.Tx, c s
 			return nil
 		}
 	}
-	return s.postNativeWalletAdjustment(ctx, tx, c, kind, secret, grantID, out, func() (bool, error) {
+	sent, err := s.dispatchNativeWalletAdjustment(ctx, tx, c, kind, secret, grantID, out, func() (bool, error) {
 		_, err := s.walletApplicationActor(ctx, tx, token, nil)
 		return err == nil, err
 	})
-}
-
-func (s *Service) postNativeWalletAdjustment(ctx context.Context, tx pgx.Tx, c storedConfig, kind, secret, grantID string, out *WalletApplication, canSend func() (bool, error)) error {
-	sent, err := s.dispatchNativeWalletAdjustment(ctx, tx, c, kind, secret, grantID, out, canSend)
 	if sent {
 		s.observeNativeWalletApplication(ctx, c, out)
 	}

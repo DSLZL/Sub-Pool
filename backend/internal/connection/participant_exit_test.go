@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/fakesub2api"
 )
 
 func TestParticipantExitReleasesAllSharesAndPreservesHistoricalIdentityAndCosts(t *testing.T) {
@@ -24,7 +25,7 @@ func TestParticipantExitReleasesAllSharesAndPreservesHistoricalIdentityAndCosts(
 	if err != nil {
 		t.Fatal(err)
 	}
-	row := usageRow(1, first.EffectiveAt.Add(time.Microsecond).Format(time.RFC3339Nano))
+	row := fakesub2api.UsageRow(1, first.EffectiveAt.Add(time.Microsecond).Format(time.RFC3339Nano))
 	row["user_id"] = 21
 	f.logs[1] = []map[string]any{row}
 	input := UsageCaptureInput{AccountReadInput: readInput(a, c), StartAt: first.EffectiveAt.Add(-time.Minute).Format(time.RFC3339Nano), EndAt: time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)}
@@ -223,13 +224,13 @@ func TestParticipantExitSerializesNewPoolMembershipInBothOrders(t *testing.T) {
 			} else {
 				go pool()
 			}
-			observePoolWait(t, db, pattern)
+			awaitLockWait(t, db, pattern)
 			if first == "exit" {
 				go pool()
 			} else {
 				go exit()
 			}
-			observePoolWait(t, db, "SELECT c.revision,c.source_id%FOR % OF c")
+			awaitLockWait(t, db, "SELECT c.revision,c.source_id%FOR % OF c")
 			if err = barrier.Rollback(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -274,7 +275,7 @@ func TestParticipantExitFinalAuditWaitRechecksActualSessionExpiry(t *testing.T) 
 		}
 		done <- e
 	}()
-	observePoolWait(t, db, "INSERT INTO participant_events%")
+	awaitLockWait(t, db, "INSERT INTO participant_events%")
 	time.Sleep(time.Until(deadline))
 	if err = barrier.Rollback(ctx); err != nil {
 		t.Fatal(err)

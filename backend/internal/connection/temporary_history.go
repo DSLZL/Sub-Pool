@@ -70,18 +70,7 @@ func (s *Service) ListTemporaryHistory(ctx context.Context, token, after string,
 	if err != nil {
 		return out, err
 	}
-	ids := []string{}
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			break
-		}
-		ids = append(ids, id)
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
 		return out, err
 	}

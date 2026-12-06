@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -112,8 +111,10 @@ func (p nativeWeeklyPlan) includes(old nativeWeeklyPlan) bool {
 		points = p.Points
 	}
 	for _, point := range old.Points {
-		i := sort.Search(len(points), func(i int) bool { return !points[i].At.Before(point.At) })
-		if i == len(points) || !sameWeeklyPoint(points[i], point) {
+		i, found := slices.BinarySearchFunc(points, point.At, func(p NativeWeeklyPoint, at time.Time) int {
+			return p.At.Compare(at)
+		})
+		if !found || !sameWeeklyPoint(points[i], point) {
 			return false
 		}
 	}
@@ -183,7 +184,7 @@ func weeklyCycleSuffix(points []weeklyPoint) ([]weeklyPoint, *time.Time) {
 		return nil, nil
 	}
 	// The input is in receipt order. Keep the earliest equivalent observation at a tie.
-	sort.SliceStable(points, func(i, j int) bool { return points[i].At.Before(points[j].At) })
+	slices.SortStableFunc(points, func(a, b weeklyPoint) int { return a.At.Compare(b.At) })
 	usable := points[:0]
 	for i := 0; i < len(points); {
 		point := points[i]
@@ -515,27 +516,19 @@ func (s *Service) ListNativeWeeklyHistory(ctx context.Context, token, account, b
 		return NativeWeeklyHistory{}, auth.ErrNotFound
 	}
 	const limit = 10
-	out := NativeWeeklyHistory{AccountID: account, Records: []NativeWeeklyRecord{}}
 	rows, err := tx.Query(ctx, `SELECT result FROM native_weekly_estimates WHERE account_id=$1 AND result IS NOT NULL
 	 AND ($2::bigint=0 OR id < $2::bigint) ORDER BY id DESC LIMIT $3`, account, before, limit+1)
 	if err != nil {
 		return NativeWeeklyHistory{}, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var record NativeWeeklyRecord
-		if err = rows.Scan(&record); err != nil {
-			return NativeWeeklyHistory{}, err
-		}
-		if len(out.Records) == limit {
-			out.NextBefore = &out.Records[limit-1].ID
-			break
-		}
-		out.Records = append(out.Records, record)
-	}
-	if err = rows.Err(); err != nil {
+	records, err := pgx.CollectRows(rows, pgx.RowTo[NativeWeeklyRecord])
+	if err != nil {
 		return NativeWeeklyHistory{}, err
 	}
-	rows.Close()
+	out := NativeWeeklyHistory{AccountID: account, Records: records}
+	if len(out.Records) > limit {
+		out.Records = out.Records[:limit]
+		out.NextBefore = &out.Records[limit-1].ID
+	}
 	return out, s.finishEstimateRead(ctx, tx, token)
 }

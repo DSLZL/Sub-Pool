@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/fakesub2api"
 )
 
 func nativeUserRow(id int) map[string]any {
@@ -322,13 +323,13 @@ func TestParticipantCapturedAttributionPreservesHistoryAndCurrentTwoDimensionalS
 		}
 		return result
 	}
-	payload.Store(map[int][]map[string]any{1: {usageRow(55, time.Now().UTC().Format(time.RFC3339Nano))}})
+	payload.Store(map[int][]map[string]any{1: {fakesub2api.UsageRow(55, time.Now().UTC().Format(time.RFC3339Nano))}})
 	old := capture(a)
 	p := createParticipant(t, s, admin, c, 21, "Member P")
 	q := createParticipant(t, s, admin, c, 22, "Member Q")
 	rowsA := []map[string]any{}
 	for _, id := range []int64{1, 2, 3, 4, 5, 9, 10, 9007199254740993} {
-		row := usageRow(id, p.Binding.StartedAt.Format(time.RFC3339Nano))
+		row := fakesub2api.UsageRow(id, p.Binding.StartedAt.Format(time.RFC3339Nano))
 		switch id {
 		case 1:
 			row["created_at"] = p.Binding.StartedAt.Add(-time.Nanosecond).Format(time.RFC3339Nano)
@@ -343,7 +344,7 @@ func TestParticipantCapturedAttributionPreservesHistoryAndCurrentTwoDimensionalS
 	}
 	rowsB := []map[string]any{}
 	for _, user := range []int{21, 22} {
-		row := usageRow(int64(user-10), q.Binding.StartedAt.Format(time.RFC3339Nano))
+		row := fakesub2api.UsageRow(int64(user-10), q.Binding.StartedAt.Format(time.RFC3339Nano))
 		row["user_id"], row["account_id"] = user, 2
 		rowsB = append(rowsB, row)
 	}
@@ -376,12 +377,12 @@ func TestParticipantCapturedAttributionPreservesHistoryAndCurrentTwoDimensionalS
 		t.Fatal(err)
 	}
 	before := calls.Load()
-	visible, err := s.ListParticipants(ctx, reader, "", "", 1)
+	visible, err := s.listParticipants(ctx, reader, "", "", 1, false)
 	if err != nil || len(visible.Participants) != 1 || visible.Participants[0].ID != p.ID || visible.NextAfter != nil || visible.Participants[0].Contact != nil || visible.Participants[0].Notes != nil || visible.Participants[0].Binding.Identity != nil {
 		t.Fatal("participant catalog scope/redaction was applied after pagination", err)
 	}
 	for _, search := range []string{q.Name, "%", "_"} {
-		page, err := s.ListParticipants(ctx, reader, "", search, 100)
+		page, err := s.listParticipants(ctx, reader, "", search, 100, false)
 		if err != nil || len(page.Participants) != 0 {
 			t.Fatal("literal search broadened participant scope")
 		}
@@ -596,7 +597,7 @@ func TestParticipantAuditFailureRollsBackLifecycleAndCapturedAttribution(t *test
 		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/accounts/"):
 			respond(w, fullManagedAccount(1, "resource"))
 		default:
-			respond(w, map[string]any{"items": []map[string]any{usageRow(1, stamp.Load().(string))}, "total": 1, "page": 1, "page_size": 100})
+			respond(w, map[string]any{"items": []map[string]any{fakesub2api.UsageRow(1, stamp.Load().(string))}, "total": 1, "page": 1, "page_size": 100})
 		}
 	}))
 	defer server.Close()
@@ -653,7 +654,7 @@ func TestParticipantConcurrentCaptureCommitsHistoryBeforeRebindGuard(t *testing.
 		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/accounts/"):
 			respond(w, fullManagedAccount(1, "resource"))
 		default:
-			respond(w, map[string]any{"items": []map[string]any{usageRow(1, stamp.Load().(string))}, "total": 1, "page": 1, "page_size": 100})
+			respond(w, map[string]any{"items": []map[string]any{fakesub2api.UsageRow(1, stamp.Load().(string))}, "total": 1, "page": 1, "page_size": 100})
 		}
 	}))
 	defer server.Close()

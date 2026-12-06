@@ -6,6 +6,24 @@ import (
 	"time"
 )
 
+func TestWeeklyIssuanceWaitingStatePriority(t *testing.T) {
+	for _, example := range []struct{ lower, higher, state string }{
+		{"", "account_unavailable", "waiting_estimate"},
+		{"account_unavailable", "waiting_actual_cost", "waiting_actual_cost"},
+		{"waiting_actual_cost", "usage_unavailable", "waiting_evidence"},
+		{"waiting_actual_cost", "usage_conflict", "waiting_evidence"},
+		{"usage_conflict", "amount_precision_unverified", "amount_precision_unverified"},
+		{"amount_precision_unverified", "legacy_credit_unverified", "legacy_credit_unverified"},
+		{"legacy_credit_unverified", "cycle_conflict", "cycle_conflict"},
+	} {
+		low := weeklyIssuanceIssue{weeklyWalletGroupIssue: weeklyWalletGroupIssue{Reason: example.lower}}
+		high := weeklyIssuanceIssue{weeklyWalletGroupIssue: weeklyWalletGroupIssue{Reason: example.higher}}
+		if forward, reverse := weeklyIssuanceWaitingState([]weeklyIssuanceIssue{low, high}), weeklyIssuanceWaitingState([]weeklyIssuanceIssue{high, low}); forward != example.state || reverse != example.state {
+			t.Fatalf("priority for %q and %q: got %q / %q, want %q", example.lower, example.higher, forward, reverse, example.state)
+		}
+	}
+}
+
 func TestWeeklyIssuanceUsesConfirmedCreditAndCarriesExcessOnce(t *testing.T) {
 	start := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	key := weeklyWalletAccountKey{"pool", "account"}

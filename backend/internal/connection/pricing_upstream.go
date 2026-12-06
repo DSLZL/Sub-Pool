@@ -5,10 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 )
 
 type PricingGroup struct {
@@ -40,21 +37,17 @@ type PricingConfiguration struct {
 	Unit                      string         `json:"unit"`
 }
 
-func pricingText(value string, limit int, secret string) bool {
-	return value != "" && len(value) <= limit && utf8.ValidString(value) && strings.IndexFunc(value, unicode.IsControl) < 0 && (secret == "" || !strings.Contains(value, secret))
-}
-
 func projectPricingGroup(body json.RawMessage, secret string) (PricingGroup, bool) {
 	fields, ok := usageObject(body)
 	id, valid := usageID(fields["id"], true)
 	var name, platform string
-	if !ok || !valid || decode(fields["name"], &name) != nil || !pricingText(name, 512, secret) || decode(fields["platform"], &platform) != nil || platform != "openai" {
+	if !ok || !valid || decode(fields["name"], &name) != nil || !safeText(name, 512, secret) || decode(fields["platform"], &platform) != nil || platform != "openai" {
 		return PricingGroup{}, false
 	}
 	out := PricingGroup{ID: *id, Name: name}
 	if raw := fields["status"]; raw != nil {
 		var status string
-		if decode(raw, &status) != nil || !pricingText(status, 64, secret) {
+		if decode(raw, &status) != nil || !safeText(status, 64, secret) {
 			return PricingGroup{}, false
 		}
 		out.Status = &status
@@ -99,7 +92,7 @@ func projectPricingRule(body json.RawMessage, secret string) (PricingRule, bool)
 		return PricingRule{}, false
 	}
 	for _, model := range out.Models {
-		if !pricingText(model, 256, secret) {
+		if !safeText(model, 256, secret) {
 			return PricingRule{}, false
 		}
 	}

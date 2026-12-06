@@ -3,15 +3,14 @@ package backups
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
 	"crypto/cipher"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/secretbox"
 )
 
 const fileFormat = "sub-pool-pg-v1"
@@ -72,13 +72,11 @@ type Manifest struct {
 	Excluded          []string     `json:"excluded"`
 }
 
-func hash(body []byte) string { return fmt.Sprintf("%x", sha256.Sum256(body)) }
-func number(n int) string     { return strconv.Itoa(n) }
-func newID() (string, error) {
-	var value [16]byte
-	_, err := rand.Read(value[:])
-	return base64.RawURLEncoding.EncodeToString(value[:]), err
+func hash(body []byte) string {
+	digest := sha256.Sum256(body)
+	return hex.EncodeToString(digest[:])
 }
+func number(n int) string { return strconv.Itoa(n) }
 func newAEAD(key []byte) (cipher.AEAD, error) {
 	if len(key) == 0 {
 		return nil, nil
@@ -86,11 +84,7 @@ func newAEAD(key []byte) (cipher.AEAD, error) {
 	if len(key) != 32 {
 		return nil, ErrKey
 	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCM(block)
+	return secretbox.New(key)
 }
 func (s *Service) protect(data snapshot) (string, error) {
 	if s.aead == nil {
@@ -103,11 +97,10 @@ func (s *Service) protect(data snapshot) (string, error) {
 	if len(body) > maxPlaintext {
 		return "", ErrLimit
 	}
-	nonce := make([]byte, s.aead.NonceSize())
-	if _, err = rand.Read(nonce); err != nil {
+	encrypted, err := secretbox.Seal(s.aead, body, []byte(fileHeader))
+	if err != nil {
 		return "", err
 	}
-	encrypted := s.aead.Seal(nonce, nonce, body, []byte(fileHeader))
 	file := fileHeader + base64.StdEncoding.EncodeToString(encrypted) + "\n"
 	if len(file) > maxFile {
 		return "", ErrLimit
@@ -133,8 +126,7 @@ func (s *Service) unprotect(file string) (snapshot, error) {
 	if len(encrypted)-s.aead.NonceSize()-s.aead.Overhead() > maxPlaintext {
 		return data, ErrLimit
 	}
-	nonce := encrypted[:s.aead.NonceSize()]
-	body, err := s.aead.Open(nil, nonce, encrypted[len(nonce):], []byte(fileHeader))
+	body, err := secretbox.Open(s.aead, encrypted, []byte(fileHeader))
 	if err != nil || !utf8.Valid(body) {
 		return data, ErrInvalid
 	}
@@ -167,7 +159,7 @@ func rowFields(body json.RawMessage, columns []string) bool {
 	for d.More() {
 		token, err = d.Token()
 		key, ok := token.(string)
-		if err != nil || !ok || seen[key] || !contains(columns, key) {
+		if err != nil || !ok || seen[key] || !slices.Contains(columns, key) {
 			return false
 		}
 		seen[key] = true
@@ -233,7 +225,7 @@ func capture(ctx context.Context, tx pgx.Tx, shape schema, includeSecrets bool) 
 			return data, err
 		}
 		data.Tables = append(data.Tables, item)
-		if contains(singletonTables, name) && len(item.Rows) != 1 {
+		if slices.Contains(singletonTables, name) && len(item.Rows) != 1 {
 			return data, ErrInvalid
 		}
 		for _, c := range t.Columns {

@@ -36,7 +36,7 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 	var claim collectorClaim
 	defer func() { s.releaseCollectorClaim(ctx, claim) }()
 	defer func() {
-		if blocker, ok := runErr.(weeklyIssuanceBlock); ok {
+		if blocker, ok := errors.AsType[weeklyIssuanceBlock](runErr); ok {
 			if manual != nil {
 				runErr = blocker.failure()
 				return
@@ -96,13 +96,13 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 		}
 		return entry, err
 	}
-	var issues []weeklyIssuanceIssue
-	entry, issues, _, _, err = s.weeklyIssuanceCandidate(ctx, tx, env, pool, manual)
+	candidate, err := s.weeklyIssuanceCandidate(ctx, tx, env, pool, manual)
+	entry = candidate.entry
 	if err != nil {
 		return entry, err
 	}
 	if manual == nil {
-		for _, issue := range issues {
+		for _, issue := range candidate.issues {
 			switch issue.Reason {
 			case "usage_unavailable":
 				reason = "USAGE_UNAVAILABLE"
@@ -157,7 +157,7 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 		}
 		readBalance := func() weeklyIssuanceBlock {
 			attemptedAt := s.monitoringNow().Truncate(time.Microsecond)
-			before, frozen, verified := s.nativeWalletUserFields(network, c, kind, secret, env.member.Binding.UpstreamUserID)
+			before, frozen, verified := s.nativeWalletFields(network, c, kind, secret, env.member.Binding.UpstreamUserID)
 			if !verified {
 				if ctx.Err() == nil {
 					s.recordWeeklyWalletReadFailure(ctx, env, attemptedAt)
@@ -260,10 +260,11 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 		cutoffs[usage.weeklyWalletAccountKey] = usage.Cutoff
 	}
 	env.settlementCutoffs = cutoffs
-	current, _, actor, grant, err := s.weeklyIssuanceCandidate(ctx, tx, env, pool, manual)
+	candidate, err := s.weeklyIssuanceCandidate(ctx, tx, env, pool, manual)
 	if err != nil {
 		return nil, err
 	}
+	current, actor, grant := candidate.entry, candidate.actorID, candidate.grantID
 	if blocker := s.weeklyIssuanceCandidateBlocker(current, entry.basis); blocker != "" {
 		return nil, blocker
 	}
@@ -373,14 +374,14 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 	}
 	if active {
 		env.settlementCutoffs = cutoffs
-		current, _, _, _, err := s.weeklyIssuanceCandidate(ctx, dispatch, env, pool, manual)
+		candidate, err := s.weeklyIssuanceCandidate(ctx, dispatch, env, pool, manual)
 		if err != nil {
 			if !auth.BackgroundAuthorityLost(err) {
 				return nil, err
 			}
 			authorityErr = err
 		}
-		if err == nil && current.basis == entry.basis {
+		if err == nil && candidate.entry.basis == entry.basis {
 			sent, err := s.dispatchNativeWalletAdjustment(tryUpstreamOnce(ctx), dispatch, env.config, kind, secret, grant, intent, func() (bool, error) {
 				if manual != nil {
 					if _, err := s.auth.AuthorizeAdminSession(ctx, dispatch, manual.token); err != nil {
@@ -412,7 +413,7 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 						if current.calibration == nil {
 							return false, nil
 						}
-						balance, frozen, verified := s.nativeWalletUserFields(allowUpstreamWait(ctx), env.config, kind, secret, env.member.Binding.UpstreamUserID)
+						balance, frozen, verified := s.nativeWalletFields(allowUpstreamWait(ctx), env.config, kind, secret, env.member.Binding.UpstreamUserID)
 						if !verified {
 							return false, nil
 						}

@@ -186,12 +186,12 @@ func weeklyWalletProposalCurrent(ctx context.Context, tx pgx.Tx, now time.Time, 
 	}
 	// A proposal can be shown without the write grant. The caller only binds a
 	// submission basis when the persisted proof and the current grant agree.
+	if len(proof) == 0 {
+		return true, nil
+	}
 	body, err := json.Marshal(proof)
 	if err != nil {
 		return false, err
-	}
-	if len(proof) == 0 {
-		return true, nil
 	}
 	var current bool
 	err = tx.QueryRow(ctx, `SELECT NOT EXISTS (

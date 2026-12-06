@@ -3,7 +3,7 @@ package connection
 import (
 	"context"
 	"encoding/json"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -235,12 +235,12 @@ func attributionCursor(value string) (int64, int64, bool) {
 	if value == "0" {
 		return 0, 0, true
 	}
-	parts := strings.Split(value, ".")
-	if len(parts) != 2 || !validRevision(parts[0]) || !validRevision(parts[1]) {
+	captureID, factID, found := strings.Cut(value, ".")
+	if !found || !validRevision(captureID) || !validRevision(factID) {
 		return 0, 0, false
 	}
-	capture, _ := strconv.ParseInt(parts[0], 10, 64)
-	fact, _ := strconv.ParseInt(parts[1], 10, 64)
+	capture, _ := strconv.ParseInt(captureID, 10, 64)
+	fact, _ := strconv.ParseInt(factID, 10, 64)
 	return capture, fact, true
 }
 
@@ -394,11 +394,7 @@ func appendCaptureLimitations(result []string, capture UsageCapture) []string {
 		if reason == "PARTICIPANT_MAPPING_UNAVAILABLE" {
 			continue
 		}
-		found := false
-		for _, existing := range result {
-			found = found || existing == reason
-		}
-		if !found {
+		if !slices.Contains(result, reason) {
 			result = append(result, reason)
 		}
 	}
@@ -502,7 +498,7 @@ func readAttributedUsageFactsLegacy(ctx context.Context, tx pgx.Tx, access auth.
 	for key := range groups {
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	for _, key := range keys {
 		g := groups[key]
 		g.UsageSummary = summarizeUsage(groupFacts[key])
@@ -512,7 +508,7 @@ func readAttributedUsageFactsLegacy(ctx context.Context, tx pgx.Tx, access auth.
 	for key := range keyGroups {
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	for _, key := range keys {
 		g := keyGroups[key]
 		g.UsageSummary = summarizeUsage(keyFacts[key])
@@ -533,8 +529,8 @@ func readAttributedUsageFactsLegacy(ctx context.Context, tx pgx.Tx, access auth.
 		}
 		result.participantUsage = append(result.participantUsage, participant)
 	}
-	sort.Slice(result.participantUsage, func(i, j int) bool {
-		return result.participantUsage[i].ParticipantID < result.participantUsage[j].ParticipantID
+	slices.SortFunc(result.participantUsage, func(a, b RecordedParticipantUsage) int {
+		return strings.Compare(a.ParticipantID, b.ParticipantID)
 	})
 	if len(result.Records) > input.Limit {
 		result.Records = result.Records[:input.Limit]

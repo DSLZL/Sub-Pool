@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/fakesub2api"
 )
 
 func TestPoolSharePercentAndNestedBoundary(t *testing.T) {
@@ -290,19 +291,19 @@ func TestPoolCapturedContractBoundariesAndCurrentTwoDimensionalScope(t *testing.
 	_ = createParticipant(t, s, token, c, 23, "Outside contract")
 	start, end := time.Now().Add(-time.Hour).UTC(), time.Now().Add(time.Hour).UTC()
 	input := UsageCaptureInput{AccountReadInput: readInput(a, c), StartAt: start.Format(time.RFC3339Nano), EndAt: end.Format(time.RFC3339Nano)}
-	f.logs[1] = []map[string]any{usageRow(1, p.Binding.StartedAt.Format(time.RFC3339Nano))}
+	f.logs[1] = []map[string]any{fakesub2api.UsageRow(1, p.Binding.StartedAt.Format(time.RFC3339Nano))}
 	before, err := s.CaptureUsage(ctx, token, input)
 	if err != nil {
 		t.Fatal(err)
 	}
 	first := savePool(t, s, token, PoolUpdate{PoolInput: poolInput(c, []ManagedAccount{a, b}, []Participant{p, q}, []string{"25", "25"})})
-	rows := []map[string]any{usageRow(9, first.EffectiveAt.Add(-time.Nanosecond).Format(time.RFC3339Nano)), usageRow(10, first.EffectiveAt.Format(time.RFC3339Nano)), usageRow(11, first.EffectiveAt.Format(time.RFC3339Nano)), usageRow(12, first.EffectiveAt.Format(time.RFC3339Nano)), usageRow(13, first.EffectiveAt.Format(time.RFC3339Nano))}
+	rows := []map[string]any{fakesub2api.UsageRow(9, first.EffectiveAt.Add(-time.Nanosecond).Format(time.RFC3339Nano)), fakesub2api.UsageRow(10, first.EffectiveAt.Format(time.RFC3339Nano)), fakesub2api.UsageRow(11, first.EffectiveAt.Format(time.RFC3339Nano)), fakesub2api.UsageRow(12, first.EffectiveAt.Format(time.RFC3339Nano)), fakesub2api.UsageRow(13, first.EffectiveAt.Format(time.RFC3339Nano))}
 	rows[2]["user_id"], rows[3]["user_id"], rows[4]["user_id"] = 22, 23, nil
 	second := savePool(t, s, token, PoolUpdate{ID: first.PoolID, Revision: first.Revision, PoolInput: poolInput(c, []ManagedAccount{a, b}, []Participant{p, q}, []string{"75", "25"})})
-	rows = append(rows, usageRow(14, second.EffectiveAt.Add(-time.Nanosecond).Format(time.RFC3339Nano)), usageRow(15, second.EffectiveAt.Format(time.RFC3339Nano)))
+	rows = append(rows, fakesub2api.UsageRow(14, second.EffectiveAt.Add(-time.Nanosecond).Format(time.RFC3339Nano)), fakesub2api.UsageRow(15, second.EffectiveAt.Format(time.RFC3339Nano)))
 	f.mu.Lock()
 	f.logs[1] = rows
-	other := usageRow(1, second.EffectiveAt.Format(time.RFC3339Nano))
+	other := fakesub2api.UsageRow(1, second.EffectiveAt.Format(time.RFC3339Nano))
 	other["account_id"] = 2
 	f.logs[2] = []map[string]any{other}
 	f.mu.Unlock()

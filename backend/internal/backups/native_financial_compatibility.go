@@ -120,7 +120,7 @@ func legacyFileTable(table tableSchema) tableSchema {
 		}
 	}
 	table.Columns = slices.DeleteFunc(table.Columns, func(c column) bool {
-		return contains([]string{"blob_id", "file_bytes", "snapshot_basis", "cleared_tables", "before_download_proof"}, c.Name)
+		return slices.Contains([]string{"blob_id", "file_bytes", "snapshot_basis", "cleared_tables", "before_download_proof"}, c.Name)
 	})
 	table.Constraints = slices.DeleteFunc(table.Constraints, func(c string) bool {
 		name, _, _ := strings.Cut(strings.TrimPrefix(c, table.Name+"_"), ":")

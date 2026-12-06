@@ -3,8 +3,6 @@ package connection
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/identifier"
 )
 
 const controlledPricingGroup = `{"id":1,"name":"Owned group","platform":"openai","status":"active","account_count":2,"created_at":"2026-11-01T00:00:00Z","updated_at":"2026-11-01T01:00:00Z","rate_multiplier":1.25,"force_openai_fast":false,"free_openai_fast":false,"long_context_pricing_enabled":true,"model_pricing":[{"platform":"openai","models":["model-a*"],"billing_mode":"token","input_price":0.1,"output_price":2,"cache_write_price":null,"cache_write_1h_price":null,"cache_read_price":null,"image_input_price":null,"image_output_price":null,"per_request_price":null,"fast_multiplier":2,"flex_multiplier":0.5,"reasoning_effort_multipliers":{"high":2},"intervals":[{"min_tokens":0,"max_tokens":1000,"input_multiplier":1.5}],"time_pricing":{"timezone":"UTC","weekdays_only":true,"periods":[{"start_time":"08:00","end_time":"09:00","multiplier":1.5}]}}],"credentials":{"secret":"PRIVATE_NATIVE_BODY"}}`
@@ -143,11 +142,11 @@ func newPricingFixture(t *testing.T) *pricingFixture {
 
 func pricingRequestID(t *testing.T) string {
 	t.Helper()
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
+	id, err := identifier.New()
+	if err != nil {
 		t.Fatal(err)
 	}
-	return base64.RawURLEncoding.EncodeToString(b)
+	return id
 }
 func pricingInput(t *testing.T, f *pricingFixture, group string, changes ...PricingChange) PricingApplyInput {
 	t.Helper()

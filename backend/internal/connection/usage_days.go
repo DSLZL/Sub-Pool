@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/timeutil"
 )
 
 type UsageDay struct {
@@ -140,7 +141,7 @@ func (s *Service) usageDays(ctx context.Context, token string, input UsageCaptur
 			total := strconv.FormatInt(checkpoint.Total, 10)
 			status.Total = &total
 		}
-		status.CompletedAt = utc(status.CompletedAt)
+		status.CompletedAt = timeutil.UTC(status.CompletedAt)
 		switch {
 		case revision != c.Revision || !bytes.Equal(fingerprint, a.fingerprint):
 			status.State, status.Reason = "blocked", "BINDING_CHANGED"
@@ -149,7 +150,7 @@ func (s *Service) usageDays(ctx context.Context, token string, input UsageCaptur
 			(!scheduled || !policy.Enabled || !a.Monitoring || !checkpoint.Weekly.current(a, c, now)):
 			status.State, status.Reason = "blocked", "COLLECTION_DISABLED"
 		case status.State != "complete" && status.State != "blocked" && status.Reason != "SCOPED_READ":
-			status.NextAttempt = utc(&retry)
+			status.NextAttempt = timeutil.UTC(&retry)
 		}
 		result.Days = append(result.Days, status)
 	}

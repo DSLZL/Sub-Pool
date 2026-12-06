@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -281,10 +282,10 @@ func importOrder(ctx context.Context, tx pgx.Tx, shape schema) ([]string, error)
 		if err = rows.Scan(&name, &parent); err != nil {
 			break
 		}
-		if !contains(businessTables, name) {
+		if !slices.Contains(businessTables, name) {
 			continue
 		}
-		if !contains(businessTables, parent) {
+		if !slices.Contains(businessTables, parent) {
 			err = ErrSchema
 			break
 		}

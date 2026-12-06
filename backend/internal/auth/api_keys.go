@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/audit"
+	"sub-pool/backend/internal/identifier"
 	"sub-pool/backend/internal/telemetry"
 )
 
@@ -136,7 +137,7 @@ func (s *Service) IssueAPIKey(ctx context.Context, token, name, mode string) (AP
 	if mode == "management" && owner.Role != "admin" {
 		return out, ErrForbidden
 	}
-	id, err := randomValue(16)
+	id, err := identifier.New()
 	if err != nil {
 		return out, err
 	}

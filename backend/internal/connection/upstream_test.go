@@ -18,10 +18,6 @@ func respond(w http.ResponseWriter, data any) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": data})
 }
 
-func accountData(id int) map[string]any {
-	return fakesub2api.AccountData(id)
-}
-
 func validUpstream(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "writes forbidden", 500)
@@ -42,7 +38,7 @@ func validUpstream(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("page_size") == "100" {
 			size = 100
 		}
-		items := []any{accountData(1)}
+		items := []any{fakesub2api.AccountData(1)}
 		if r.URL.Path == "/api/v1/admin/users" {
 			items = []any{map[string]any{"id": 1, "balance": 0}}
 		} else if r.URL.Path == "/api/v1/admin/usage" {
@@ -377,7 +373,7 @@ func TestUpstreamEnvelopeRequiresUnambiguousCanonicalFields(t *testing.T) {
 }
 
 func TestAccountProjectionDoesNotExposeCredentialsOrConfirmShadowResources(t *testing.T) {
-	body, _ := json.Marshal(accountData(922))
+	body, _ := json.Marshal(fakesub2api.AccountData(922))
 	account, ok := projectAccount(body)
 	if !ok || account.Eligibility != "unverified" || account.UpstreamID != "922" {
 		t.Fatal("OAuth list entry incorrectly accepted as an independent quota resource")

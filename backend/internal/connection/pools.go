@@ -2,8 +2,6 @@ package connection
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"regexp"
 	"slices"
@@ -17,6 +15,7 @@ import (
 	"sub-pool/backend/internal/allocation"
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/identifier"
 )
 
 const shareTotal int64 = 100000000
@@ -267,11 +266,11 @@ func (s *Service) SavePool(ctx context.Context, token string, input PoolUpdate) 
 	}
 	action := "pool.update"
 	if creating {
-		raw := make([]byte, 16)
-		if _, err = rand.Read(raw); err != nil {
+		input.ID, err = identifier.New()
+		if err != nil {
 			return PoolContract{}, err
 		}
-		input.ID, action = base64.RawURLEncoding.EncodeToString(raw), "pool.create"
+		action = "pool.create"
 	}
 	id, err := appendPoolContract(ctx, tx, actor.ID, input.ID, input.Revision, input.Name, input.Enabled, input.SourceID, input.ConnectionRevision, accounts, participants, action, time.Now())
 	if err != nil {

@@ -3,7 +3,6 @@ package connection
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -133,35 +132,44 @@ func finishPricing(ctx context.Context, tx pgx.Tx, identity *auth.Service, token
 	return tx.Commit(ctx)
 }
 
-func (s *Service) pricingGate(ctx context.Context, tx pgx.Tx, token string, in PricingControlInput) (storedConfig, string, string, pricingNative, string, string, error) {
-	var native pricingNative
+type pricingPreflight struct {
+	config       storedConfig
+	kind, secret string
+	native       pricingNative
+	grantID      string
+	reason       string
+}
+
+func (s *Service) pricingGate(ctx context.Context, tx pgx.Tx, token string, in PricingControlInput) (pricingPreflight, error) {
+	var out pricingPreflight
 	if _, err := s.auth.AuthorizeAdminSession(ctx, tx, token); err != nil {
-		return storedConfig{}, "", "", native, "", "", err
+		return out, err
 	}
-	c, kind, secret, err := s.pricingConfig(ctx, tx, token, in.Revision, in.SourceID)
+	var err error
+	out.config, out.kind, out.secret, err = s.pricingConfig(ctx, tx, token, in.Revision, in.SourceID)
 	if err != nil {
-		return c, kind, secret, native, "", "", err
+		return out, err
 	}
-	grantID, reason, err := s.writeGrant(ctx, tx, c, writePricing, false)
-	if err != nil || reason != "" {
-		return c, kind, secret, native, grantID, reason, err
+	out.grantID, out.reason, err = s.writeGrant(ctx, tx, out.config, writePricing, false)
+	if err != nil || out.reason != "" {
+		return out, err
 	}
-	mode, check := s.upstream.readRunMode(ctx, c.BaseURL, kind, secret)
+	mode, check := s.upstream.readRunMode(ctx, out.config.BaseURL, out.kind, out.secret)
 	if check.State != "available" || mode == nil || *mode != "standard" {
-		return c, kind, secret, native, grantID, "STANDARD_ADMIN_REQUIRED", nil
+		out.reason = "STANDARD_ADMIN_REQUIRED"
+		return out, nil
 	}
-	body, check := s.upstream.get(ctx, c.BaseURL, "/api/v1/admin/groups/"+in.GroupID, kind, secret, "pricing.group.read", true)
+	body, check := s.upstream.get(ctx, out.config.BaseURL, "/api/v1/admin/groups/"+in.GroupID, out.kind, out.secret, "pricing.group.read", true)
 	var ok bool
 	if check.State == "available" {
-		native, ok = inspectPricingNative(body, in.GroupID, secret)
+		out.native, ok = inspectPricingNative(body, in.GroupID, out.secret)
 	}
 	if !ok {
-		return c, kind, secret, native, grantID, "TRUSTED_GROUP_STATE_REQUIRED", nil
+		out.reason = "TRUSTED_GROUP_STATE_REQUIRED"
+		return out, nil
 	}
-	if _, err = s.auth.AuthorizeAdminSession(ctx, tx, token); err != nil {
-		return c, kind, secret, native, grantID, "", err
-	}
-	return c, kind, secret, native, grantID, "", nil
+	_, err = s.auth.AuthorizeAdminSession(ctx, tx, token)
+	return out, err
 }
 
 func validPricingControl(in PricingControlInput) bool {
@@ -177,14 +185,14 @@ func (s *Service) GetPricingControl(ctx context.Context, token string, in Pricin
 		return PricingControl{}, err
 	}
 	defer tx.Rollback(ctx)
-	_, _, _, native, _, reason, err := s.pricingGate(ctx, tx, token, in)
+	gate, err := s.pricingGate(ctx, tx, token, in)
 	if err != nil {
 		return PricingControl{}, err
 	}
-	out := PricingControl{Version: "pricing-control-v1", SourceID: in.SourceID, ConnectionRevision: in.Revision, GroupID: in.GroupID, Reason: reason, CheckedAt: time.Now().UTC()}
-	if reason == "" {
-		out.Fingerprint = &native.Fingerprint
-		body, _ := json.Marshal(native.Values)
+	out := PricingControl{Version: "pricing-control-v1", SourceID: in.SourceID, ConnectionRevision: in.Revision, GroupID: in.GroupID, Reason: gate.reason, CheckedAt: time.Now().UTC()}
+	if gate.reason == "" {
+		out.Fingerprint = &gate.native.Fingerprint
+		body, _ := json.Marshal(gate.native.Values)
 		configuration, valid := projectPricingConfiguration(body, "")
 		if !valid {
 			return PricingControl{}, errors.New("invalid trusted pricing projection")
@@ -202,33 +210,6 @@ func (s *Service) GetPricingControl(ctx context.Context, token string, in Pricin
 		err = finishPricing(ctx, tx, s.auth, token)
 	}
 	return out, err
-}
-
-func (s *Service) lockPricing(ctx context.Context, source, group string) (*pgxpool.Conn, error) {
-	conn, err := s.pool.Acquire(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var locked bool
-	err = conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended('pricing:' || $1 || ':' || $2,0))`, source, group).Scan(&locked)
-	if err != nil || !locked {
-		conn.Release()
-		if err == nil {
-			err = auth.ErrConflict
-		}
-		return nil, err
-	}
-	return conn, nil
-}
-
-func unlockPricing(conn *pgxpool.Conn, source, group string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	var unlocked bool
-	if err := conn.QueryRow(ctx, `SELECT pg_advisory_unlock(hashtextextended('pricing:' || $1 || ':' || $2,0))`, source, group).Scan(&unlocked); err != nil || !unlocked {
-		_ = conn.Conn().Close(ctx)
-	}
-	conn.Release()
 }
 
 func pricingEvent(ctx context.Context, tx pgx.Tx, p PricingOperation, actor string) error {
@@ -289,11 +270,11 @@ func (s *Service) ApplyPricing(ctx context.Context, token string, in PricingAppl
 	if err != nil {
 		return PricingOperation{}, err
 	}
-	conn, err := s.lockPricing(ctx, in.SourceID, in.GroupID)
+	conn, unlock, err := tryAdvisoryLock(ctx, s.pool, "pricing:"+in.SourceID+":"+in.GroupID)
 	if err != nil {
 		return PricingOperation{}, err
 	}
-	defer unlockPricing(conn, in.SourceID, in.GroupID)
+	defer unlock()
 	tx, err = conn.Begin(ctx)
 	if err != nil {
 		return PricingOperation{}, err
@@ -302,9 +283,7 @@ func (s *Service) ApplyPricing(ctx context.Context, token string, in PricingAppl
 	if _, err = s.auth.AuthorizeAdminSession(ctx, tx, token); err != nil {
 		return PricingOperation{}, err
 	}
-	body, _ := json.Marshal(in)
-	hash := sha256.Sum256(body)
-	digest := hex.EncodeToString(hash[:])
+	digest, _ := requestDigest(in)
 	var prior, priorDigest string
 	err = tx.QueryRow(ctx, `SELECT id::text,request_digest FROM pricing_changes WHERE actor_id=$1 AND request_id=$2`, actor.ID, in.RequestID).Scan(&prior, &priorDigest)
 	if err == nil {
@@ -320,11 +299,12 @@ func (s *Service) ApplyPricing(ctx context.Context, token string, in PricingAppl
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return PricingOperation{}, err
 	}
-	_, _, _, before, grantID, reason, err := s.pricingGate(ctx, tx, token, in.PricingControlInput)
+	gate, err := s.pricingGate(ctx, tx, token, in.PricingControlInput)
 	if err != nil {
 		return PricingOperation{}, err
 	}
-	if reason != "" || before.Fingerprint != in.ExpectedFingerprint {
+	before := gate.native
+	if gate.reason != "" || before.Fingerprint != in.ExpectedFingerprint {
 		return PricingOperation{}, auth.ErrConflict
 	}
 	target, _, err := pricingTarget(before, in.Changes)
@@ -344,7 +324,7 @@ func (s *Service) ApplyPricing(ctx context.Context, token string, in PricingAppl
 	if err != nil {
 		return PricingOperation{}, err
 	}
-	return s.executePricing(ctx, conn, token, actor.ID, grantID, p)
+	return s.executePricing(ctx, conn, token, actor.ID, gate.grantID, p)
 }
 
 func pricingPatch(before, target pricingNative) []byte {
@@ -375,7 +355,7 @@ func (s *Service) executePricing(ctx context.Context, conn *pgxpool.Conn, token,
 	if !reverting && p.State != "applying" {
 		return PricingOperation{}, auth.ErrConflict
 	}
-	c, kind, secret, current, _, reason, err := s.pricingGate(ctx, tx, token, PricingControlInput{Revision: p.ConnectionRevision, SourceID: p.SourceID, GroupID: p.GroupID})
+	gate, err := s.pricingGate(ctx, tx, token, PricingControlInput{Revision: p.ConnectionRevision, SourceID: p.SourceID, GroupID: p.GroupID})
 	if err != nil {
 		return PricingOperation{}, err
 	}
@@ -386,13 +366,14 @@ func (s *Service) executePricing(ctx context.Context, conn *pgxpool.Conn, token,
 		}
 		before, target = *p.after, p.before
 	}
-	if reason == "" && current.Fingerprint == before.Fingerprint {
-		reason, err = s.checkWriteDispatch(ctx, tx, c, writePricing, grantID)
+	reason := gate.reason
+	if reason == "" && gate.native.Fingerprint == before.Fingerprint {
+		reason, err = s.checkWriteDispatch(ctx, tx, gate.config, writePricing, grantID)
 		if err != nil {
 			return PricingOperation{}, err
 		}
 	}
-	if reason != "" || current.Fingerprint != before.Fingerprint {
+	if reason != "" || gate.native.Fingerprint != before.Fingerprint {
 		p.State, p.Reason = "conflict", "PRECONDITION_CHANGED"
 		if reason == writeGrantNeeded || reason == writesDisabled {
 			p.Reason = reason
@@ -404,6 +385,7 @@ func (s *Service) executePricing(ctx context.Context, conn *pgxpool.Conn, token,
 		if _, err = s.auth.AuthorizeAdminSession(ctx, tx, token); err != nil {
 			return PricingOperation{}, err
 		}
+		c, kind, secret := gate.config, gate.kind, gate.secret
 		body, write := s.upstream.request(ctx, http.MethodPut, c.BaseURL, "/api/v1/admin/groups/"+p.GroupID, kind, secret, "pricing.group.write", pricingPatch(before, target), true)
 		p.State, p.Reason = "needs_review", "WRITE_RESULT_UNKNOWN"
 		if write.State == "denied" {
@@ -442,11 +424,11 @@ func (s *Service) RevertPricing(ctx context.Context, token string, in PricingOpe
 	if err != nil {
 		return PricingOperation{}, err
 	}
-	conn, err := s.lockPricing(ctx, p.SourceID, p.GroupID)
+	conn, unlock, err := tryAdvisoryLock(ctx, s.pool, "pricing:"+p.SourceID+":"+p.GroupID)
 	if err != nil {
 		return PricingOperation{}, err
 	}
-	defer unlockPricing(conn, p.SourceID, p.GroupID)
+	defer unlock()
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return PricingOperation{}, err
@@ -589,11 +571,11 @@ func (s *Service) ReviewPricing(ctx context.Context, token string, in PricingRev
 	if err != nil {
 		return PricingOperation{}, err
 	}
-	conn, err := s.lockPricing(ctx, p.SourceID, p.GroupID)
+	conn, unlock, err := tryAdvisoryLock(ctx, s.pool, "pricing:"+p.SourceID+":"+p.GroupID)
 	if err != nil {
 		return PricingOperation{}, err
 	}
-	defer unlockPricing(conn, p.SourceID, p.GroupID)
+	defer unlock()
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return PricingOperation{}, err
@@ -641,7 +623,7 @@ func (s *Service) recoverPricingIntents(ctx context.Context) error {
 		return err
 	}
 	for _, candidate := range items {
-		conn, e := s.lockPricing(ctx, candidate.source, candidate.group)
+		conn, unlock, e := tryAdvisoryLock(ctx, s.pool, "pricing:"+candidate.source+":"+candidate.group)
 		if errors.Is(e, auth.ErrConflict) {
 			continue
 		}
@@ -649,7 +631,7 @@ func (s *Service) recoverPricingIntents(ctx context.Context) error {
 			return e
 		}
 		err = func() error {
-			defer unlockPricing(conn, candidate.source, candidate.group)
+			defer unlock()
 			tx, e := conn.Begin(ctx)
 			if e != nil {
 				return e

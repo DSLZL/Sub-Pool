@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/timeutil"
 )
 
 var contentID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
@@ -42,21 +43,19 @@ func (s *Service) Catalog(ctx context.Context, token string) (Catalog, error) {
 	}
 	for _, g := range guides() {
 		if actor.Role == "admin" || g.Audience == "all" || g.Audience == "scoped" && slices.Contains(features, g.Feature) {
+			g.Steps = slices.Clone(g.Steps)
 			out.Guides = append(out.Guides, g)
 		}
 	}
 	if actor.Role == "admin" {
-		out.Announcements = announcements()
+		out.Announcements = slices.Clone(announcements())
 		for i := range out.Announcements {
 			a := &out.Announcements[i]
 			err = tx.QueryRow(ctx, "SELECT read_at FROM announcement_reads WHERE user_id=$1 AND announcement_id=$2 AND content_sha256=$3", actor.ID, a.ID, a.ContentSHA256).Scan(&a.ReadAt)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return Catalog{}, err
 			}
-			if a.ReadAt != nil {
-				utc := a.ReadAt.UTC()
-				a.ReadAt = &utc
-			}
+			a.ReadAt = timeutil.UTC(a.ReadAt)
 		}
 		_, err = s.auth.AuthorizeAdminSession(ctx, tx, token)
 	} else {

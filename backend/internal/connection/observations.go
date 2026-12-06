@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/timeutil"
 )
 
 type ObservationRecord struct {
@@ -63,7 +64,7 @@ func scanObservation(row pgx.Row) (ObservationRecord, error) {
 	if err == nil {
 		err = json.Unmarshal(body, &item.Snapshot)
 	}
-	item.ReviewedAt = utc(item.ReviewedAt)
+	item.ReviewedAt = timeutil.UTC(item.ReviewedAt)
 	return item, err
 }
 
@@ -131,22 +132,13 @@ func (s *Service) listObservations(ctx context.Context, token string, input Obse
 	if err != nil {
 		return ObservationUsagePage{}, err
 	}
-	result := ObservationUsagePage{ObservationPage: ObservationPage{Records: []ObservationRecord{}, QueryStartAt: start, QueryEndAt: end, TimeBasis: "received_at"}, UsageEvidence: []ObservationUsageEvidence{}}
-	for rows.Next() {
-		item, e := scanObservation(rows)
-		if e != nil {
-			err = e
-			break
-		}
-		result.Records = append(result.Records, item)
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
+	records, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (ObservationRecord, error) {
+		return scanObservation(row)
+	})
 	if err != nil {
 		return ObservationUsagePage{}, err
 	}
+	result := ObservationUsagePage{ObservationPage: ObservationPage{Records: records, QueryStartAt: start, QueryEndAt: end, TimeBasis: "received_at"}, UsageEvidence: []ObservationUsageEvidence{}}
 	if len(result.Records) > input.Limit {
 		result.Records = result.Records[:input.Limit]
 		result.NextAfter = &result.Records[input.Limit-1].ID
@@ -213,18 +205,7 @@ func readObservationBasis(ctx context.Context, tx pgx.Tx, item ObservationRecord
 	if err != nil {
 		return result, err
 	}
-	ids := []string{}
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			break
-		}
-		ids = append(ids, id)
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
 		return result, err
 	}
@@ -239,21 +220,14 @@ func readObservationBasis(ctx context.Context, tx pgx.Tx, item ObservationRecord
 	if err != nil {
 		return result, err
 	}
-	var total int64
-	for rows.Next() {
-		var member ObservationMember
-		var units int64
-		if err = rows.Scan(&member.ParticipantID, &member.Name, &units); err != nil {
-			break
-		}
+	var member ObservationMember
+	var units, total int64
+	_, err = pgx.ForEachRow(rows, []any{&member.ParticipantID, &member.Name, &units}, func() error {
 		total += units
 		member.SharePercent = sharePercent(units)
 		result.Members = append(result.Members, member)
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
+		return nil
+	})
 	if err != nil {
 		return result, err
 	}
@@ -354,22 +328,13 @@ func (s *Service) ListObservationEvents(ctx context.Context, token, account, aft
 	if err != nil {
 		return ObservationEventPage{}, err
 	}
-	result := ObservationEventPage{AccountID: account, Events: []ObservationEvent{}}
-	for rows.Next() {
-		event, e := scanObservationEvent(rows, access.AllData)
-		if e != nil {
-			err = e
-			break
-		}
-		result.Events = append(result.Events, event)
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
+	events, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (ObservationEvent, error) {
+		return scanObservationEvent(row, access.AllData)
+	})
 	if err != nil {
 		return ObservationEventPage{}, err
 	}
+	result := ObservationEventPage{AccountID: account, Events: events}
 	if len(result.Events) > limit {
 		result.Events = result.Events[:limit]
 		result.NextAfter = &result.Events[limit-1].ID

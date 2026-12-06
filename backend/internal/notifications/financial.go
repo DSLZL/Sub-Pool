@@ -70,7 +70,7 @@ func nativeFinancialEnabled(c storedConfig, source string) bool {
 
 // ReadNativePolicy is a scheduling hint. RecordFinancial and dispatch recheck the saved revision.
 func ReadNativePolicy(ctx context.Context, tx pgx.Tx, source string) (string, Preferences, error) {
-	c, err := queryConfig(ctx, tx, "")
+	c, err := readConfig(ctx, tx, "")
 	if err != nil || !c.Enabled || !ready(c) || !nativeFinancialEnabled(c, source) {
 		return "", Preferences{}, err
 	}
@@ -146,7 +146,7 @@ func RecordFinancial(ctx context.Context, tx pgx.Tx, evidence FinancialEvidence,
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, enqueueLock); err != nil {
 		return err
 	}
-	c, err := readConfig(ctx, tx, false)
+	c, err := readConfig(ctx, tx, configShareLock)
 	if err != nil || !c.FinancialEnabled || evidence.Native != nil &&
 		(!nativeFinancialEnabled(c, evidence.SourceID) || c.Revision != evidence.Native.PolicyRevision) {
 		return err

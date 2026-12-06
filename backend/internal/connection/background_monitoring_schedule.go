@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"sub-pool/backend/internal/timeutil"
 )
 
 func (s *Service) readBackgroundTasks(ctx context.Context, tx pgx.Tx, policy MonitoringConfig, c storedConfig, quotaNext *time.Time) (map[string]BackgroundTask, error) {
@@ -59,7 +60,7 @@ func backgroundCollectionStatus(ctx context.Context, tx pgx.Tx, policy Monitorin
 		next = queued
 	}
 	task := backgroundTaskState(policy.Enabled || queued != nil, false, next)
-	task.LastRunAt = utc(started)
+	task.LastRunAt = timeutil.UTC(started)
 	if failed != nil {
 		task.LastError = &BackgroundTaskError{At: failed.UTC(), Code: safeBackgroundReason(reason)}
 	}

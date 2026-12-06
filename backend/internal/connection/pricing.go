@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
@@ -118,7 +119,7 @@ func pricingPage(body json.RawMessage, page int) (pageData, *string, *int, bool)
 }
 
 func (s *Service) ListPricingGroups(ctx context.Context, token string, input PricingGroupsInput) (PricingGroups, error) {
-	if !validRevision(input.Revision) || input.SourceID == "" || input.Page < 1 || input.Page > 2147483647 || input.Search != "" && !pricingText(input.Search, 100, "") {
+	if !validRevision(input.Revision) || input.SourceID == "" || input.Page < 1 || input.Page > 2147483647 || input.Search != "" && !safeText(input.Search, 100, "") {
 		return PricingGroups{}, auth.ErrInput
 	}
 	tx, _, err := s.begin(ctx, token, true)
@@ -187,12 +188,9 @@ func (s *Service) ReadPricingGroup(ctx context.Context, token string, input Pric
 				var associations struct {
 					GroupIDs []int64 `json:"group_ids"`
 				}
-				member := false
-				if decode(item, &associations) == nil {
-					for _, id := range associations.GroupIDs {
-						member = member || strconv.FormatInt(id, 10) == input.GroupID
-					}
-				}
+				member := decode(item, &associations) == nil && slices.ContainsFunc(associations.GroupIDs, func(id int64) bool {
+					return strconv.FormatInt(id, 10) == input.GroupID
+				})
 				if !valid || account.Platform != "openai" || !member || seen[account.UpstreamID] {
 					ok = false
 					break
@@ -214,7 +212,7 @@ func (s *Service) ReadPricingGroup(ctx context.Context, token string, input Pric
 }
 
 func (s *Service) ReadPricingDefault(ctx context.Context, token string, input PricingDefaultInput) (PricingDefault, error) {
-	if !validRevision(input.Revision) || input.SourceID == "" || !pricingText(input.Model, 256, "") {
+	if !validRevision(input.Revision) || input.SourceID == "" || !safeText(input.Model, 256, "") {
 		return PricingDefault{}, auth.ErrInput
 	}
 	tx, _, err := s.begin(ctx, token, true)

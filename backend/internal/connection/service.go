@@ -2,10 +2,7 @@ package connection
 
 import (
 	"context"
-	"crypto/aes"
 	"crypto/cipher"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/netip"
@@ -21,6 +18,8 @@ import (
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
 	"sub-pool/backend/internal/database"
+	"sub-pool/backend/internal/identifier"
+	"sub-pool/backend/internal/secretbox"
 	"sub-pool/backend/internal/telemetry"
 )
 
@@ -48,14 +47,11 @@ func NewWithUpstreamTimeouts(pool *pgxpool.Pool, identity *auth.Service, key []b
 		if len(key) != 32 {
 			return nil, errors.New("secret storage key must contain exactly 32 bytes")
 		}
-		block, err := aes.NewCipher(key)
+		box, err := secretbox.New(key)
 		if err != nil {
 			return nil, err
 		}
-		s.aead, err = cipher.NewGCM(block)
-		if err != nil {
-			return nil, err
-		}
+		s.aead = box
 	}
 	return s, nil
 }
@@ -242,11 +238,7 @@ func (s *Service) encrypt(source, kind, value string) ([]byte, error) {
 	if s.aead == nil {
 		return nil, ErrSecretStorage
 	}
-	nonce := make([]byte, s.aead.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return nil, err
-	}
-	return s.aead.Seal(nonce, nonce, []byte(value), []byte(source+":"+kind)), nil
+	return secretbox.Seal(s.aead, []byte(value), []byte(source+":"+kind))
 }
 
 func (s *Service) decrypt(c storedConfig) (string, string, error) {
@@ -256,11 +248,10 @@ func (s *Service) decrypt(c storedConfig) (string, string, error) {
 	if c.SourceID == nil || c.CredentialKind == nil || len(c.secret) == 0 {
 		return "", "", ErrNotConfigured
 	}
-	if s.aead == nil || len(c.secret) < s.aead.NonceSize() {
+	if s.aead == nil {
 		return "", "", ErrSecretStorage
 	}
-	n := s.aead.NonceSize()
-	value, err := s.aead.Open(nil, c.secret[:n], c.secret[n:], []byte(*c.SourceID+":"+*c.CredentialKind))
+	value, err := secretbox.Open(s.aead, c.secret, []byte(*c.SourceID+":"+*c.CredentialKind))
 	if err != nil {
 		return "", "", ErrSecretStorage
 	}
@@ -320,11 +311,10 @@ func (s *Service) Save(ctx context.Context, token string, input SaveInput) (Save
 		}
 	}
 	if changed {
-		id := make([]byte, 16)
-		if _, err = rand.Read(id); err != nil {
+		source, err := identifier.New()
+		if err != nil {
 			return SaveResult{}, err
 		}
-		source := base64.RawURLEncoding.EncodeToString(id)
 		c.SourceID, c.BaseURL = &source, base
 		if _, err = tx.Exec(ctx, `INSERT INTO connection_sources(id,base_url,created_at) VALUES ($1,$2,$3)`, source, base, time.Now().UTC()); err != nil {
 			return SaveResult{}, err

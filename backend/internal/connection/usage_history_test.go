@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/fakesub2api"
 )
 
 func TestUsageHistoryReusesCapturedFactsWithCalendarMonthsAndCurrentScopes(t *testing.T) {
@@ -68,16 +69,16 @@ func TestUsageHistoryReusesCapturedFactsWithCalendarMonthsAndCurrentScopes(t *te
 		return result
 	}
 	start, split, end := "2028-02-28T23:59:59.999999999Z", "2028-03-01T00:00:00.000000002Z", "2028-04-02T00:00:00Z"
-	first, second, third := usageRow(9, "2028-02-29T23:59:59.999999999Z"), usageRow(10, "2028-03-01T00:00:00Z"), usageRow(9007199254740993, "2028-03-01T00:00:00.000000001Z")
+	first, second, third := fakesub2api.UsageRow(9, "2028-02-29T23:59:59.999999999Z"), fakesub2api.UsageRow(10, "2028-03-01T00:00:00Z"), fakesub2api.UsageRow(9007199254740993, "2028-03-01T00:00:00.000000001Z")
 	second["user_id"], third["user_id"] = 22, nil
 	first["api_key_id"], third["api_key_id"] = 9, nil
 	ca := capture(a, start, split, []map[string]any{first, second, third})
-	fourth, zero := usageRow(11, split), usageRow(12, "2028-03-31T23:59:59.999999999Z")
+	fourth, zero := fakesub2api.UsageRow(11, split), fakesub2api.UsageRow(12, "2028-03-31T23:59:59.999999999Z")
 	fourth["actual_cost"] = nil
 	zero["total_cost"], zero["actual_cost"], zero["account_stats_cost"] = 0, 0, 0
 	fourth["api_key_id"], zero["api_key_id"] = 9, 10
 	cb := capture(a, split, "2028-04-01T00:00:00Z", []map[string]any{fourth, zero})
-	last := usageRow(1, "2028-04-01T00:00:00Z")
+	last := fakesub2api.UsageRow(1, "2028-04-01T00:00:00Z")
 	last["account_id"] = 2
 	last["api_key_id"] = 9
 	cc := capture(b, "2028-04-01T00:00:00Z", end, []map[string]any{last})
@@ -392,7 +393,7 @@ func TestUsageHistoryMidnightRollbackRetainsScopedFactsAndDisjointPeriods(t *tes
 	exec(t, db, `UPDATE participant_bindings SET started_at='1988-10-28T00:00:00Z'`)
 	stamps := []string{"1988-10-30T01:59:59.999999999Z", "1988-10-30T02:00:00Z", "1988-10-30T02:00:59.999999999Z", "1988-10-30T02:01:00Z", "1988-10-30T03:59:59.999999999Z", "1988-10-30T04:00:00Z"}
 	for i, at := range stamps {
-		row := usageRow(int64(i+1), at)
+		row := fakesub2api.UsageRow(int64(i+1), at)
 		row["total_cost"] = json.Number("0.000000000000000001")
 		if i == 0 || i == 1 || i == 5 {
 			row["total_cost"] = json.Number("0.004")

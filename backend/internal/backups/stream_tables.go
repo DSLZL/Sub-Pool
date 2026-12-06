@@ -5,9 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"math"
 	"reflect"
@@ -92,7 +92,7 @@ func captureStream(ctx context.Context, tx pgx.Tx, shape schema, scope string, s
 		if err != nil {
 			return footer, err
 		}
-		if contains(singletonTables, name) && count != 1 {
+		if slices.Contains(singletonTables, name) && count != 1 {
 			return footer, ErrInvalid
 		}
 		total += count
@@ -116,7 +116,7 @@ func captureStream(ctx context.Context, tx pgx.Tx, shape schema, scope string, s
 		}
 	}
 	footer.Manifest.Rows = strconv.FormatInt(total, 10)
-	footer.BodySHA256 = fmt.Sprintf("%x", digest.Sum(nil))
+	footer.BodySHA256 = hex.EncodeToString(digest.Sum(nil))
 	return footer, nil
 }
 
@@ -251,7 +251,7 @@ func (s *Service) loadStreamCandidate(ctx context.Context, tx pgx.Tx, shape sche
 		if err != nil {
 			return footer, err
 		}
-		if contains(singletonTables, name) && count != 1 {
+		if slices.Contains(singletonTables, name) && count != 1 {
 			return footer, ErrInvalid
 		}
 		total += count
@@ -267,7 +267,7 @@ func (s *Service) loadStreamCandidate(ctx context.Context, tx pgx.Tx, shape sche
 		!reflect.DeepEqual(footer.Migrations, meta.Migrations) || !reflect.DeepEqual(m.Excluded, archiveExclusions(sourceShape)) ||
 		m.Rows != strconv.FormatInt(total, 10) || !reflect.DeepEqual(m.Tables, counts) ||
 		m.SourceCutoff.Location() != time.UTC || m.SourceCutoff.Year() < 1970 || m.SourceCutoff.Year() > 9998 ||
-		footer.BodySHA256 != fmt.Sprintf("%x", digest.Sum(nil)) || footer.Pending == nil ||
+		footer.BodySHA256 != hex.EncodeToString(digest.Sum(nil)) || footer.Pending == nil ||
 		m.Scope == fullScope && len(footer.Pending) != 0 || footer.Sequences == nil {
 		return footer, ErrInvalid
 	}

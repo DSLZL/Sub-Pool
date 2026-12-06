@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"sub-pool/backend/internal/telemetry"
+	"sub-pool/backend/internal/timeutil"
 )
 
 const (
@@ -104,7 +105,7 @@ func backgroundTaskState(enabled, eligible bool, next *time.Time) BackgroundTask
 	case !enabled:
 		return BackgroundTask{State: "disabled"}
 	case next != nil:
-		return BackgroundTask{State: "scheduled", NextRunAt: utc(next)}
+		return BackgroundTask{State: "scheduled", NextRunAt: timeutil.UTC(next)}
 	case eligible:
 		return BackgroundTask{State: "unknown"}
 	default:
@@ -144,7 +145,7 @@ func (s *Service) GetMonitoringBackground(ctx context.Context, token string) (Mo
 		if !present || name == backgroundCollection || c.SourceID == nil || record.Source != *c.SourceID || record.Connection != c.Revision {
 			continue
 		}
-		task.LastRunAt, task.LastError = utc(record.LastRunAt), record.LastError
+		task.LastRunAt, task.LastError = timeutil.UTC(record.LastRunAt), record.LastError
 		if task.LastError != nil {
 			task.LastError.At = task.LastError.At.UTC()
 			task.LastError.Code = safeBackgroundReason(task.LastError.Code)

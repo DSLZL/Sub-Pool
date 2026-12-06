@@ -15,6 +15,7 @@ import (
 	"sub-pool/backend/internal/auth"
 	"sub-pool/backend/internal/connection"
 	"sub-pool/backend/internal/database"
+	"sub-pool/backend/internal/identifier"
 	"sub-pool/backend/internal/testdb"
 )
 
@@ -69,7 +70,7 @@ var exec = testdb.Exec
 
 func id(t *testing.T) string {
 	t.Helper()
-	value, err := newID()
+	value, err := identifier.New()
 	if err != nil {
 		t.Fatal(err)
 	}

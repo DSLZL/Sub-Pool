@@ -37,9 +37,9 @@ func walletNumber(raw json.RawMessage, frozen bool) (*string, bool) {
 		return nil, false
 	}
 	value := usageDecimal(n)
-	digits := strings.Split(strings.TrimPrefix(value, "-"), ".")
+	whole, fraction, _ := strings.Cut(strings.TrimPrefix(value, "-"), ".")
 	back, valid := new(big.Rat).SetString(value)
-	if len(digits[0]) > 38 || len(digits) == 2 && len(digits[1]) > 36 || !valid || back.Cmp(n) != 0 {
+	if len(whole) > 38 || len(fraction) > 36 || !valid || back.Cmp(n) != 0 {
 		return nil, false
 	}
 	return &value, true

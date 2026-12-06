@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/telemetry"
+	"sub-pool/backend/internal/timeutil"
 )
 
 type walletWritePreflight struct {
@@ -41,7 +42,7 @@ func readWeeklyWalletPreflight(ctx context.Context, tx pgx.Tx, c storedConfig) (
 	if errors.Is(err, pgx.ErrNoRows) {
 		return out, nil
 	}
-	out.CheckedAt = utc(out.CheckedAt)
+	out.CheckedAt = timeutil.UTC(out.CheckedAt)
 	if reason != nil {
 		blocker := weeklyIssuanceBlock(*reason)
 		out.BlockedReason = &blocker

@@ -3,8 +3,6 @@ package connection
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -17,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/identifier"
 )
 
 type dispatchFixture struct {
@@ -123,11 +122,11 @@ func newDispatchFixture(t *testing.T, enabled bool) *dispatchFixture {
 
 func dispatchRequest(t *testing.T, f *dispatchFixture) DispatchPauseInput {
 	t.Helper()
-	id := make([]byte, 16)
-	if _, err := rand.Read(id); err != nil {
+	id, err := identifier.New()
+	if err != nil {
 		t.Fatal(err)
 	}
-	return DispatchPauseInput{AccountReadInput: readInput(f.a, f.c), RequestID: base64.RawURLEncoding.EncodeToString(id), RestoreAt: time.Now().UTC().Add(time.Hour), AcknowledgeAccountWide: true}
+	return DispatchPauseInput{AccountReadInput: readInput(f.a, f.c), RequestID: id, RestoreAt: time.Now().UTC().Add(time.Hour), AcknowledgeAccountWide: true}
 }
 
 func pauseDispatch(t *testing.T, f *dispatchFixture) DispatchPause {

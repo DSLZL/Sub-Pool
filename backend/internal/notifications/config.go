@@ -2,9 +2,7 @@ package notifications
 
 import (
 	"context"
-	"crypto/aes"
 	"crypto/cipher"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -23,7 +21,9 @@ import (
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
 	"sub-pool/backend/internal/database"
+	"sub-pool/backend/internal/secretbox"
 	"sub-pool/backend/internal/telemetry"
+	"sub-pool/backend/internal/timeutil"
 )
 
 var ErrSecretStorage = &auth.Failure{Status: 503, Code: "SECRET_STORAGE_UNAVAILABLE"}
@@ -48,14 +48,11 @@ func New(pool *pgxpool.Pool, identity *auth.Service, key []byte, allowLoopback b
 		if len(key) != 32 {
 			return nil, errors.New("secret storage key must contain exactly 32 bytes")
 		}
-		block, err := aes.NewCipher(key)
+		box, err := secretbox.New(key)
 		if err != nil {
 			return nil, err
 		}
-		s.aead, err = cipher.NewGCM(block)
-		if err != nil {
-			return nil, err
-		}
+		s.aead = box
 	}
 	return s, nil
 }
@@ -136,13 +133,6 @@ func validID(v string) bool {
 	b, e := base64.RawURLEncoding.DecodeString(v)
 	return e == nil && len(b) == 16 && localID.MatchString(v)
 }
-func utc(v *time.Time) *time.Time {
-	if v != nil {
-		t := v.UTC()
-		return &t
-	}
-	return nil
-}
 func mailbox(v string) bool {
 	if len(v) > 254 || !addressPattern.MatchString(v) || strings.Contains(v, "..") {
 		return false
@@ -155,14 +145,13 @@ func mailbox(v string) bool {
 	a, e := mail.ParseAddress(v)
 	return e == nil && a.Address == v && a.Name == "" && strings.Count(v, "@") == 1
 }
-func readConfig(ctx context.Context, tx pgx.Tx, write bool) (storedConfig, error) {
-	if write {
-		return queryConfig(ctx, tx, " FOR UPDATE")
-	}
-	return queryConfig(ctx, tx, " FOR SHARE")
-}
 
-func queryConfig(ctx context.Context, tx pgx.Tx, lock string) (storedConfig, error) {
+const (
+	configShareLock  = " FOR SHARE"
+	configUpdateLock = " FOR UPDATE"
+)
+
+func readConfig(ctx context.Context, tx pgx.Tx, lock string) (storedConfig, error) {
 	var c storedConfig
 	var prefs []byte
 	err := tx.QueryRow(ctx, `SELECT revision::text,enabled,financial_enabled,native_source_id,channel,from_address,recipient_address,smtp_host,smtp_port,smtp_tls,smtp_username,secret,preferences,dedupe_seconds,saved_at FROM notification_config WHERE singleton`+lock).Scan(&c.Revision, &c.Enabled, &c.FinancialEnabled, &c.nativeSourceID, &c.Channel, &c.From, &c.Recipient, &c.SMTP.Host, &c.SMTP.Port, &c.SMTP.TLS, &c.SMTP.Username, &c.secret, &prefs, &c.DedupeSeconds, &c.SavedAt)
@@ -170,7 +159,7 @@ func queryConfig(ctx context.Context, tx pgx.Tx, lock string) (storedConfig, err
 		err = json.Unmarshal(prefs, &c.Preferences)
 	}
 	c.SecretSet = len(c.secret) > 0
-	c.SavedAt = utc(c.SavedAt)
+	c.SavedAt = timeutil.UTC(c.SavedAt)
 	c.Capabilities = []Capability{{"balance_low", false, false, "FINANCIAL_BASIS_UNAVAILABLE"}, {"recommendation_changed", false, false, "FINANCIAL_BASIS_UNAVAILABLE"}, {"estimate_changed", false, false, "FINANCIAL_BASIS_UNAVAILABLE"}, {"collection_failed", true, c.Enabled && c.Preferences.CollectionFailed && ready(c), "CONFIRMED_COLLECTION_FAILURES_ONLY"}}
 	return c, err
 }
@@ -188,21 +177,16 @@ func (s *Service) encrypt(c Configuration, value string) ([]byte, error) {
 	if s.aead == nil {
 		return nil, ErrSecretStorage
 	}
-	nonce := make([]byte, s.aead.NonceSize())
-	if _, e := rand.Read(nonce); e != nil {
-		return nil, e
-	}
-	return s.aead.Seal(nonce, nonce, []byte(value), secretContext(c)), nil
+	return secretbox.Seal(s.aead, []byte(value), secretContext(c))
 }
 func (s *Service) decrypt(c storedConfig) (string, error) {
 	if !c.SecretSet {
 		return "", nil
 	}
-	if s.aead == nil || len(c.secret) < s.aead.NonceSize() {
+	if s.aead == nil {
 		return "", ErrSecretStorage
 	}
-	n := s.aead.NonceSize()
-	b, e := s.aead.Open(nil, c.secret[:n], c.secret[n:], secretContext(c.Configuration))
+	b, e := secretbox.Open(s.aead, c.secret, secretContext(c.Configuration))
 	if e != nil {
 		return "", ErrSecretStorage
 	}
@@ -255,7 +239,7 @@ func (s *Service) GetConfiguration(ctx context.Context, token string) (Configura
 	if e != nil {
 		return Configuration{}, e
 	}
-	c, e := readConfig(ctx, tx, false)
+	c, e := readConfig(ctx, tx, configShareLock)
 	if e == nil {
 		s.projectFinancialCapabilities(&c, available)
 	}
@@ -288,7 +272,7 @@ func (s *Service) SaveConfiguration(ctx context.Context, token string, in SaveIn
 	if e != nil {
 		return Configuration{}, e
 	}
-	old, e := readConfig(ctx, tx, true)
+	old, e := readConfig(ctx, tx, configUpdateLock)
 	if e != nil {
 		return Configuration{}, e
 	}
@@ -332,7 +316,7 @@ func (s *Service) SaveConfiguration(ctx context.Context, token string, in SaveIn
 	}
 	_, e = tx.Exec(ctx, `UPDATE notification_config SET revision=revision+1,enabled=$1,channel=$2,from_address=$3,recipient_address=$4,smtp_host=$5,smtp_port=$6,smtp_tls=$7,smtp_username=$8,secret=$9,preferences=$10,dedupe_seconds=$11,saved_at=$12,financial_enabled=$13,native_source_id=$14 WHERE singleton`, c.Enabled, c.Channel, c.From, c.Recipient, c.SMTP.Host, c.SMTP.Port, c.SMTP.TLS, c.SMTP.Username, c.secret, prefs, c.DedupeSeconds, time.Now().UTC(), c.FinancialEnabled, c.nativeSourceID)
 	if e == nil {
-		c, e = readConfig(ctx, tx, true)
+		c, e = readConfig(ctx, tx, configUpdateLock)
 	}
 	if e == nil {
 		s.projectFinancialCapabilities(&c, available)

@@ -1,6 +1,9 @@
 package connection
 
-import "time"
+import (
+	"cmp"
+	"time"
+)
 
 type weeklyWalletAccountKey struct {
 	PoolID    string `json:"pool_id"`
@@ -64,12 +67,6 @@ type weeklyWalletUse struct {
 	Cost    string
 }
 
-func weeklyWalletCycleOrder(left, right weeklyWalletCycle) bool {
-	if !left.End.Equal(right.End) {
-		return left.End.Before(right.End)
-	}
-	if left.PoolID != right.PoolID {
-		return left.PoolID < right.PoolID
-	}
-	return left.AccountID < right.AccountID
+func compareWeeklyWalletCycle(left, right weeklyWalletCycle) int {
+	return cmp.Or(left.End.Compare(right.End), cmp.Compare(left.PoolID, right.PoolID), cmp.Compare(left.AccountID, right.AccountID))
 }

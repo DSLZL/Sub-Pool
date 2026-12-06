@@ -200,7 +200,7 @@ func readWeeklyWalletShares(ctx context.Context, tx pgx.Tx, contract string) (ma
 }
 
 func (s *Service) discoverWeeklyWalletUsage(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, anchor string, cutoff time.Time) ([]weeklyWalletUsageRequest, error) {
-	now := time.Now().UTC()
+	now := s.monitoringNow()
 	if cutoff.After(now) || now.Sub(cutoff) > time.Duration(env.policy.StaleAfterSeconds)*time.Second {
 		return nil, nil
 	}

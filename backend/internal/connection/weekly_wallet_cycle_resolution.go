@@ -133,18 +133,36 @@ func selectWeeklyWalletCycle(cycle weeklyWalletCycle, observed time.Time, previo
 	return normalizeWeeklyIssuanceCycle(cycle, observed, previous)
 }
 
-func resolveWeeklyWalletCycle(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, account storedAccount,
-	pool weeklyWalletPool, view *NativeWeeklyCurrent, book weeklyIssuanceBook) (weeklyWalletCycle, *weeklyWalletCycleConflict, error) {
+type weeklyObservedCycle struct {
+	cycle       weeklyWalletCycle
+	identity    string
+	resolutions []weeklyWalletCycleResolution
+}
+
+func readObservedWeeklyCycle(ctx context.Context, tx pgx.Tx, account storedAccount, pool weeklyWalletPool, view *NativeWeeklyCurrent) (weeklyObservedCycle, error) {
 	key := weeklyWalletAccountKey{pool.ID, account.ID}
 	cycle := walletObservedCycle(key, view.Period)
 	identity := walletCycleIdentity(account, view)
 	resolutions, err := readWeeklyCycleResolutions(ctx, tx, key, account.SourceID, identity)
+	return weeklyObservedCycle{cycle: cycle, identity: identity, resolutions: resolutions}, err
+}
+
+func resolveWeeklyWalletCycle(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, account storedAccount,
+	pool weeklyWalletPool, view *NativeWeeklyCurrent, book weeklyIssuanceBook) (weeklyWalletCycle, *weeklyWalletCycleConflict, error) {
+	observed, err := readObservedWeeklyCycle(ctx, tx, account, pool, view)
 	if err != nil {
-		return cycle, nil, err
+		return observed.cycle, nil, err
 	}
-	applyWeeklyCycleResolutions(book, key, resolutions)
+	return observed.resolve(ctx, tx, env, account, pool, view, book)
+}
+
+func (observed weeklyObservedCycle) resolve(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, account storedAccount,
+	pool weeklyWalletPool, view *NativeWeeklyCurrent, book weeklyIssuanceBook) (weeklyWalletCycle, *weeklyWalletCycleConflict, error) {
+	cycle := observed.cycle
+	key := cycle.weeklyWalletAccountKey
+	applyWeeklyCycleResolutions(book, key, observed.resolutions)
 	previous := latestWeeklyCyclePosition(book, key)
-	if resolved, ok := selectWeeklyWalletCycle(cycle, view.Observation.At, previous, resolutions); ok {
+	if resolved, ok := selectWeeklyWalletCycle(cycle, view.Observation.At, previous, observed.resolutions); ok {
 		return resolved, nil, nil
 	}
 	review := &weeklyWalletCycleConflict{
@@ -154,7 +172,7 @@ func resolveWeeklyWalletCycle(ctx context.Context, tx pgx.Tx, env weeklyWalletGr
 	var point NativeWeeklyPoint
 	var seconds, nanos int64
 	windowEnd := previous.End
-	err = tx.QueryRow(ctx, `SELECT observation_id::text,observed_seconds,observed_nanoseconds,used_percent
+	err := tx.QueryRow(ctx, `SELECT observation_id::text,observed_seconds,observed_nanoseconds,used_percent
 		FROM weekly_observation_projections WHERE account_id=$1 AND source_id=$2 AND NOT excluded AND used_percent IS NOT NULL
 	AND period_end_seconds BETWEEN $3 AND $4 AND (observed_seconds,observed_nanoseconds) < ($5,$6)
 		ORDER BY observed_seconds DESC,observed_nanoseconds DESC,observation_id DESC LIMIT 1`,
@@ -183,7 +201,7 @@ func resolveWeeklyWalletCycle(ctx context.Context, tx pgx.Tx, env weeklyWalletGr
 			return cycle, nil, err
 		}
 	}
-	body, err := json.Marshal([]any{review, identity, account.Revision, pool.ContractID, env.config.Revision, env.member.Binding.ID, env.member.Revision})
+	body, err := json.Marshal([]any{review, observed.identity, account.Revision, pool.ContractID, env.config.Revision, env.member.Binding.ID, env.member.Revision})
 	if err != nil {
 		return cycle, nil, err
 	}
@@ -248,14 +266,12 @@ func (s *Service) ResolveWeeklyWalletCycle(ctx context.Context, token string, in
 	if !view.activeCycle(now) || view.State == "source_stale" {
 		return input, auth.ErrConflict
 	}
-	key := weeklyWalletAccountKey{p.ID, account.ID}
-	cycle := walletObservedCycle(key, view.Period)
-	identity := walletCycleIdentity(account, view)
-	resolutions, err := readWeeklyCycleResolutions(ctx, tx, key, account.SourceID, identity)
+	observed, err := readObservedWeeklyCycle(ctx, tx, account, p, view)
 	if err != nil {
 		return input, err
 	}
-	for _, r := range resolutions {
+	cycle, identity := observed.cycle, observed.identity
+	for _, r := range observed.resolutions {
 		if cycle.Start.Equal(r.current.Start) && cycle.End.Equal(r.current.End) {
 			if r.basis == input.Basis && r.decision == input.Decision {
 				return input, tx.Commit(ctx)
@@ -272,7 +288,7 @@ func (s *Service) ResolveWeeklyWalletCycle(ctx context.Context, token string, in
 	if err != nil {
 		return input, err
 	}
-	_, review, err := resolveWeeklyWalletCycle(ctx, tx, env, account, p, view, book)
+	_, review, err := observed.resolve(ctx, tx, env, account, p, view, book)
 	if err != nil {
 		return input, err
 	}

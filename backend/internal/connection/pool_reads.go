@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/timeutil"
 )
 
 const poolSummaryColumns = `c.id::text,c.pool_id,c.revision::text,c.name,c.enabled,c.source_id,c.connection_revision::text,c.effective_at,c.ended_at,p.revision::text`
@@ -35,7 +36,7 @@ func scanPoolSummary(row pgx.Row, c storedConfig, all bool) (PoolSummary, error)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = auth.ErrNotFound
 	}
-	p.EffectiveAt, p.EndedAt = p.EffectiveAt.UTC(), utc(p.EndedAt)
+	p.EffectiveAt, p.EndedAt = p.EffectiveAt.UTC(), timeutil.UTC(p.EndedAt)
 	p.IsCurrent = p.Revision == current
 	p.SourceCurrent = c.SourceID != nil && p.SourceID == *c.SourceID
 	p.Visibility = "scoped_members"

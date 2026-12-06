@@ -4,18 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
 )
 
 const usagePageSize = 100
-const usageMaxPages = 10
 
 type UsageCaptureInput struct {
 	AccountReadInput
@@ -58,166 +55,6 @@ func usageRangeDays(start, end string, days int) (time.Time, time.Time, bool) {
 	a, errA := time.Parse(time.RFC3339Nano, start)
 	b, errB := time.Parse(time.RFC3339Nano, end)
 	return a, b, errA == nil && errB == nil && strings.HasSuffix(start, "Z") && strings.HasSuffix(end, "Z") && a.Year() >= 1970 && b.Year() < 9999 && b.After(a) && b.Sub(a) <= time.Duration(days)*24*time.Hour
-}
-
-func (s *Service) CaptureUsage(ctx context.Context, token string, input UsageCaptureInput) (UsageCapture, error) {
-	start, end, valid := usageRange(input.StartAt, input.EndAt)
-	if !validAccountRead(input.AccountReadInput) || !valid {
-		return UsageCapture{}, auth.ErrInput
-	}
-	tx, actor, err := s.begin(ctx, token, true)
-	if err != nil {
-		return UsageCapture{}, err
-	}
-	defer tx.Rollback(ctx)
-	if _, err = readMonitoringConfig(ctx, tx, false); err != nil {
-		return UsageCapture{}, err
-	}
-	c, err := s.config(ctx, tx, false)
-	if err != nil {
-		return UsageCapture{}, err
-	}
-	a, err := readManaged(ctx, tx, input.ID, c, false)
-	if err != nil {
-		return UsageCapture{}, err
-	}
-	if !accountReadMatches(input.AccountReadInput, a, c) {
-		return UsageCapture{}, auth.ErrConflict
-	}
-	kind, secret, err := s.decrypt(c)
-	if err != nil {
-		return UsageCapture{}, err
-	}
-	if _, err = s.auth.AuthorizeAdmin(ctx, tx, token); err != nil {
-		return UsageCapture{}, err
-	}
-	result := UsageCapture{
-		AccountID: a.ID, SourceID: a.SourceID, ConnectionRevision: c.Revision, AccountRevision: a.Revision, UpstreamAccountID: a.UpstreamID,
-		StartAt: start, EndAt: end, StartedAt: time.Now().UTC(), State: "failed", SourceCurrent: true, ConnectionCurrent: true,
-		ScannedCount: "0", ObservedCount: "0", TimestampBasis: "native_created_at", Currency: "USD",
-		Limitations: []string{"RETENTION_UNVERIFIED", "OFFSET_SNAPSHOT_UNVERIFIED", "HISTORICAL_BILLING_PATH_UNKNOWN", "PARTICIPANT_MAPPING_UNAVAILABLE", "REQUEST_START_TIME_UNAVAILABLE"},
-	}
-	// Leave time for persistence and the final authority check after bounded network reads.
-	network, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	facts, scanned, lastID := []UsageFact{}, 0, int64(0)
-	query := url.Values{
-		"account_id": {a.UpstreamID}, "start_date": {start.Format("2006-01-02")}, "end_date": {end.Add(-time.Nanosecond).Format("2006-01-02")},
-		"timezone": {"UTC"}, "page_size": {strconv.Itoa(usagePageSize)}, "exact_total": {"true"}, "sort_by": {"id"}, "sort_order": {"asc"},
-	}
-	dayStart, _ := time.Parse("2006-01-02", query.Get("start_date"))
-	dayEnd, _ := time.Parse("2006-01-02", query.Get("end_date"))
-	dayEnd = dayEnd.AddDate(0, 0, 1)
-	for page := 1; page <= usageMaxPages; page++ {
-		if _, err = s.auth.AuthorizeAdmin(ctx, tx, token); err != nil {
-			return UsageCapture{}, err
-		}
-		query.Set("page", strconv.Itoa(page))
-		body, check := s.upstream.get(network, c.BaseURL, "/api/v1/admin/usage?"+query.Encode(), kind, secret, "usage.read", true)
-		result.Read = check
-		if check.State != "available" {
-			break
-		}
-		data, ok := parsePage(body, page, usagePageSize)
-		if !ok {
-			result.Read = invalid(check)
-			break
-		}
-		total := strconv.FormatInt(*data.Total, 10)
-		if result.UpstreamDayTotal != nil && *result.UpstreamDayTotal != total {
-			result.Read.State, result.Read.Reason = "failed", "PAGINATION_CHANGED"
-			break
-		}
-		projected, nextID := []UsageFact{}, lastID
-		for _, item := range data.Items {
-			fact, valid := projectUsage(item, a.UpstreamID, secret)
-			id, _ := strconv.ParseInt(fact.ID, 10, 64)
-			if !valid || id <= nextID || fact.CreatedAt.Before(dayStart) || !fact.CreatedAt.Before(dayEnd) {
-				ok = false
-				break
-			}
-			nextID = id
-			if !fact.CreatedAt.Before(start) && fact.CreatedAt.Before(end) {
-				projected = append(projected, fact)
-			}
-		}
-		if !ok {
-			result.Read = invalid(check)
-			break
-		}
-		result.UpstreamDayTotal = &total
-		result.PagesRead++
-		scanned += len(data.Items)
-		lastID = nextID
-		facts = append(facts, projected...)
-		if int64(scanned) == *data.Total {
-			result.State = "exhausted"
-			break
-		}
-		result.State = "partial"
-		if page == usageMaxPages {
-			result.Limitations = append(result.Limitations, "SCAN_LIMIT")
-		}
-	}
-	cancel()
-	result.CapturedAt = time.Now().UTC()
-	result.ScannedCount, result.ObservedCount = strconv.Itoa(scanned), strconv.Itoa(len(facts))
-	if result.Read.State != "available" {
-		result.Limitations = append(result.Limitations, result.Read.Reason)
-	}
-	if _, err = s.auth.AuthorizeAdmin(ctx, tx, token); err != nil {
-		return UsageCapture{}, err
-	}
-	body, err := json.Marshal(result)
-	if err != nil {
-		return UsageCapture{}, err
-	}
-	err = tx.QueryRow(ctx, `INSERT INTO usage_captures(account_id,actor_id,captured_at,snapshot) VALUES ($1,$2,$3,$4) RETURNING id::text`, a.ID, actor.ID, result.CapturedAt, body).Scan(&result.ID)
-	if err != nil {
-		return UsageCapture{}, err
-	}
-	for _, fact := range facts {
-		body, err = json.Marshal(fact)
-		if err == nil {
-			_, err = tx.Exec(ctx, `INSERT INTO usage_capture_facts(capture_id,upstream_id,fact) VALUES ($1,$2,$3)`, result.ID, fact.ID, body)
-		}
-		if err != nil {
-			return UsageCapture{}, err
-		}
-	}
-	captureID, err := strconv.ParseInt(result.ID, 10, 64)
-	if err != nil {
-		return UsageCapture{}, err
-	}
-	if err = copyUsageProjection(ctx, tx, captureID, a.ID, facts); err != nil {
-		return UsageCapture{}, err
-	}
-	if err = markUsageProjectionComplete(ctx, tx, result.ID); err != nil {
-		return UsageCapture{}, err
-	}
-	if err = attributeUsage(ctx, tx, result.ID, result.SourceID, facts); err != nil {
-		return UsageCapture{}, err
-	}
-	if err = attributePoolUsage(ctx, tx, result.ID, facts); err != nil {
-		return UsageCapture{}, err
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO usage_events(occurred_at,actor_id,capture_id,action) VALUES ($1,$2,$3,'usage.capture')`, result.CapturedAt, actor.ID, result.ID)
-	if err == nil {
-		outcome := "succeeded"
-		if result.State == "partial" {
-			outcome = "unknown"
-		} else if result.State == "failed" {
-			outcome = "failed"
-		}
-		_, err = audit.Record(ctx, tx, audit.Entry{OperationID: "usage:capture:" + result.ID, ActorID: &actor.ID, Action: "usage.capture", Outcome: outcome, TargetType: "usage_capture", TargetID: result.ID, Revision: &result.AccountRevision, SourceID: &result.SourceID})
-	}
-	if err == nil {
-		err = s.finish(ctx, tx, token, true)
-	}
-	if err != nil {
-		return UsageCapture{}, err
-	}
-	return result, nil
 }
 
 func (s *Service) usageAccess(ctx context.Context, tx pgx.Tx, token, account string) error {

@@ -10,6 +10,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"sub-pool/backend/internal/timeutil"
 )
 
 type Runtime struct {
@@ -36,14 +38,6 @@ func safeText(value string, limit int, secret string) bool {
 	return value != "" && len(value) <= limit && utf8.ValidString(value) && !strings.ContainsFunc(value, unicode.IsControl) && (secret == "" || !strings.Contains(value, secret))
 }
 
-func utc(value *time.Time) *time.Time {
-	if value == nil {
-		return nil
-	}
-	result := value.UTC()
-	return &result
-}
-
 func inspectAccount(body json.RawMessage, expectedID, secret string) (accountObservation, bool) {
 	base, ok := projectAccount(body)
 	if !ok || base.UpstreamID != expectedID || !safeText(base.Name, 512, secret) || !safeText(base.Platform, 64, secret) || !safeText(base.Type, 64, secret) || !safeText(base.Status, 64, secret) {
@@ -67,11 +61,11 @@ func inspectAccount(body json.RawMessage, expectedID, secret string) (accountObs
 		present := *raw.ErrorMessage != ""
 		raw.Runtime.ErrorPresent = &present
 	}
-	raw.Runtime.LastUsedAt = utc(raw.Runtime.LastUsedAt)
-	raw.Runtime.RateLimitedAt = utc(raw.Runtime.RateLimitedAt)
-	raw.Runtime.RateLimitResetAt = utc(raw.Runtime.RateLimitResetAt)
-	raw.Runtime.OverloadUntil = utc(raw.Runtime.OverloadUntil)
-	raw.Runtime.TempUnschedulableUntil = utc(raw.Runtime.TempUnschedulableUntil)
+	raw.Runtime.LastUsedAt = timeutil.UTC(raw.Runtime.LastUsedAt)
+	raw.Runtime.RateLimitedAt = timeutil.UTC(raw.Runtime.RateLimitedAt)
+	raw.Runtime.RateLimitResetAt = timeutil.UTC(raw.Runtime.RateLimitResetAt)
+	raw.Runtime.OverloadUntil = timeutil.UTC(raw.Runtime.OverloadUntil)
+	raw.Runtime.TempUnschedulableUntil = timeutil.UTC(raw.Runtime.TempUnschedulableUntil)
 	result := accountObservation{AccountSnapshot: AccountSnapshot{Account: base, Runtime: raw.Runtime}, identity: "unverified"}
 	if base.Platform != "openai" || base.Type != "oauth" {
 		result.identity = "unsupported"

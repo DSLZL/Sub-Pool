@@ -12,6 +12,7 @@ import (
 )
 
 const (
+	pagedUsageVersion     = "0.2.23"
 	usageDayPagesPerBatch = 8
 	usageDayRowsPerBatch  = 1000
 )
@@ -91,7 +92,7 @@ func (p usageDayCheckpoint) withPageSize(size int) usageDayCheckpoint {
 func (c storedConfig) usageDayPageSize() int {
 	d := c.Diagnostic
 	if d != nil && !c.reverificationRequired && d.Saved && d.Revision == c.Revision &&
-		c.SourceID != nil && d.SourceID != nil && *d.SourceID == *c.SourceID && d.Version != nil && *d.Version == "0.2.23" &&
+		c.SourceID != nil && d.SourceID != nil && *d.SourceID == *c.SourceID && d.Version != nil && *d.Version == pagedUsageVersion &&
 		(d.UsagePageSize == 500 || d.UsagePageSize == 1000) {
 		return d.UsagePageSize
 	}

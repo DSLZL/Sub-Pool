@@ -2,8 +2,6 @@ package connection
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/url"
@@ -16,6 +14,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/identifier"
+	"sub-pool/backend/internal/timeutil"
 )
 
 type ParticipantBinding struct {
@@ -226,7 +226,7 @@ func scanParticipant(row pgx.Row, c storedConfig, all bool) (Participant, error)
 		p.Contact, p.Notes = nil, nil
 	}
 	p.CreatedAt, p.SavedAt, p.Binding.StartedAt = p.CreatedAt.UTC(), p.SavedAt.UTC(), p.Binding.StartedAt.UTC()
-	p.Binding.EndedAt = utc(p.Binding.EndedAt)
+	p.Binding.EndedAt = timeutil.UTC(p.Binding.EndedAt)
 	return p, err
 }
 
@@ -237,10 +237,6 @@ func readParticipant(ctx context.Context, tx pgx.Tx, id string, c storedConfig, 
 		lock = " FOR NO KEY UPDATE OF p"
 	}
 	return scanParticipant(tx.QueryRow(ctx, `SELECT `+participantColumns+participantJoin+` WHERE p.id=$1 AND p.deleted_at IS NULL`+lock, id), c, all)
-}
-
-func (s *Service) ListParticipants(ctx context.Context, token, after, search string, limit int) (ParticipantPage, error) {
-	return s.listParticipants(ctx, token, after, search, limit, false)
 }
 
 func (s *Service) listParticipants(ctx context.Context, token, after, search string, limit int, withPoolShares bool) (ParticipantPage, error) {
@@ -500,11 +496,10 @@ func (s *Service) SaveParticipant(ctx context.Context, token string, input Parti
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	action := "participant.update"
 	if creating {
-		id := make([]byte, 16)
-		if _, err = rand.Read(id); err != nil {
+		input.ID, err = identifier.New()
+		if err != nil {
 			return result, err
 		}
-		input.ID = base64.RawURLEncoding.EncodeToString(id)
 		_, err = tx.Exec(ctx, `INSERT INTO participants(id,name,contact,notes,enabled,created_at,saved_at) VALUES ($1,$2,$3,$4,$5,$6,$6)`, input.ID, input.Name, input.Contact, input.Notes, input.Enabled, now)
 		action = "participant.create"
 	} else {
@@ -620,7 +615,7 @@ func (s *Service) ListParticipantBindings(ctx context.Context, token, id, after 
 			rows.Close()
 			return ParticipantBindingPage{}, err
 		}
-		b.StartedAt, b.EndedAt = b.StartedAt.UTC(), utc(b.EndedAt)
+		b.StartedAt, b.EndedAt = b.StartedAt.UTC(), timeutil.UTC(b.EndedAt)
 		result.Bindings = append(result.Bindings, b)
 	}
 	err = rows.Err()

@@ -2,14 +2,13 @@ package connection
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"math/big"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"sub-pool/backend/internal/identifier"
 )
 
 type weeklyWalletPlan struct {
@@ -76,24 +75,15 @@ func (s *Service) processWeeklyWallet(ctx context.Context, after string) (string
 	if err != nil {
 		return after, err
 	}
-	return member + "/" + pool, s.runWeeklyWallet(ctx, pool, member)
-}
-
-func (s *Service) runWeeklyWallet(ctx context.Context, pool, participant string) error {
-	_, err := s.applyWeeklyWallet(ctx, pool, participant, nil)
-	return err
-}
-
-func (s *Service) applyWeeklyWallet(ctx context.Context, pool, participant string, manual *weeklyWalletManual) (weeklyWalletEntry, error) {
-	return s.applyWeeklyIssuance(ctx, pool, participant, manual)
+	_, err = s.applyWeeklyIssuance(ctx, pool, member, nil)
+	return member + "/" + pool, err
 }
 
 func makeWeeklyIssuanceIntent(ctx context.Context, tx pgx.Tx, actor string, c storedConfig, member Participant, entry weeklyWalletEntry) (WalletApplication, error) {
-	raw := make([]byte, 16)
-	if _, err := rand.Read(raw); err != nil {
+	key, err := identifier.New()
+	if err != nil {
 		return WalletApplication{}, err
 	}
-	key := base64.RawURLEncoding.EncodeToString(raw)
 	input := WalletApplicationInput{
 		WalletExpected: WalletExpected{ParticipantID: member.ID, ParticipantRevision: member.Revision,
 			BindingID: member.Binding.ID, SourceID: *c.SourceID, ConnectionRevision: c.Revision, LatestID: "0"},
@@ -110,7 +100,7 @@ func makeWeeklyIssuanceIntent(ctx context.Context, tx pgx.Tx, actor string, c st
 			EvaluatedBasisHash: entry.basis, Reasons: []string{"NATIVE_WALLET_ADJUST_PENDING"},
 			NativeAdjustment: adjustment},
 	}}
-	err := tx.QueryRow(ctx, `INSERT INTO wallet_application_requests(actor_id,request_id,request_digest,participant_id,binding_id,attempted_at,snapshot)
+	err = tx.QueryRow(ctx, `INSERT INTO wallet_application_requests(actor_id,request_id,request_digest,participant_id,binding_id,attempted_at,snapshot)
 	 VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id::text`, actor, key, entry.basis, member.ID, member.Binding.ID,
 		entry.RecordedAt, out.WalletApplicationSnapshot).Scan(&out.ID)
 	return out, err

@@ -95,7 +95,7 @@ func TestPoolObligationDenialRechecksExpiryAfterPoolLockWait(t *testing.T) {
 	deadline := sessionExpiresIn(t, db, token, 500*time.Millisecond)
 	done := make(chan error, 1)
 	go func() { _, err := s.DisablePool(ctx, token, old.PoolID, old.Revision); done <- err }()
-	observePoolWait(t, db, "SELECT revision::text FROM pools WHERE id=%FOR UPDATE")
+	awaitLockWait(t, db, "SELECT revision::text FROM pools WHERE id=%FOR UPDATE")
 	time.Sleep(time.Until(deadline))
 	if err = barrier.Rollback(ctx); err != nil {
 		t.Fatal(err)

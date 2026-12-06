@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -40,12 +41,12 @@ func parseIP(value string) (netip.Addr, bool) {
 func (h *Handler) ConfigureSources(value string) error {
 	var prefixes []netip.Prefix
 	if value != "" {
-		if len(value) > 4096 || len(strings.Split(value, ",")) > 32 {
+		if len(value) > 4096 {
 			return errors.New("invalid trusted proxy configuration")
 		}
 		for item := range strings.SplitSeq(value, ",") {
 			prefix, err := netip.ParsePrefix(strings.TrimSpace(item))
-			if err != nil || prefix.Addr().Zone() != "" || prefix.Addr().Is4In6() {
+			if len(prefixes) == 32 || err != nil || prefix.Addr().Zone() != "" || prefix.Addr().Is4In6() {
 				return errors.New("invalid trusted proxy configuration")
 			}
 			prefixes = append(prefixes, prefix.Masked())
@@ -56,12 +57,7 @@ func (h *Handler) ConfigureSources(value string) error {
 }
 
 func (h *Handler) trusted(ip netip.Addr) bool {
-	for _, prefix := range h.trustedProxies {
-		if prefix.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(h.trustedProxies, func(prefix netip.Prefix) bool { return prefix.Contains(ip) })
 }
 
 func (h *Handler) requestSource(r *http.Request) RequestSource {

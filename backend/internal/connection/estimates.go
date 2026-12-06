@@ -11,6 +11,7 @@ import (
 
 	"sub-pool/backend/internal/auth"
 	"sub-pool/backend/internal/estimation"
+	"sub-pool/backend/internal/timeutil"
 )
 
 type EstimateAssumptions struct {
@@ -97,11 +98,12 @@ func readEstimateConfiguration(ctx context.Context, tx pgx.Tx, account string, w
 	if err == nil && body != nil {
 		err = json.Unmarshal(body, &result.Assumptions)
 	}
-	result.SavedAt = utc(result.SavedAt)
+	result.SavedAt = timeutil.UTC(result.SavedAt)
 	return result, err
 }
 
 func estimateHeads(ctx context.Context, tx pgx.Tx, account string) (observation, capture, management string, err error) {
+	// Maintenance still checks the capture head recorded by archived manual estimates.
 	err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT max(id) FROM quota_observations WHERE account_id=$1),0)::text,COALESCE((SELECT max(id) FROM usage_captures WHERE account_id=$1 AND collection_day IS NULL),0)::text,COALESCE((SELECT revision FROM observation_management WHERE account_id=$1),1)::text`, account).Scan(&observation, &capture, &management)
 	return
 }
@@ -256,22 +258,13 @@ func (s *Service) ListEstimateHistory(ctx context.Context, token string, in Esti
 	if err != nil {
 		return EstimateHistory{}, err
 	}
-	result := EstimateHistory{AccountID: in.AccountID, Records: []EstimateRecord{}}
-	for rows.Next() {
-		r, e := scanEstimate(rows)
-		if e != nil {
-			err = e
-			break
-		}
-		result.Records = append(result.Records, r)
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
+	records, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (EstimateRecord, error) {
+		return scanEstimate(row)
+	})
 	if err != nil {
 		return EstimateHistory{}, err
 	}
+	result := EstimateHistory{AccountID: in.AccountID, Records: records}
 	if len(result.Records) > in.Limit {
 		result.Records = result.Records[:in.Limit]
 		result.NextAfter = &result.Records[in.Limit-1].ID

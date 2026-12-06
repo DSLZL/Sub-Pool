@@ -74,6 +74,12 @@ func TestHelpCatalogProjectsCurrentGrantsBeforeReturningContent(t *testing.T) {
 			t.Fatal("new announcement read state invented")
 		}
 	}
+	firstStep, body := catalog.Guides[0].Steps[0], catalog.Announcements[0].Body
+	catalog.Guides[0].Steps[0], catalog.Announcements[0].Body = "changed step", "changed announcement"
+	again, err := f.s.Catalog(ctx, f.token)
+	if err != nil || again.Guides[0].Steps[0] != firstStep || again.Announcements[0].Body != body {
+		t.Fatal("a returned catalogue changed the next request", err)
+	}
 	u, token := member(t, f, "scoped-reader", []string{"pools", "estimates", "notifications"})
 	c, err := f.s.Catalog(ctx, token)
 	if err != nil || len(c.Guides) != 4 || c.Guides[3].ID != "notifications" || len(c.Announcements) != 0 {

@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/timeutil"
 )
 
 const enqueueLock int64 = 1380991565
@@ -60,8 +61,8 @@ func scan(row pgx.Row) (storedNotification, error) {
 		e = json.Unmarshal(evidence, &n.financial)
 	}
 	n.CreatedAt = n.CreatedAt.UTC()
-	n.StartedAt = utc(n.StartedAt)
-	n.FinishedAt = utc(n.FinishedAt)
+	n.StartedAt = timeutil.UTC(n.StartedAt)
+	n.FinishedAt = timeutil.UTC(n.FinishedAt)
 	return n, e
 }
 func project(n storedNotification, admin bool) Notification {
@@ -145,7 +146,7 @@ func (s *Service) RequestTest(ctx context.Context, token string, in TestInput) (
 		if !errors.Is(e, pgx.ErrNoRows) {
 			return Notification{}, e
 		}
-		c, err := readConfig(ctx, tx, false)
+		c, err := readConfig(ctx, tx, configShareLock)
 		if err != nil {
 			return Notification{}, err
 		}
@@ -196,7 +197,7 @@ func RecordCollectionFailure(ctx context.Context, tx pgx.Tx, jobID string) error
 	if e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM notifications WHERE event_key=$1)`, "collection:"+jobID).Scan(&exists); e != nil || exists {
 		return e
 	}
-	c, e := readConfig(ctx, tx, false)
+	c, e := readConfig(ctx, tx, configShareLock)
 	if e != nil {
 		return e
 	}

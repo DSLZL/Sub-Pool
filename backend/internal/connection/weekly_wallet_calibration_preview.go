@@ -128,7 +128,8 @@ func (s *Service) PreviewWeeklyWalletCalibration(ctx context.Context, token, id,
 }
 
 func (s *Service) previewWeeklyWalletMember(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, id string, shares map[weeklyWalletShareKey]weeklyWalletShare, row *weeklyCalibrationPreviewRow) error {
-	entry, _, _, _, err := s.weeklyIssuanceCandidate(ctx, tx, env, id, &weeklyWalletManual{preview: true, previewPool: id, previewShares: shares})
+	candidate, err := s.weeklyIssuanceCandidate(ctx, tx, env, id, &weeklyWalletManual{preview: true, previewPool: id, previewShares: shares})
+	entry := candidate.entry
 	if err != nil || entry.Issuance == nil {
 		return err
 	}

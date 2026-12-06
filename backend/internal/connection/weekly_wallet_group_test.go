@@ -405,7 +405,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool
 			}
 		}
 		if partial {
-			waiting, err := s.applyWeeklyWallet(ctx, pool.PoolID, member.ID, nil)
+			waiting, err := s.applyWeeklyIssuance(ctx, pool.PoolID, member.ID, nil)
 			if err != nil || waiting.State != "waiting_evidence" || len(waiting.settlementDemands) != 3 {
 				t.Fatalf("expected initially incomplete settlement coverage: %+v %v", waiting, err)
 			}
@@ -434,7 +434,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool
 			for range 12 {
 				estimateCursor = collectWeeklyTestRound(t, s, ctx, estimateCursor)
 			}
-			got, err := s.applyWeeklyWallet(ctx, pool.PoolID, member.ID, nil)
+			got, err := s.applyWeeklyIssuance(ctx, pool.PoolID, member.ID, nil)
 			if err != nil || got.State != "applied" || got.Issuance == nil || got.Issuance.Amount != "60.83" || len(got.Issuance.Contributions) != 2 ||
 				len(got.settlementDemands) != 1 || got.settlementDemands[0].Account.ID != b.ID {
 				t.Fatalf("incomplete usage blocked ready contributions or was overpaid: %+v %v", got, err)
@@ -462,7 +462,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool
 		}
 		results := make(chan outcome, 2)
 		go func() {
-			entry, err := s.applyWeeklyWallet(ctx, pool.PoolID, member.ID, nil)
+			entry, err := s.applyWeeklyIssuance(ctx, pool.PoolID, member.ID, nil)
 			results <- outcome{entry, err}
 		}()
 		go func() {

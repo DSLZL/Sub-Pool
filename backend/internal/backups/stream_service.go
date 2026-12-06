@@ -4,9 +4,9 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -16,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/identifier"
 	"sub-pool/backend/internal/telemetry"
 )
 
@@ -50,7 +51,7 @@ func (s *Service) saveStreamArchive(ctx context.Context, tx pgx.Tx, shape schema
 	out, err := scanArchive(tx.QueryRow(ctx, `INSERT INTO backup_archives
 		(id,kind,created_at,actor_id,actor_username,include_secrets,source_cutoff,file_sha256,blob_id,file_bytes,manifest,snapshot_basis)
 		VALUES($1,$2,clock_timestamp(),$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING `+archiveColumns,
-		id, kind, actor.ID, actor.Username, secrets, footer.Manifest.SourceCutoff, fmt.Sprintf("%x", blob.sum.Sum(nil)), blob.id, blob.size, body, before))
+		id, kind, actor.ID, actor.Username, secrets, footer.Manifest.SourceCutoff, hex.EncodeToString(blob.sum.Sum(nil)), blob.id, blob.size, body, before))
 	return out, basis, err
 }
 
@@ -120,7 +121,7 @@ func (s *Service) retryPreflight(ctx context.Context, tx pgx.Tx, token, actorID,
 		if _, err = io.Copy(h, file); err != nil {
 			return Plan{}, true, err
 		}
-		digest = fmt.Sprintf("%x", h.Sum(nil))
+		digest = hex.EncodeToString(h.Sum(nil))
 	}
 	if previousHash != digest {
 		return Plan{}, true, auth.ErrConflict
@@ -215,7 +216,7 @@ func (s *Service) preflightStream(ctx context.Context, token, id string, file io
 		if err = writer.flush(); err != nil {
 			return Plan{}, err
 		}
-		upload = storedUpload{writer.id, writer.size, fmt.Sprintf("%x", writer.sum.Sum(nil))}
+		upload = storedUpload{writer.id, writer.size, hex.EncodeToString(writer.sum.Sum(nil))}
 	}
 
 	decision, err := recordPreflight(ctx, tx, shape, actor.ID, id, footer.Pending)
@@ -226,7 +227,7 @@ func (s *Service) preflightStream(ctx context.Context, token, id string, file io
 	var targetBasis string
 	var targetTables []TableCount
 	if decision.State == "ready" {
-		backupID, err := newID()
+		backupID, err := identifier.New()
 		if err != nil {
 			return Plan{}, err
 		}

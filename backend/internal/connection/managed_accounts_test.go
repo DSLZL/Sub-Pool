@@ -18,10 +18,11 @@ import (
 	"time"
 
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/fakesub2api"
 )
 
 func fullManagedAccount(id int, resource string) map[string]any {
-	a := accountData(id)
+	a := fakesub2api.AccountData(id)
 	a["credentials"] = map[string]any{"access_token": "private-account-token", "chatgpt_account_id": resource, "model_mapping": map[string]string{}}
 	a["extra"] = map[string]any{}
 	a["created_at"], a["updated_at"] = "2026-11-01T00:00:00Z", "2026-11-05T00:00:00Z"
@@ -53,7 +54,7 @@ func TestManagedProjectionDistinguishesPartialIdentityAndNeverExposesSecrets(t *
 	if strings.Contains(string(safe), "private-") || strings.Contains(string(safe), "credentials") {
 		t.Fatal("private upstream fields escaped safe projection")
 	}
-	restricted := accountData(1)
+	restricted := fakesub2api.AccountData(1)
 	delete(restricted, "extra")
 	restricted["credentials"] = map[string]any{"model_mapping": map[string]string{}}
 	body, _ = json.Marshal(restricted)

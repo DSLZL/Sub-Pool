@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/fakesub2api"
 )
 
 func TestPoolJournalAndCaptureEvidenceFailureRollBackEntireState(t *testing.T) {
@@ -42,7 +43,7 @@ func TestPoolJournalAndCaptureEvidenceFailureRollBackEntireState(t *testing.T) {
 	}
 	exec(t, db, "DROP TRIGGER reject_pool_journal ON management_events")
 	_ = savePool(t, s, token, PoolUpdate{PoolInput: poolInput(c, []ManagedAccount{b}, nil, nil)})
-	f.logs[1] = []map[string]any{usageRow(1, first.EffectiveAt.Format(time.RFC3339Nano))}
+	f.logs[1] = []map[string]any{fakesub2api.UsageRow(1, first.EffectiveAt.Format(time.RFC3339Nano))}
 	exec(t, db, `CREATE FUNCTION reject_pool_evidence() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$`)
 	exec(t, db, `CREATE TRIGGER reject_pool_evidence BEFORE UPDATE OF pool_contract_id,pool_basis ON usage_attributions FOR EACH ROW EXECUTE FUNCTION reject_pool_evidence()`)
 	input := UsageCaptureInput{AccountReadInput: readInput(a, c), StartAt: first.EffectiveAt.Add(-time.Minute).Format(time.RFC3339Nano), EndAt: first.EffectiveAt.Add(time.Hour).Format(time.RFC3339Nano)}

@@ -20,12 +20,8 @@ import (
 	"sub-pool/backend/internal/fakesub2api"
 )
 
-func usageRow(id int64, stamp string) map[string]any {
-	return fakesub2api.UsageRow(id, stamp)
-}
-
 func TestUsageProjectionPreservesExactFactsAndUnknowns(t *testing.T) {
-	row := usageRow(9007199254740993, "2026-11-01T08:00:00.123456789+08:00")
+	row := fakesub2api.UsageRow(9007199254740993, "2026-11-01T08:00:00.123456789+08:00")
 	row["input_tokens"] = int64(9007199254740993)
 	row["total_cost"] = json.Number("1e-18")
 	row["actual_cost"] = json.Number("0.30000000000000004")
@@ -58,7 +54,7 @@ func TestUsageProjectionPreservesExactFactsAndUnknowns(t *testing.T) {
 		func(r map[string]any) { r["account_id"] = 2 },
 		func(r map[string]any) { delete(r, "created_at") },
 	} {
-		r := usageRow(1, "2026-11-01T00:00:00Z")
+		r := fakesub2api.UsageRow(1, "2026-11-01T00:00:00Z")
 		change(r)
 		body, _ = json.Marshal(r)
 		if _, ok := projectUsage(body, "1", "management-secret"); ok {
@@ -83,7 +79,7 @@ func TestUsageCapturePaginationBoundariesFiltersAndRetainedHistory(t *testing.T)
 		} else if id == 103 {
 			stamp = "2026-11-02T00:00:01Z"
 		}
-		row := usageRow(int64(id), stamp)
+		row := fakesub2api.UsageRow(int64(id), stamp)
 		if id%2 == 0 {
 			row["user_id"], row["api_key_id"], row["model"], row["billing_type"] = 22, 32, "other-model", 1
 		}
@@ -195,7 +191,7 @@ func TestUsageCapturePartialPageFailuresAndScanLimit(t *testing.T) {
 					if page == 2 && failure == "duplicate" && i == 1 {
 						id = 100
 					}
-					row := usageRow(id, "2026-11-01T00:00:00Z")
+					row := fakesub2api.UsageRow(id, "2026-11-01T00:00:00Z")
 					if page == 2 && failure == "wrong-account" && i == 70 {
 						row["account_id"] = 2
 					}
@@ -243,7 +239,7 @@ func TestUsageCaptureAuthorityAuditAndObservedNetworkExpiry(t *testing.T) {
 			entered <- struct{}{}
 			<-release
 		}
-		respond(w, map[string]any{"items": []any{usageRow(1, "2026-11-01T00:00:00Z")}, "total": 1, "page": 1, "page_size": 100})
+		respond(w, map[string]any{"items": []any{fakesub2api.UsageRow(1, "2026-11-01T00:00:00Z")}, "total": 1, "page": 1, "page_size": 100})
 	}))
 	defer server.Close()
 	defer unblock()

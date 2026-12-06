@@ -201,7 +201,7 @@ func TestWalletApplicationConcurrentKeyExpiryAndAtomicAudit(t *testing.T) {
 		}
 		done <- e
 	}()
-	observePoolWait(t, f.db, "%pg_advisory_xact_lock%")
+	awaitLockWait(t, f.db, "%pg_advisory_xact_lock%")
 	time.Sleep(time.Until(deadline))
 	if err = blocker.Commit(ctx); err != nil {
 		t.Fatal(err)
@@ -241,7 +241,7 @@ func TestWalletApplicationFinalAuditWaitRechecksExpiry(t *testing.T) {
 		}
 		done <- e
 	}()
-	observePoolWait(t, f.db, "%INSERT INTO management_events%")
+	awaitLockWait(t, f.db, "%INSERT INTO management_events%")
 	time.Sleep(time.Until(deadline))
 	if err = blocker.Commit(ctx); err != nil {
 		t.Fatal(err)

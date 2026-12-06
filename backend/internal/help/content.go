@@ -2,8 +2,9 @@ package help
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
-	"fmt"
+	"sync"
 	"time"
 )
 
@@ -31,7 +32,7 @@ type Catalog struct {
 	Announcements []Announcement `json:"announcements"`
 }
 
-func guides() []Guide {
+var guides = sync.OnceValue(func() []Guide {
 	return []Guide{
 		{ID: "authority", Title: "登录、权限与结果核对", Minutes: 2, Audience: "all", Steps: []string{
 			"收到初始口令后，按登录提示先修改密码，再用新密码登录。管理员在「用户与权限」授予普通用户可读的功能、账号和参与者范围。",
@@ -96,9 +97,9 @@ func guides() []Guide {
 			"需要变更管理员角色时，在「用户与权限」用当前管理员本人密码确认。初始口令遗失时，在部署本机执行 sub-pool reset-password <用户名>，通过标准输入提供新密码，并按要求重新登录和改密。",
 		}},
 	}
-}
+})
 
-func announcements() []Announcement {
+var announcements = sync.OnceValue(func() []Announcement {
 	out := []Announcement{
 		{ID: "native-safety-v1", Title: "生产化更新与写入开放条件", PublishedAt: "2026-11-24T18:00:00Z", Body: "本期兼容原版 Sub2API 0.2.23。用量按账号和日期采集，周额度按各账号的原生周期和份额计算，再汇总到参与者的绑定钱包。钱包调整、分组计价和整账号暂停均默认关闭，在「连接与采集 → 能力检查」核对当前来源与能力后逐项授权。结果待确认时请读取原记录。生产临时放宽仍为规划中。"},
 		{ID: "protected-recovery-v1", Title: "恢复后需要重新登录并核对连接", PublishedAt: "2026-11-24T18:00:00Z", Body: "恢复前先完成预检并保存恢复前副本。恢复后旧会话被清除，导入的 Key 和写入授权被撤销，采集及邮件暂停。使用备份中的管理员重新登录，核对恢复记录与当前连接，再按需恢复任务和授权。"},
@@ -106,7 +107,8 @@ func announcements() []Announcement {
 	}
 	for i := range out {
 		body, _ := json.Marshal([]string{out[i].ID, out[i].Title, out[i].PublishedAt, out[i].Body})
-		out[i].ContentSHA256 = fmt.Sprintf("%x", sha256.Sum256(body))
+		digest := sha256.Sum256(body)
+		out[i].ContentSHA256 = hex.EncodeToString(digest[:])
 	}
 	return out
-}
+})

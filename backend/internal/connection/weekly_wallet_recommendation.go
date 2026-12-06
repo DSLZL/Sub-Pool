@@ -198,10 +198,11 @@ func (s *Service) computeWeeklyWalletRecommendation(ctx context.Context, tx pgx.
 		return out, nil
 	}
 	env.estimates = make(map[string]*weeklyWalletEstimate)
-	entry, issues, _, _, err := s.weeklyIssuanceCandidate(ctx, tx, env, out.Result.Pool.ID, &weeklyWalletManual{preview: true})
+	candidate, err := s.weeklyIssuanceCandidate(ctx, tx, env, out.Result.Pool.ID, &weeklyWalletManual{preview: true})
 	if err != nil {
 		return out, err
 	}
+	entry, issues := candidate.entry, candidate.issues
 	out.Result.State, out.Result.Issues = entry.State, issues
 	if entry.Issuance == nil {
 		if entry.State == "waiting_estimate" || entry.State == "waiting_actual_cost" || entry.State == "cycle_conflict" {

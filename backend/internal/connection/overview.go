@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/timeutil"
 )
 
 type ConsoleOverview struct {
@@ -203,7 +204,7 @@ func (s *Service) readOverviewAccounts(ctx context.Context, tx pgx.Tx, access au
 				break
 			}
 			item := history[id]
-			item.Cooldown = utc(cooldown)
+			item.Cooldown = timeutil.UTC(cooldown)
 			if body != nil {
 				if err = json.Unmarshal(body, &item.Snapshot); err != nil {
 					break
@@ -257,7 +258,7 @@ func readOverviewWallets(ctx context.Context, tx pgx.Tx, access auth.Access, c s
 			&wallet.LatestID, &wallet.AttemptedAt, &wallet.LatestAvailable, &wallet.ConfirmedID, &wallet.ReferencesCurrent, &wallet.ApplicationState); err != nil {
 			return out, err
 		}
-		wallet.ReadAt, wallet.AttemptedAt = utc(wallet.ReadAt), utc(wallet.AttemptedAt)
+		wallet.ReadAt, wallet.AttemptedAt = timeutil.UTC(wallet.ReadAt), timeutil.UTC(wallet.AttemptedAt)
 		out.Rows = append(out.Rows, wallet)
 	}
 	if len(out.Rows) > 100 {
@@ -276,7 +277,7 @@ func (s *Service) readOverviewAdmin(ctx context.Context, tx pgx.Tx, c storedConf
 	if err != nil {
 		return out, err
 	}
-	out.WorkerSeenAt = utc(out.WorkerSeenAt)
+	out.WorkerSeenAt = timeutil.UTC(out.WorkerSeenAt)
 	if out.WorkerSeenAt != nil {
 		age := now.Sub(*out.WorkerSeenAt)
 		out.WorkerRecent = age >= 0 && age < 15*time.Second

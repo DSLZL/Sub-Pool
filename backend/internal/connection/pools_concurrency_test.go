@@ -7,15 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/fakesub2api"
 )
-
-func observePoolWait(t *testing.T, db *pgxpool.Pool, pattern string) {
-	t.Helper()
-	awaitLockWait(t, db, pattern)
-}
 
 func TestPoolCaptureAndContractChangeUseActualAccountLock(t *testing.T) {
 	s, db, token := setup(t)
@@ -25,7 +19,7 @@ func TestPoolCaptureAndContractChangeUseActualAccountLock(t *testing.T) {
 	a := adoptManaged(t, s, token, c, 1, "Root")
 	p := createParticipant(t, s, token, c, 21, "Member")
 	first := savePool(t, s, token, PoolUpdate{PoolInput: poolInput(c, []ManagedAccount{a}, []Participant{p}, []string{"100"})})
-	f.logs[1] = []map[string]any{usageRow(1, first.EffectiveAt.Format(time.RFC3339Nano))}
+	f.logs[1] = []map[string]any{fakesub2api.UsageRow(1, first.EffectiveAt.Format(time.RFC3339Nano))}
 	f.blocked.Store(true)
 	unblock := sync.OnceFunc(func() { close(f.release) })
 	defer unblock()
@@ -48,7 +42,7 @@ func TestPoolCaptureAndContractChangeUseActualAccountLock(t *testing.T) {
 		changed <- r
 		changeErr <- e
 	}()
-	observePoolWait(t, db, "%FROM managed_accounts WHERE id=$1 FOR UPDATE")
+	awaitLockWait(t, db, "%FROM managed_accounts WHERE id=$1 FOR UPDATE")
 	unblock()
 	capture := <-captured
 	if err := <-captureErr; err != nil {
@@ -84,13 +78,13 @@ func TestPoolContractCommitPreventsWaitingParticipantRebind(t *testing.T) {
 		_, e := s.SavePool(ctx, token, PoolUpdate{PoolInput: poolInput(c, []ManagedAccount{a}, []Participant{p}, []string{"100"})})
 		contractDone <- e
 	}()
-	observePoolWait(t, db, "INSERT INTO pool_events%")
+	awaitLockWait(t, db, "INSERT INTO pool_events%")
 	calls := f.calls.Load()
 	rebind := participantEdit(p, c)
 	rebind.UpstreamID = "22"
 	rebindDone := make(chan error, 1)
 	go func() { _, e := s.SaveParticipant(ctx, token, rebind); rebindDone <- e }()
-	observePoolWait(t, db, "SELECT p.id,p.revision,p.name%")
+	awaitLockWait(t, db, "SELECT p.id,p.revision,p.name%")
 	if err = barrier.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +143,7 @@ func TestPoolActualLockExpiryReturnsNoProtectedResultOrPersistence(t *testing.T)
 			if operation == "commit" {
 				pattern = "INSERT INTO pool_events%"
 			}
-			observePoolWait(t, db, pattern)
+			awaitLockWait(t, db, pattern)
 			time.Sleep(time.Until(deadline))
 			if err = barrier.Rollback(ctx); err != nil {
 				t.Fatal(err)

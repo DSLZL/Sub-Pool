@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,7 +39,6 @@ type weeklyWalletPool struct {
 	Control                             weeklyWalletControl
 	Eligible                            bool
 	legacyContractCurrent               bool
-	actorID                             string
 }
 
 type WeeklyWalletStatus struct {
@@ -107,7 +108,7 @@ func (s *Service) ApplyWeeklyWallet(ctx context.Context, token string, input Wee
 	if _, err := hex.DecodeString(input.Basis); err != nil {
 		return weeklyWalletEntry{}, auth.ErrInput
 	}
-	return s.applyWeeklyWallet(ctx, input.PoolID, input.ParticipantID, &weeklyWalletManual{token: token, basis: input.Basis, cutoff: input.Cutoff, reclaimConfirmation: input.ReclaimConfirmation})
+	return s.applyWeeklyIssuance(ctx, input.PoolID, input.ParticipantID, &weeklyWalletManual{token: token, basis: input.Basis, cutoff: input.Cutoff, reclaimConfirmation: input.ReclaimConfirmation})
 }
 
 func (s *Service) readWeeklyWalletPool(ctx context.Context, tx pgx.Tx, c storedConfig, id string) (weeklyWalletPool, error) {
@@ -262,9 +263,14 @@ func (s *Service) weeklyWalletControl(ctx context.Context, token string, input W
 			next.SourceContinuity = true
 			next.ActorID, next.ActorRevision = actor.ID, actor.Revision
 		}
-		if err = tx.QueryRow(ctx, `SELECT ($1::bigint+1)::text`, next.Revision).Scan(&next.Revision); err != nil {
+		revision, err := strconv.ParseInt(next.Revision, 10, 64)
+		if err != nil {
 			return WeeklyWalletStatus{}, err
 		}
+		if revision == math.MaxInt64 {
+			return WeeklyWalletStatus{}, strconv.ErrRange
+		}
+		next.Revision = strconv.FormatInt(revision+1, 10)
 		if _, err = tx.Exec(ctx, `UPDATE pools SET weekly_wallet=$2 WHERE id=$1`, p.ID, next); err != nil {
 			return WeeklyWalletStatus{}, err
 		}

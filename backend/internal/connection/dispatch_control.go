@@ -3,8 +3,6 @@ package connection
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -148,33 +146,6 @@ func (s *Service) dispatchAdmin(ctx context.Context, token string) (string, erro
 	return actor.ID, s.finish(ctx, tx, token, true)
 }
 
-func (s *Service) lockDispatch(ctx context.Context, accountID string) (*pgxpool.Conn, error) {
-	conn, err := s.pool.Acquire(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var locked bool
-	err = conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended('dispatch:' || $1,0))`, accountID).Scan(&locked)
-	if err != nil || !locked {
-		conn.Release()
-		if err == nil {
-			err = auth.ErrConflict
-		}
-		return nil, err
-	}
-	return conn, nil
-}
-
-func unlockDispatch(conn *pgxpool.Conn, accountID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	var unlocked bool
-	if err := conn.QueryRow(ctx, `SELECT pg_advisory_unlock(hashtextextended('dispatch:' || $1,0))`, accountID).Scan(&unlocked); err != nil || !unlocked {
-		conn.Conn().Close(ctx)
-	}
-	conn.Release()
-}
-
 func dispatchEvent(ctx context.Context, tx pgx.Tx, p DispatchPause, actorID, action string) error {
 	body, err := json.Marshal(p)
 	if err != nil {
@@ -248,6 +219,10 @@ type dispatchPreflight struct {
 	retryable    bool
 }
 
+func transientCheck(check Check) bool {
+	return check.Reason == "TIMEOUT" || check.Reason == "NETWORK_ERROR" || check.Reason == "RATE_LIMITED"
+}
+
 // Only transient read failures may be retried by the worker.
 func (s *Service) dispatchGuard(ctx context.Context, tx pgx.Tx, token string, worker bool, p DispatchPause) (dispatchPreflight, error) {
 	var out dispatchPreflight
@@ -292,7 +267,7 @@ func (s *Service) dispatchGuard(ctx context.Context, tx pgx.Tx, token string, wo
 	mode, check := s.upstream.readRunMode(ctx, c.BaseURL, kind, secret)
 	if check.State != "available" || mode == nil || *mode != "standard" {
 		out.reason = "NATIVE_AUTHORITY_UNVERIFIED"
-		out.retryable = check.Reason == "TIMEOUT" || check.Reason == "NETWORK_ERROR" || check.Reason == "RATE_LIMITED"
+		out.retryable = transientCheck(check)
 		return out, nil
 	}
 	if !worker {
@@ -303,7 +278,7 @@ func (s *Service) dispatchGuard(ctx context.Context, tx pgx.Tx, token string, wo
 	body, check := s.upstream.get(ctx, c.BaseURL, "/api/v1/admin/accounts/"+a.UpstreamID, kind, secret, "dispatch.account.read", true)
 	if check.State != "available" {
 		out.reason = "NATIVE_READ_UNAVAILABLE"
-		out.retryable = check.Reason == "TIMEOUT" || check.Reason == "NETWORK_ERROR" || check.Reason == "RATE_LIMITED"
+		out.retryable = transientCheck(check)
 		return out, nil
 	}
 	native, valid := inspectDispatchNative(body, a, secret)
@@ -324,14 +299,12 @@ func (s *Service) PauseDispatch(ctx context.Context, token string, in DispatchPa
 		return DispatchPause{}, err
 	}
 	in.RestoreAt = in.RestoreAt.UTC().Truncate(time.Microsecond)
-	body, _ := json.Marshal(in)
-	digest := sha256.Sum256(body)
-	hash := hex.EncodeToString(digest[:])
-	conn, err := s.lockDispatch(ctx, in.ID)
+	hash, _ := requestDigest(in)
+	conn, unlock, err := tryAdvisoryLock(ctx, s.pool, "dispatch:"+in.ID)
 	if err != nil {
 		return DispatchPause{}, err
 	}
-	defer unlockDispatch(conn, in.ID)
+	defer unlock()
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return DispatchPause{}, err
@@ -471,13 +444,13 @@ func (s *Service) executeDispatch(ctx context.Context, conn *pgxpool.Conn, token
 	return p, err
 }
 
-func (s *Service) dispatchChangeLock(ctx context.Context, token string, in DispatchChangeInput) (*pgxpool.Conn, string, string, error) {
+func (s *Service) dispatchChangeLock(ctx context.Context, token string, in DispatchChangeInput) (*pgxpool.Conn, func(), string, error) {
 	if !validRevision(in.ID) || !validRevision(in.Revision) {
-		return nil, "", "", auth.ErrInput
+		return nil, nil, "", auth.ErrInput
 	}
 	actorID, err := s.dispatchAdmin(ctx, token)
 	if err != nil {
-		return nil, "", "", err
+		return nil, nil, "", err
 	}
 	var accountID string
 	err = s.pool.QueryRow(ctx, `SELECT account_id FROM dispatch_pauses WHERE id=$1`, in.ID).Scan(&accountID)
@@ -485,21 +458,21 @@ func (s *Service) dispatchChangeLock(ctx context.Context, token string, in Dispa
 		err = auth.ErrNotFound
 	}
 	if err != nil {
-		return nil, "", "", err
+		return nil, nil, "", err
 	}
-	conn, err := s.lockDispatch(ctx, accountID)
-	return conn, accountID, actorID, err
+	conn, unlock, err := tryAdvisoryLock(ctx, s.pool, "dispatch:"+accountID)
+	return conn, unlock, actorID, err
 }
 
 func (s *Service) RescheduleDispatch(ctx context.Context, token string, in DispatchRescheduleInput) (DispatchPause, error) {
 	if !dispatchDeadline(in.RestoreAt) {
 		return DispatchPause{}, auth.ErrInput
 	}
-	conn, accountID, actorID, err := s.dispatchChangeLock(ctx, token, in.DispatchChangeInput)
+	conn, unlock, actorID, err := s.dispatchChangeLock(ctx, token, in.DispatchChangeInput)
 	if err != nil {
 		return DispatchPause{}, err
 	}
-	defer unlockDispatch(conn, accountID)
+	defer unlock()
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return DispatchPause{}, err
@@ -524,11 +497,11 @@ func (s *Service) RescheduleDispatch(ctx context.Context, token string, in Dispa
 }
 
 func (s *Service) RestoreDispatch(ctx context.Context, token string, in DispatchChangeInput) (DispatchPause, error) {
-	conn, accountID, actorID, err := s.dispatchChangeLock(ctx, token, in)
+	conn, unlock, actorID, err := s.dispatchChangeLock(ctx, token, in)
 	if err != nil {
 		return DispatchPause{}, err
 	}
-	defer unlockDispatch(conn, accountID)
+	defer unlock()
 	return s.startDispatchRestore(ctx, conn, token, actorID, false, in)
 }
 
@@ -580,11 +553,11 @@ func (s *Service) ReviewDispatch(ctx context.Context, token string, in DispatchR
 	if !in.AcknowledgeResultUnknown {
 		return DispatchPause{}, auth.ErrInput
 	}
-	conn, accountID, actorID, err := s.dispatchChangeLock(ctx, token, in.DispatchChangeInput)
+	conn, unlock, actorID, err := s.dispatchChangeLock(ctx, token, in.DispatchChangeInput)
 	if err != nil {
 		return DispatchPause{}, err
 	}
-	defer unlockDispatch(conn, accountID)
+	defer unlock()
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return DispatchPause{}, err
@@ -739,7 +712,7 @@ func (s *Service) recoverDispatchIntents(ctx context.Context, startup bool) erro
 		return err
 	}
 	for _, item := range items {
-		conn, lockErr := s.lockDispatch(ctx, item.account)
+		conn, unlock, lockErr := tryAdvisoryLock(ctx, s.pool, "dispatch:"+item.account)
 		if errors.Is(lockErr, auth.ErrConflict) {
 			continue
 		}
@@ -747,7 +720,7 @@ func (s *Service) recoverDispatchIntents(ctx context.Context, startup bool) erro
 			return lockErr
 		}
 		err = func() error {
-			defer unlockDispatch(conn, item.account)
+			defer unlock()
 			tx, e := conn.Begin(ctx)
 			if e != nil {
 				return e
@@ -789,14 +762,14 @@ func (s *Service) processDispatchDue(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	conn, err := s.lockDispatch(ctx, accountID)
+	conn, unlock, err := tryAdvisoryLock(ctx, s.pool, "dispatch:"+accountID)
 	if errors.Is(err, auth.ErrConflict) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	defer unlockDispatch(conn, accountID)
+	defer unlock()
 	workCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	_, err = s.startDispatchRestore(workCtx, conn, "", "", true, DispatchChangeInput{ID: id, Revision: revision})

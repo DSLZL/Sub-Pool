@@ -133,7 +133,7 @@ func TestConfigurationSecretsAreTargetBoundAndFinancialCapabilitiesStayUnavailab
 		t.Fatal(e)
 	}
 	defer tx.Rollback(ctx)
-	stored, e := readConfig(ctx, tx, false)
+	stored, e := readConfig(ctx, tx, configShareLock)
 	if e != nil {
 		t.Fatal(e)
 	}

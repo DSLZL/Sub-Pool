@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -144,7 +145,7 @@ func TestStreamPreIssuanceCatalogAndHistoryProtection(t *testing.T) {
 	// Only the 039 ledgers should account for the protected-history blocker in this fixture.
 	exec(t, f.pool, `DELETE FROM weekly_wallet_groups; DELETE FROM weekly_wallet_allocations`)
 	plan, err = f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(legacy))
-	if err != nil || plan.State != "blocked" || !contains(plan.Blockers, "WEEKLY_WALLET_HISTORY_CHANGED") {
+	if err != nil || plan.State != "blocked" || !slices.Contains(plan.Blockers, "WEEKLY_WALLET_HISTORY_CHANGED") {
 		t.Fatalf("038 archive erased confirmed issuance history: %s %v %v", plan.State, plan.Blockers, err)
 	}
 }
@@ -521,8 +522,8 @@ func TestStreamLightOverwriteAndRecoveryCopy(t *testing.T) {
 	}
 	exec(t, f.pool, `UPDATE notifications SET state='unknown',reason='WORKER_INTERRUPTED',started_at=clock_timestamp(),finished_at=clock_timestamp()`)
 	blocked, err := f.s.preflightStream(ctx, f.token, id(t), nil, busy.ID)
-	if err != nil || blocked.State != "blocked" || !contains(blocked.Blockers, "BACKUP_MAIL_ACTIVE") ||
-		!contains(blocked.Blockers, "WEEKLY_WALLET_HISTORY_CHANGED") || blocked.BeforeArchiveID != nil {
+	if err != nil || blocked.State != "blocked" || !slices.Contains(blocked.Blockers, "BACKUP_MAIL_ACTIVE") ||
+		!slices.Contains(blocked.Blockers, "WEEKLY_WALLET_HISTORY_CHANGED") || blocked.BeforeArchiveID != nil {
 		t.Fatal("light archive lost source blockers or current protected history", blocked.Blockers, err)
 	}
 	exec(t, f.pool, `DELETE FROM weekly_wallet_issuance_phases; DELETE FROM weekly_wallet_issuances;
@@ -637,7 +638,7 @@ func TestStreamUploadFailureLeavesNoPayloadOrPlan(t *testing.T) {
 	exec(t, f.pool, `UPDATE notifications SET state='queued',reason='QUEUED',started_at=NULL,finished_at=NULL`)
 	atLimit, err := f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(raw))
 	if err != nil || atLimit.State != "blocked" || atLimit.SourceBytes == nil || *atLimit.SourceBytes != strconv.Itoa(len(raw)) ||
-		!contains(atLimit.Blockers, "MAIL_ACTIVE") || atLimit.BeforeArchiveID != nil {
+		!slices.Contains(atLimit.Blockers, "MAIL_ACTIVE") || atLimit.BeforeArchiveID != nil {
 		t.Fatal("exact-size upload did not reach target state validation", atLimit.State, err)
 	}
 }

@@ -2,8 +2,6 @@ package connection
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"time"
@@ -108,12 +106,10 @@ func (s *Service) RequestWalletApplication(ctx context.Context, token string, in
 	if native && auth.APIKeyActor(ctx) != nil {
 		return WalletApplication{}, auth.ErrForbidden
 	}
-	body, err := json.Marshal(in)
+	digest, err := requestDigest(in)
 	if err != nil {
 		return WalletApplication{}, err
 	}
-	hash := sha256.Sum256(body)
-	digest := hex.EncodeToString(hash[:])
 	var tx pgx.Tx
 	var actor auth.Identity
 	var conn *pgxpool.Conn
@@ -231,7 +227,7 @@ func (s *Service) RequestWalletApplication(ctx context.Context, token string, in
 			out.Details.Reasons = []string{reason}
 		}
 	}
-	body, err = json.Marshal(out.WalletApplicationSnapshot)
+	body, err := json.Marshal(out.WalletApplicationSnapshot)
 	if err == nil {
 		err = tx.QueryRow(ctx, `INSERT INTO wallet_application_requests(actor_id,request_id,request_digest,participant_id,binding_id,attempted_at,snapshot) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(actor_id,request_id) DO NOTHING RETURNING id::text`, actor.ID, in.RequestID, digest, p.ID, p.Binding.ID, out.AttemptedAt, body).Scan(&out.ID)
 		if errors.Is(err, pgx.ErrNoRows) {

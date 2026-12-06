@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -147,20 +148,20 @@ func TestActiveWorkAndUnconfirmedRemoteIntentBlockBothSides(t *testing.T) {
 	ctx := context.Background()
 	exec(t, f.pool, `UPDATE notifications SET state='queued',reason='QUEUED',started_at=NULL,finished_at=NULL`)
 	p, err := f.s.Preflight(ctx, f.token, id(t), file.Content)
-	if err != nil || p.State != "blocked" || p.BeforeArchiveID != nil || !contains(p.Blockers, "MAIL_ACTIVE") {
+	if err != nil || p.State != "blocked" || p.BeforeArchiveID != nil || !slices.Contains(p.Blockers, "MAIL_ACTIVE") {
 		t.Fatal("active target mail was not blocked", p.State, p.Blockers, err)
 	}
 	busyFile := export(t, f, true)
 	exec(t, f.pool, `UPDATE notifications SET state='unknown',reason='WORKER_INTERRUPTED',started_at=clock_timestamp(),finished_at=clock_timestamp()`)
 	p, err = f.s.Preflight(ctx, f.token, id(t), busyFile.Content)
-	if err != nil || p.State != "blocked" || !contains(p.Blockers, "BACKUP_MAIL_ACTIVE") || contains(p.Blockers, "MAIL_ACTIVE") {
+	if err != nil || p.State != "blocked" || !slices.Contains(p.Blockers, "BACKUP_MAIL_ACTIVE") || slices.Contains(p.Blockers, "MAIL_ACTIVE") {
 		t.Fatal("active imported mail was not blocked", p.Blockers, err)
 	}
 	exec(t, f.pool, `UPDATE collection_jobs SET state='running',reason='RUNNING',finished_at=NULL`)
 	exec(t, f.pool, `UPDATE maintenance_plans SET state='queued',reason='QUEUED',queued_actor_id=actor_id,queued_actor_revision=1,queued_digest=(SELECT digest FROM auth_sessions LIMIT 1),queued_at=clock_timestamp()`)
 	exec(t, f.pool, `UPDATE wallet_application_requests SET snapshot=snapshot||'{"dispatch_state":"unknown"}'::jsonb`)
 	p, err = f.s.Preflight(ctx, f.token, id(t), file.Content)
-	if err != nil || p.State != "blocked" || !contains(p.Blockers, "COLLECTION_ACTIVE") || !contains(p.Blockers, "MAINTENANCE_ACTIVE") || !contains(p.Blockers, "REMOTE_WRITE_UNCONFIRMED") {
+	if err != nil || p.State != "blocked" || !slices.Contains(p.Blockers, "COLLECTION_ACTIVE") || !slices.Contains(p.Blockers, "MAINTENANCE_ACTIVE") || !slices.Contains(p.Blockers, "REMOTE_WRITE_UNCONFIRMED") {
 		t.Fatal("unsafe work/intent was not blocked", p.Blockers, err)
 	}
 }

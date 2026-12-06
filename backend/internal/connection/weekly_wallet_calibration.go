@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"sub-pool/backend/internal/estimation"
+	"sub-pool/backend/internal/secretbox"
 )
 
 type weeklyProtectedCycle struct {
@@ -173,13 +174,7 @@ func (cal *weeklyCalibration) prepareDebt(ctx context.Context, tx pgx.Tx, env we
 		return err
 	}
 	slices.SortStableFunc(book, func(a, b weeklyIssuancePosition) int {
-		if weeklyWalletCycleOrder(a.weeklyWalletCycle, b.weeklyWalletCycle) {
-			return -1
-		}
-		if weeklyWalletCycleOrder(b.weeklyWalletCycle, a.weeklyWalletCycle) {
-			return 1
-		}
-		return 0
+		return compareWeeklyWalletCycle(a.weeklyWalletCycle, b.weeklyWalletCycle)
 	})
 	for i := range book {
 		item := &book[i]
@@ -274,15 +269,7 @@ func (cal *weeklyCalibration) readProtection(ctx context.Context, tx pgx.Tx, env
 		Conservative: cal.disputed.Sign() > 0,
 	}
 	cycles := append(slices.Clone(cal.scope.Expired), cal.scope.Active...)
-	slices.SortStableFunc(cycles, func(a, b weeklyWalletCycle) int {
-		if weeklyWalletCycleOrder(a, b) {
-			return -1
-		}
-		if weeklyWalletCycleOrder(b, a) {
-			return 1
-		}
-		return 0
-	})
+	slices.SortStableFunc(cycles, compareWeeklyWalletCycle)
 	protected := new(big.Rat)
 	remaining := make(map[string]*big.Rat)
 	var earliest time.Time
@@ -553,11 +540,10 @@ func (s *Service) weeklyReclaimCap(ctx context.Context, tx pgx.Tx, member Partic
 		return nil, weeklyIssuanceBlock("BASIS_CHANGED")
 	}
 	sealed, err := base64.RawURLEncoding.DecodeString(manual.reclaimConfirmation)
-	if err != nil || len(sealed) < s.aead.NonceSize() {
+	if err != nil {
 		return nil, weeklyIssuanceBlock("BASIS_CHANGED")
 	}
-	n := s.aead.NonceSize()
-	body, err := s.aead.Open(nil, sealed[:n], sealed[n:], []byte(member.Binding.SourceID+":weekly_reclaim"))
+	body, err := secretbox.Open(s.aead, sealed, []byte(member.Binding.SourceID+":weekly_reclaim"))
 	var consent weeklyReclaimConsent
 	if err != nil || json.Unmarshal(body, &consent) != nil || consent.Basis != manual.basis || !s.monitoringNow().Before(consent.Expires) {
 		return nil, weeklyIssuanceBlock("BASIS_CHANGED")

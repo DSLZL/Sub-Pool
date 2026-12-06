@@ -3,11 +3,12 @@ package backups
 import (
 	"context"
 	"crypto/sha256"
-	"fmt"
+	"encoding/hex"
 	stdhash "hash"
 	"io"
 
 	"github.com/jackc/pgx/v5"
+	"sub-pool/backend/internal/identifier"
 )
 
 type blobWriter struct {
@@ -23,7 +24,7 @@ type blobWriter struct {
 }
 
 func newBlobWriter(ctx context.Context, tx pgx.Tx, maxBytes int64) (*blobWriter, error) {
-	id, err := newID()
+	id, err := identifier.New()
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +116,7 @@ func (b *blobReader) Read(p []byte) (int, error) {
 			return 0, err
 		}
 		if len(b.batch) == 0 {
-			if b.read != b.size || fmt.Sprintf("%x", b.sum.Sum(nil)) != b.sha256 {
+			if b.read != b.size || hex.EncodeToString(b.sum.Sum(nil)) != b.sha256 {
 				return 0, ErrInvalid
 			}
 			return 0, io.EOF

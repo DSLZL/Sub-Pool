@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"sub-pool/backend/internal/identifier"
 )
 
 type InitialAdminSetup struct {
@@ -23,7 +24,7 @@ func insertFirstAdministrator(ctx context.Context, tx pgx.Tx, name, password str
 	if err != nil {
 		return Identity{}, err
 	}
-	id, err := randomValue(16)
+	id, err := identifier.New()
 	if err != nil {
 		return Identity{}, err
 	}

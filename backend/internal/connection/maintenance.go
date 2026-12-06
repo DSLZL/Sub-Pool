@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/timeutil"
 )
 
 type MaintenanceBasis struct {
@@ -71,7 +72,7 @@ func scanMaintenance(row pgx.Row) (MaintenancePlan, error) {
 		return p, err
 	}
 	p.CreatedAt, p.ExpiresAt = p.CreatedAt.UTC(), p.ExpiresAt.UTC()
-	p.QueuedAt, p.StartedAt, p.FinishedAt = utc(p.QueuedAt), utc(p.StartedAt), utc(p.FinishedAt)
+	p.QueuedAt, p.StartedAt, p.FinishedAt = timeutil.UTC(p.QueuedAt), timeutil.UTC(p.StartedAt), timeutil.UTC(p.FinishedAt)
 	p.Validity = "terminal"
 	switch p.State {
 	case "ready":

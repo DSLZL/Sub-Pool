@@ -224,7 +224,7 @@ func (s *Service) dispatch(ctx context.Context, conn *pgxpool.Conn, id string) e
 		}
 		return e
 	}
-	c, e := readConfig(ctx, tx, false)
+	c, e := readConfig(ctx, tx, configShareLock)
 	if e != nil {
 		return e
 	}

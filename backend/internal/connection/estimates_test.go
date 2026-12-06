@@ -4,16 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strconv"
 	"strings"
-	"sub-pool/backend/internal/auth"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"sub-pool/backend/internal/auth"
 )
 
 func estimateFixture(t *testing.T) (*Service, *pgxpool.Pool, string, Configuration, *atomic.Int32) {
@@ -94,6 +97,15 @@ func TestEstimateScopedReadersCurrentGrantsAndLocalOnlyHistory(t *testing.T) {
 	history, err := s.ListEstimateHistory(ctx, reader, EstimateHistoryInput{AccountID: a.ID, After: "0", Limit: 100, WindowKind: "all"})
 	if err != nil || len(history.Records) != 1 {
 		t.Fatal(history, err)
+	}
+	empty, err := s.ListEstimateHistory(ctx, reader, EstimateHistoryInput{AccountID: a.ID, After: one.ID, Limit: 100, WindowKind: "all"})
+	if err != nil || empty.Records == nil || len(empty.Records) != 0 || empty.NextAfter != nil {
+		t.Fatal("empty history lost its page shape", empty, err)
+	}
+	exec(t, db, `INSERT INTO estimate_results(account_id,generated_at,snapshot) VALUES ($1,now(),'{"windows":0}')`, a.ID)
+	failed, err := s.ListEstimateHistory(ctx, reader, EstimateHistoryInput{AccountID: a.ID, After: "0", Limit: 100, WindowKind: "short"})
+	if databaseErr, ok := errors.AsType[*pgconn.PgError](err); !ok || databaseErr.Code != "22023" || len(failed.Records) != 0 {
+		t.Fatal("history returned records after a PostgreSQL row error", failed, err)
 	}
 	if _, err = s.auth.UpdateUser(ctx, token, auth.UserUpdate{ID: user.ID, Revision: user.Revision, Username: user.Username, Enabled: true, Grants: auth.Grants{Features: []string{"estimates"}, AccountIDs: []string{}, ParticipantIDs: []string{}}}); err != nil {
 		t.Fatal(err)

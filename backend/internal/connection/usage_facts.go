@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"math/big"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -52,8 +52,8 @@ func usageNumber(raw json.RawMessage, integer bool) (*string, bool) {
 		return nil, false
 	}
 	value := usageDecimal(n)
-	parts := strings.Split(value, ".")
-	if len(parts[0]) > 38 || len(parts) == 2 && len(parts[1]) > 36 {
+	whole, fraction, _ := strings.Cut(value, ".")
+	if len(whole) > 38 || len(fraction) > 36 {
 		return nil, false
 	}
 	// FloatString must not silently round a longer input fraction.
@@ -102,10 +102,6 @@ func usageObject(body json.RawMessage) (map[string]json.RawMessage, bool) {
 		return nil, false
 	}
 	return fields, true
-}
-
-func projectUsage(body json.RawMessage, account, secret string) (UsageFact, bool) {
-	return projectUsageFact(body, account, secret, false)
 }
 
 func projectUsageFact(body json.RawMessage, account, secret string, daily bool) (UsageFact, bool) {
@@ -307,7 +303,7 @@ func usageBuckets(facts []UsageFact, start, end time.Time, grain string, locatio
 	for key := range groups {
 		keys = append(keys, key)
 	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i].start.Before(keys[j].start) })
+	slices.SortFunc(keys, func(a, b usageCivilPeriod) int { return a.start.Compare(b.start) })
 	result := []UsageBucket{}
 	for _, key := range keys {
 		from, to := key.start, key.end

@@ -552,7 +552,10 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 		request.Basis = *quote.Proposal.Basis
 		hideProof = true
 		auto := make(chan error, 1)
-		go func() { auto <- s.runWeeklyWallet(ctx, pool.PoolID, member.ID) }()
+		go func() {
+			_, err := s.applyWeeklyIssuance(ctx, pool.PoolID, member.ID, nil)
+			auto <- err
+		}()
 		_, manualErr := s.ApplyWeeklyWallet(ctx, token, request)
 		if err = <-auto; err != nil {
 			t.Fatal(err)
@@ -920,7 +923,10 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 		unblock := sync.OnceFunc(func() { close(release) })
 		defer unblock()
 		done := make(chan error, 1)
-		go func() { done <- s.runWeeklyWallet(ctx, pool.PoolID, member.ID) }()
+		go func() {
+			_, err := s.applyWeeklyIssuance(ctx, pool.PoolID, member.ID, nil)
+			done <- err
+		}()
 		await(started, "preflight GET before revocation")
 		if active := db.Stat().AcquiredConns(); active != 0 {
 			t.Fatal("preflight held database connections", active)
@@ -952,7 +958,10 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 		writeStarted, allowWrite = postStart, postRelease
 		ledgerStarted, allowLedger = historyStart, historyRelease
 		mu.Unlock()
-		go func() { done <- s.runWeeklyWallet(ctx, pool.PoolID, member.ID) }()
+		go func() {
+			_, err := s.applyWeeklyIssuance(ctx, pool.PoolID, member.ID, nil)
+			done <- err
+		}()
 		await(readStart, "preflight GET before password change")
 		changed := make(chan error, 1)
 		go func() { changed <- s.auth.ChangePassword(ctx, token, recoveredPassword, changedPassword) }()
@@ -971,7 +980,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 			_, err := db.Exec(ctx, `UPDATE auth_users SET must_change_password=true WHERE id=$1`, owner.User.ID)
 			revoked <- err
 		}()
-		observePoolWait(t, db, "%UPDATE auth_users SET must_change_password=true%")
+		awaitLockWait(t, db, "%UPDATE auth_users SET must_change_password=true%")
 		releasePost()
 		await(historyStart, "ledger receipt GET")
 		select {
@@ -1156,7 +1165,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 		mu.Unlock()
 		var cutoff time.Time
 		for range 2 {
-			waiting, err := s.applyWeeklyWallet(ctx, pool.PoolID, member.ID, nil)
+			waiting, err := s.applyWeeklyIssuance(ctx, pool.PoolID, member.ID, nil)
 			if err != nil || waiting.State != "waiting_evidence" || len(waiting.settlementDemands) != 1 || len(status().Issuances) != 1 {
 				t.Fatalf("automatic settlement skipped usage collection: %+v %v", waiting, err)
 			}
@@ -1183,7 +1192,10 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 			walletReadStarted, allowWalletRead = readStarted, readRelease
 			mu.Unlock()
 			done := make(chan error, 1)
-			go func() { done <- s.runWeeklyWallet(ctx, pool.PoolID, member.ID) }()
+			go func() {
+				_, err := s.applyWeeklyIssuance(ctx, pool.PoolID, member.ID, nil)
+				done <- err
+			}()
 			select {
 			case <-readStarted:
 			case <-time.After(5 * time.Second):
@@ -1201,7 +1213,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 			if err != nil || lastError == nil || lastError.Code != "BASIS_CHANGED" {
 				t.Fatalf("obsolete usage basis did not invalidate dispatch: %+v %v", lastError, err)
 			}
-			settled, err := s.applyWeeklyWallet(ctx, pool.PoolID, member.ID, nil)
+			settled, err := s.applyWeeklyIssuance(ctx, pool.PoolID, member.ID, nil)
 			if err != nil || settled.State != "applied" || settled.ApplicationID != nil || settled.Issuance == nil || settled.Issuance.Amount != "0" {
 				t.Fatalf("usage exhausted the allowance but did not record a zero settlement: %+v %v", settled, err)
 			}
@@ -1344,7 +1356,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 		mu.Lock()
 		interruptDispatch = abort
 		mu.Unlock()
-		err := s.runWeeklyWallet(dispatch, pool.PoolID, member.ID)
+		_, err := s.applyWeeklyIssuance(dispatch, pool.PoolID, member.ID, nil)
 		abort()
 		if !errors.Is(err, context.Canceled) {
 			t.Fatal("interrupted POST did not stop receipt publication", err)

@@ -136,22 +136,10 @@ func (book weeklyIssuanceBook) debtBalances() map[string]*big.Rat {
 
 func (book weeklyIssuanceBook) apply(plan *weeklyIssuancePlan) []weeklyIssuanceIssue {
 	slices.SortFunc(plan.Contributions, func(a, b weeklyIssuanceContribution) int {
-		if weeklyWalletCycleOrder(a.weeklyWalletCycle, b.weeklyWalletCycle) {
-			return -1
-		}
-		if weeklyWalletCycleOrder(b.weeklyWalletCycle, a.weeklyWalletCycle) {
-			return 1
-		}
-		return 0
+		return compareWeeklyWalletCycle(a.weeklyWalletCycle, b.weeklyWalletCycle)
 	})
 	slices.SortFunc(book, func(a, b weeklyIssuancePosition) int {
-		if weeklyWalletCycleOrder(a.weeklyWalletCycle, b.weeklyWalletCycle) {
-			return -1
-		}
-		if weeklyWalletCycleOrder(b.weeklyWalletCycle, a.weeklyWalletCycle) {
-			return 1
-		}
-		return 0
+		return compareWeeklyWalletCycle(a.weeklyWalletCycle, b.weeklyWalletCycle)
 	})
 	debts := book.debtBalances()
 	var outstanding big.Rat

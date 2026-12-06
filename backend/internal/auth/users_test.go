@@ -8,8 +8,19 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"sub-pool/backend/internal/identifier"
 	"sub-pool/backend/internal/testdb"
 )
+
+func (a Access) checkAttribution(accountID, participantID string) error {
+	if a.AllData {
+		return nil
+	}
+	if err := a.CheckAccount(accountID); err != nil {
+		return err
+	}
+	return a.CheckParticipant(participantID)
+}
 
 func userInput(user ManagedUser) UserUpdate {
 	return UserUpdate{ID: user.ID, Revision: user.Revision, Username: user.Username, Enabled: user.Enabled, Grants: user.Grants}
@@ -34,7 +45,7 @@ func newMember(t *testing.T, s *Service, admin, name string) (ManagedUser, strin
 
 func objectID(t *testing.T) string {
 	t.Helper()
-	id, err := randomValue(16)
+	id, err := identifier.New()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,17 +67,17 @@ func TestOrdinaryUserLifecycleAuthorizationAndHistory(t *testing.T) {
 		t.Fatal("new identity received implicit grants", err)
 	}
 	for _, call := range []func() error{
-		func() error { _, err := s.ListUsers(ctx, member, "", "", 20); return err },
-		func() error { _, err := s.GetUser(ctx, member, user.ID); return err },
+		func() error { _, err := s.listUsers(ctx, member, "", "", 20, "user"); return err },
+		func() error { _, err := s.getUser(ctx, member, user.ID, "user"); return err },
 		func() error { _, err := s.CreateUser(ctx, member, createInput("another")); return err },
 		func() error { _, err := s.UpdateUser(ctx, member, userInput(user)); return err },
-		func() error { return s.DeleteUser(ctx, member, user.ID, user.Revision, user.Username) },
+		func() error { return s.deleteUser(ctx, member, user.ID, user.Revision, user.Username, "user") },
 	} {
 		if !errors.Is(call(), ErrForbidden) {
 			t.Fatal("ordinary identity gained management access")
 		}
 	}
-	if _, err := s.GetUser(ctx, token, admin.ID); !errors.Is(err, ErrNotFound) {
+	if _, err := s.getUser(ctx, token, admin.ID, "user"); !errors.Is(err, ErrNotFound) {
 		t.Fatal("ordinary-user API exposed administrator")
 	}
 	adminUpdate := userInput(user)
@@ -78,7 +89,7 @@ func TestOrdinaryUserLifecycleAuthorizationAndHistory(t *testing.T) {
 	if _, err := s.UpdateUser(ctx, token, adminUpdate); !errors.Is(err, ErrNotFound) {
 		t.Fatal("ordinary-user API reset administrator")
 	}
-	if err := s.DeleteUser(ctx, token, admin.ID, "1", "admin"); !errors.Is(err, ErrNotFound) {
+	if err := s.deleteUser(ctx, token, admin.ID, "1", "admin", "user"); !errors.Is(err, ErrNotFound) {
 		t.Fatal("ordinary-user API deleted administrator")
 	}
 	input := userInput(user)
@@ -113,7 +124,7 @@ func TestOrdinaryUserLifecycleAuthorizationAndHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	user, err = s.GetUser(ctx, token, user.ID)
+	user, err = s.getUser(ctx, token, user.ID, "user")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,24 +153,24 @@ func TestOrdinaryUserLifecycleAuthorizationAndHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.DeleteUser(ctx, token, user.ID, user.Revision, "wrong confirmation"); !errors.Is(err, ErrInput) {
+	if err = s.deleteUser(ctx, token, user.ID, user.Revision, "wrong confirmation", "user"); !errors.Is(err, ErrInput) {
 		t.Fatal("deletion did not require exact confirmation")
 	}
 	exec(t, pool, "CREATE TABLE retained_business (login_id text REFERENCES auth_users(id), fact text NOT NULL)")
 	exec(t, pool, "INSERT INTO retained_business VALUES ($1,'retain participant and history facts')", user.ID)
-	if err = s.DeleteUser(ctx, token, user.ID, user.Revision, user.Username); err != nil {
+	if err = s.deleteUser(ctx, token, user.ID, user.Revision, user.Username, "user"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.CurrentAccess(ctx, member); !errors.Is(err, ErrUnauthorized) {
 		t.Fatal("deleted identity remained authorized")
 	}
-	if _, err = s.GetUser(ctx, token, user.ID); !errors.Is(err, ErrNotFound) {
+	if _, err = s.getUser(ctx, token, user.ID, "user"); !errors.Is(err, ErrNotFound) {
 		t.Fatal("deleted identity remained manageable")
 	}
 	if _, err = s.CreateUser(ctx, token, createInput(user.Username)); !errors.Is(err, ErrConflict) {
 		t.Fatal("deleted username was reused ambiguously")
 	}
-	page, err := s.ListUsers(ctx, token, "", "reader", 20)
+	page, err := s.listUsers(ctx, token, "", "reader", 20, "user")
 	if err != nil || len(page.Users) != 0 {
 		t.Fatal("deleted identity leaked into ordinary list", err)
 	}
@@ -211,7 +222,7 @@ func TestIndependentScopesAndSQLAggregateIsolation(t *testing.T) {
 		t.Fatal("authorized independent scope denied", err)
 	}
 	for _, pair := range [][2]string{{a1, p2}, {a2, p1}, {a1, ""}, {"", p1}} {
-		if !errors.Is(access.CheckAttribution(pair[0], pair[1]), ErrNotFound) {
+		if !errors.Is(access.checkAttribution(pair[0], pair[1]), ErrNotFound) {
 			t.Fatal("cross-scope or unknown attribution leaked")
 		}
 	}
@@ -243,7 +254,7 @@ func TestIndependentScopesAndSQLAggregateIsolation(t *testing.T) {
 		t.Fatal("read grant conferred management writes")
 	}
 	adminAccess, err := s.AuthorizeRead(ctx, tx, admin, "usage")
-	if err != nil || !adminAccess.AllData || adminAccess.CheckAttribution("", "") != nil {
+	if err != nil || !adminAccess.AllData || adminAccess.checkAttribution("", "") != nil {
 		t.Fatal("administrator lost explicit global access", err)
 	}
 	predicate, args, err = adminAccess.ScopeSQL(pgx.Identifier{"account_id"}, pgx.Identifier{"participant_id"}, 1)
@@ -297,13 +308,13 @@ func TestUserRevisionConcurrencyAndAuditRollback(t *testing.T) {
 	if success != 1 || conflict != 1 {
 		t.Fatal("concurrent edits silently overwrote", success, conflict)
 	}
-	user, err := s.GetUser(ctx, admin, user.ID)
+	user, err := s.getUser(ctx, admin, user.ID, "user")
 	if err != nil {
 		t.Fatal(err)
 	}
 	exec(t, pool, `CREATE FUNCTION reject_user_event() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test audit failure'; END $$;
 		CREATE TRIGGER reject_user_event BEFORE INSERT ON auth_events FOR EACH ROW EXECUTE FUNCTION reject_user_event()`)
-	if err = s.DeleteUser(ctx, admin, user.ID, user.Revision, user.Username); err == nil {
+	if err = s.deleteUser(ctx, admin, user.ID, user.Revision, user.Username, "user"); err == nil {
 		t.Fatal("deletion escaped failed audit")
 	}
 	input = userInput(user)
@@ -315,7 +326,7 @@ func TestUserRevisionConcurrencyAndAuditRollback(t *testing.T) {
 	if _, err = s.CreateUser(ctx, admin, createInput("rollback.reader")); err == nil {
 		t.Fatal("create escaped failed audit")
 	}
-	restored, err := s.GetUser(ctx, admin, user.ID)
+	restored, err := s.getUser(ctx, admin, user.ID, "user")
 	if err != nil || restored.Revision != user.Revision || !restored.Enabled {
 		t.Fatal("audit failure partially committed", restored, err)
 	}
@@ -323,7 +334,7 @@ func TestUserRevisionConcurrencyAndAuditRollback(t *testing.T) {
 	if _, err = s.CurrentAccess(ctx, member); err != nil {
 		t.Fatal("failed save revoked a session outside its transaction", err)
 	}
-	page, err := s.ListUsers(ctx, admin, "", "rollback.reader", 20)
+	page, err := s.listUsers(ctx, admin, "", "rollback.reader", 20, "user")
 	if err != nil || len(page.Users) != 0 {
 		t.Fatal("failed create left a partial identity", err)
 	}
@@ -394,16 +405,16 @@ func TestUserGrantValidationAndPagination(t *testing.T) {
 			t.Fatal("invalid grants accepted", err)
 		}
 	}
-	first, err := s.ListUsers(ctx, admin, "", " PAGE. ", 1)
+	first, err := s.listUsers(ctx, admin, "", " PAGE. ", 1, "user")
 	if err != nil || len(first.Users) != 1 || first.Next == nil {
 		t.Fatal("bounded prefix page failed", first, err)
 	}
-	second, err := s.ListUsers(ctx, admin, *first.Next, "page.", 1)
+	second, err := s.listUsers(ctx, admin, *first.Next, "page.", 1, "user")
 	if err != nil || len(second.Users) != 1 || second.Next != nil || first.Users[0].ID == second.Users[0].ID {
 		t.Fatal("cursor repeated or lost identities", second, err)
 	}
 	for _, limit := range []int{0, 101} {
-		if _, err := s.ListUsers(ctx, admin, "", "", limit); !errors.Is(err, ErrInput) {
+		if _, err := s.listUsers(ctx, admin, "", "", limit, "user"); !errors.Is(err, ErrInput) {
 			t.Fatal("unbounded list accepted")
 		}
 	}

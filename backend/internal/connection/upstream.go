@@ -628,7 +628,7 @@ func (u *upstreamClient) diagnose(ctx context.Context, base, kind, secret string
 	result.Checks = append(result.Checks, authenticated,
 		unknown("quota.read", "ACCOUNT_CHECK_REQUIRED"), unknown("wallet.write", "WRITE_NOT_PROBED"),
 		unknown("scheduling.write", "WRITE_NOT_PROBED"), unknown("pricing.write", "WRITE_NOT_PROBED"), pricingCheck)
-	if result.Version != nil && *result.Version == "0.2.23" &&
+	if result.Version != nil && *result.Version == pagedUsageVersion &&
 		(result.Checks[3].State == "available" || result.Checks[3].Reason == "NO_VISIBLE_RESOURCE") {
 		result.UsagePageSize = u.probeUsagePageSize(ctx, base, kind, secret, usageItemBytes)
 	}

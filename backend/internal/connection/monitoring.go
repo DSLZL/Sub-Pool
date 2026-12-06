@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/timeutil"
 )
 
 type MonitoringConfig struct {
@@ -34,7 +35,7 @@ func readMonitoringConfig(ctx context.Context, tx pgx.Tx, write bool) (Monitorin
 		lock = " FOR UPDATE"
 	}
 	err := tx.QueryRow(ctx, `SELECT revision::text,enabled,interval_seconds,stale_after_seconds,refresh_on_change,near_reset_enabled,near_reset_lead_seconds,near_reset_interval_seconds,stale_warnings_enabled,usage_enabled,usage_interval_seconds,usage_enabled_at,saved_at FROM monitoring_config WHERE singleton`+lock).Scan(&c.Revision, &c.Enabled, &c.IntervalSeconds, &c.StaleAfterSeconds, &c.RefreshOnChange, &c.NearResetEnabled, &c.NearResetLeadSeconds, &c.NearResetIntervalSeconds, &c.StaleWarningsEnabled, &c.UsageEnabled, &c.UsageIntervalSeconds, &c.UsageEnabledAt, &c.SavedAt)
-	c.SavedAt = utc(c.SavedAt)
+	c.SavedAt = timeutil.UTC(c.SavedAt)
 	return c, err
 }
 
@@ -128,7 +129,7 @@ func scanJob(row pgx.Row) (CollectionJob, error) {
 	if err == nil && body != nil {
 		err = json.Unmarshal(body, &j.Read)
 	}
-	j.QueuedAt, j.StartedAt, j.FinishedAt, j.RetryAfter = j.QueuedAt.UTC(), utc(j.StartedAt), utc(j.FinishedAt), utc(j.RetryAfter)
+	j.QueuedAt, j.StartedAt, j.FinishedAt, j.RetryAfter = j.QueuedAt.UTC(), timeutil.UTC(j.StartedAt), timeutil.UTC(j.FinishedAt), timeutil.UTC(j.RetryAfter)
 	return j, err
 }
 
@@ -287,7 +288,7 @@ func readCollectionHistory(ctx context.Context, tx pgx.Tx, account string) (coll
 		return h, err
 	}
 	err = tx.QueryRow(ctx, `SELECT max(retry_after) FROM collection_jobs WHERE account_id=$1`, account).Scan(&h.Cooldown)
-	h.Cooldown = utc(h.Cooldown)
+	h.Cooldown = timeutil.UTC(h.Cooldown)
 	return h, err
 }
 
@@ -447,7 +448,7 @@ func (s *Service) readMonitoringStatus(ctx context.Context, tx pgx.Tx, policy Mo
 	if err != nil {
 		return MonitoringStatus{}, err
 	}
-	result.WorkerSeenAt, result.LastSuccessAt = utc(result.WorkerSeenAt), utc(result.LastSuccessAt)
+	result.WorkerSeenAt, result.LastSuccessAt = timeutil.UTC(result.WorkerSeenAt), timeutil.UTC(result.LastSuccessAt)
 	if result.WorkerSeenAt != nil {
 		age := time.Since(*result.WorkerSeenAt)
 		result.WorkerRecent = age >= 0 && age < 15*time.Second

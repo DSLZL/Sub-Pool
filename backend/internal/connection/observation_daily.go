@@ -2,9 +2,11 @@ package connection
 
 import (
 	"context"
-	"sort"
+	"slices"
 	"strconv"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"sub-pool/backend/internal/auth"
 )
@@ -98,20 +100,14 @@ func (s *Service) GetDailyObservationHistory(ctx context.Context, token string, 
 	}
 	items := map[string]selected{}
 	total := 0
-	for rows.Next() {
-		var id string
-		var received time.Time
-		if err = rows.Scan(&id, &received); err != nil {
-			break
-		}
+	var id string
+	var received time.Time
+	_, err = pgx.ForEachRow(rows, []any{&id, &received}, func() error {
 		day := received.In(location).Format("2006-01-02")
 		items[day] = selected{id: id, at: received, count: items[day].count + 1}
 		total++
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
+		return nil
+	})
 	if err != nil {
 		return DailyObservationHistory{}, err
 	}
@@ -125,7 +121,7 @@ func (s *Service) GetDailyObservationHistory(ctx context.Context, token string, 
 	for day := range items {
 		days = append(days, day)
 	}
-	sort.Strings(days)
+	slices.Sort(days)
 	for _, day := range days {
 		selected := items[day]
 		item, e := readObservation(ctx, tx, selected.id, input.AccountID, observations)

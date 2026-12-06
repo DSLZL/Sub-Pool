@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"sub-pool/backend/internal/auth"
 	"sub-pool/backend/internal/database"
+	"sub-pool/backend/internal/fakesub2api"
 	"sub-pool/backend/internal/testdb"
 )
 
@@ -270,7 +271,7 @@ func TestDiscoveryCoversPagesAndNeverReturnsUpstreamSecrets(t *testing.T) {
 			start, end = 101, 101
 		}
 		for i := start; i <= end; i++ {
-			items = append(items, accountData(i))
+			items = append(items, fakesub2api.AccountData(i))
 		}
 		respond(w, map[string]any{"items": items, "total": 101, "page": page, "page_size": 100})
 	}))

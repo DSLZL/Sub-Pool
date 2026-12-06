@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"sub-pool/backend/internal/telemetry"
+	"sub-pool/backend/internal/timeutil"
 )
 
 const budgetQueryTimeout = 250 * time.Millisecond
@@ -185,13 +186,13 @@ func (b *upstreamBudget) admission(ctx context.Context, origin string, deadline 
 		}
 		switch {
 		case retry != nil && retry.After(now):
-			out.retryAt, out.wait = utc(retry), retry.Sub(now)
+			out.retryAt, out.wait = timeutil.UTC(retry), retry.Sub(now)
 		case len(permits) >= b.maximum:
 			out.wait = 50 * time.Millisecond
 			soon := now.Add(out.wait).UTC()
 			out.retryAt = &soon
 		case next != nil && next.After(now):
-			out.retryAt, out.wait = utc(next), next.Sub(now)
+			out.retryAt, out.wait = timeutil.UTC(next), next.Sub(now)
 		case reserve:
 			remaining := time.Until(deadline)
 			if remaining <= 0 {

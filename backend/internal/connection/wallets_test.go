@@ -180,11 +180,11 @@ func TestWalletNativeReadReceiptHistoryAndServiceReplacement(t *testing.T) {
 		}
 		input.LatestID = r.ID
 	}
-	page, err := f.s.ListWalletHistory(ctx, f.token, f.p.ID, "wallet", "8", 1)
+	page, err := f.s.listWalletHistory(ctx, f.token, f.p.ID, "wallet", "8", 1, "", "")
 	if err != nil || len(page.WalletReads) != 1 || page.WalletReads[0].ID != "9" || page.NextAfter == nil || *page.NextAfter != "9" {
 		t.Fatal("wallet cursor sorted lexical IDs", page, err)
 	}
-	page, err = f.s.ListWalletHistory(ctx, f.token, f.p.ID, "wallet", *page.NextAfter, 100)
+	page, err = f.s.listWalletHistory(ctx, f.token, f.p.ID, "wallet", *page.NextAfter, 100, "", "")
 	if err != nil || page.WalletReads[0].ID != "10" || page.NextAfter != nil {
 		t.Fatal("wallet history skipped cross-digit ID", page, err)
 	}
@@ -203,7 +203,7 @@ func TestWalletNativeReadReceiptHistoryAndServiceReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	restored, err := restarted.ListWalletHistory(ctx, f.token, f.p.ID, "wallet", "0", 100)
+	restored, err := restarted.listWalletHistory(ctx, f.token, f.p.ID, "wallet", "0", 100, "", "")
 	retained, _ := json.Marshal(restored.WalletReads[0])
 	if err != nil || !bytes.Equal(old, retained) || f.calls.Load() != before {
 		t.Fatal("replacement rewrote history or queried upstream", err)
@@ -352,7 +352,7 @@ func TestWalletAdvisoryWaitExpiryAndSourceVersionsRejectBeforeDispatch(t *testin
 	deadline := sessionExpiresIn(t, f.db, f.token, 500*time.Millisecond)
 	done := make(chan error, 1)
 	go func() { _, e := f.s.RefreshWallet(ctx, f.token, walletExpected(f.p, f.c, "0")); done <- e }()
-	observePoolWait(t, f.db, "%pg_advisory_xact_lock%")
+	awaitLockWait(t, f.db, "%pg_advisory_xact_lock%")
 	time.Sleep(time.Until(deadline))
 	if err = blocker.Commit(ctx); err != nil {
 		t.Fatal(err)
@@ -385,7 +385,7 @@ func TestWalletBindingCorrectionPreservesOldReceiptWithoutExposingItAsCurrent(t 
 	if err != nil || current.UpstreamUserID != "22" || current.LatestRead != nil || current.LastConfirmedRead != nil || current.LatestRecommendation != nil {
 		t.Fatal("old native wallet leaked after corrected binding", current, err)
 	}
-	page, err := f.s.ListWalletHistory(ctx, f.token, f.p.ID, "wallet", "0", 100)
+	page, err := f.s.listWalletHistory(ctx, f.token, f.p.ID, "wallet", "0", 100, "", "")
 	if err != nil || len(page.WalletReads) != 1 || page.WalletReads[0].BindingID != first.BindingID || page.WalletReads[0].UpstreamUserID != "21" {
 		t.Fatal("old native receipt rebound retroactively", page, err)
 	}
@@ -453,7 +453,7 @@ func TestWalletConcurrentExpectedHeadAndReadLockExpiry(t *testing.T) {
 			done <- e
 		}
 	}()
-	observePoolWait(t, f.db, "%FROM participants p%FOR SHARE OF p%")
+	awaitLockWait(t, f.db, "%FROM participants p%FOR SHARE OF p%")
 	time.Sleep(time.Until(deadline))
 	if err = barrier.Rollback(ctx); err != nil {
 		t.Fatal(err)

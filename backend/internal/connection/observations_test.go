@@ -415,7 +415,7 @@ func TestObservationActualLockExpiryReturnsNoDataOrMutation(t *testing.T) {
 			} else if operation == "commit" {
 				pattern = "INSERT INTO management_events%"
 			}
-			observePoolWait(t, db, pattern)
+			awaitLockWait(t, db, pattern)
 			time.Sleep(time.Until(deadline))
 			if err = barrier.Rollback(ctx); err != nil {
 				t.Fatal(err)

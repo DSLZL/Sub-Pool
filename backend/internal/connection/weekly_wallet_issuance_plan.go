@@ -16,7 +16,36 @@ import (
 	"sub-pool/backend/internal/estimation"
 )
 
-func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, anchor string, manual *weeklyWalletManual) (weeklyWalletEntry, []weeklyIssuanceIssue, string, string, error) {
+type weeklyIssuanceSelection struct {
+	entry   weeklyWalletEntry
+	issues  []weeklyIssuanceIssue
+	actorID string
+	grantID string
+}
+
+var weeklyIssuanceIssuePriority = map[string]int{
+	"cycle_conflict":              5,
+	"legacy_credit_unverified":    4,
+	"amount_precision_unverified": 3,
+	"usage_unavailable":           2,
+	"usage_conflict":              2,
+	"waiting_actual_cost":         1,
+}
+
+func weeklyIssuanceWaitingState(issues []weeklyIssuanceIssue) string {
+	state, highest := "waiting_estimate", 0
+	for _, issue := range issues {
+		if rank := weeklyIssuanceIssuePriority[issue.Reason]; rank > highest {
+			state, highest = issue.Reason, rank
+		}
+	}
+	if state == "usage_unavailable" || state == "usage_conflict" {
+		return "waiting_evidence"
+	}
+	return state
+}
+
+func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, anchor string, manual *weeklyWalletManual) (weeklyIssuanceSelection, error) {
 	now := s.monitoringNow().Truncate(time.Microsecond)
 	if env.estimates == nil {
 		env.estimates = make(map[string]*weeklyWalletEstimate)
@@ -29,12 +58,12 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 		var err error
 		identity, err = s.auth.AuthorizeAdminSession(ctx, tx, manual.token)
 		if err != nil {
-			return entry, nil, "", "", err
+			return weeklyIssuanceSelection{entry: entry}, err
 		}
 	}
 	book, err := readWeeklyIssuanceBook(ctx, tx, env.member)
 	if err != nil {
-		return entry, nil, "", "", err
+		return weeklyIssuanceSelection{entry: entry}, err
 	}
 	var authority []weeklyIssuanceAuthority
 	plan := &weeklyIssuancePlan{Contributions: []weeklyIssuanceContribution{}}
@@ -44,7 +73,7 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 	for _, ref := range env.pools {
 		p, err := s.readWeeklyWalletPool(ctx, tx, env.config, ref.ID)
 		if err != nil {
-			return entry, nil, "", "", err
+			return weeklyIssuanceSelection{entry: entry}, err
 		}
 		if manual != nil && manual.preview && manual.previewPool == p.ID && p.Eligible {
 			p.Control.CalibrateBalance = true
@@ -64,7 +93,7 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 				continue
 			}
 			if err != nil {
-				return entry, nil, "", "", err
+				return weeklyIssuanceSelection{entry: entry}, err
 			}
 		}
 		var share weeklyWalletShare
@@ -82,7 +111,7 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 				continue
 			}
 			if err != nil {
-				return entry, nil, "", "", err
+				return weeklyIssuanceSelection{entry: entry}, err
 			}
 		}
 		units, total := share.units, share.total
@@ -112,16 +141,16 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 			}
 			account, err := readManaged(ctx, tx, id, env.config, false)
 			if err != nil {
-				return entry, nil, "", "", err
+				return weeklyIssuanceSelection{entry: entry}, err
 			}
 			item, reason, err := weeklyIssuanceDue(ctx, tx, env, p, account, units, book, manual != nil, now)
 			if err != nil {
-				return entry, nil, "", "", err
+				return weeklyIssuanceSelection{entry: entry}, err
 			}
 			if manual == nil && item != nil && item.Phase == "settlement" {
 				usage, demand, err := readWeeklySettlementUsage(ctx, tx, env, item.weeklyWalletCycle, account, item.ContractID, now)
 				if err != nil {
-					return entry, nil, "", "", err
+					return weeklyIssuanceSelection{entry: entry}, err
 				}
 				if demand != nil {
 					entry.settlementDemands = append(entry.settlementDemands, *demand)
@@ -150,12 +179,12 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 		}
 	}
 	if !anchorFound {
-		return entry, issues, "", "", nil
+		return weeklyIssuanceSelection{entry: entry, issues: issues}, nil
 	}
 	if calibrate && len(calibrationPools) == len(env.pools) {
 		cal, err := s.weeklyCalibrationScope(ctx, tx, env, calibrationPools, book, now)
 		if err != nil {
-			return entry, issues, "", "", err
+			return weeklyIssuanceSelection{entry: entry, issues: issues}, err
 		}
 		if cal != nil && (manual != nil || len(cal.scope.Expired) != 0 || len(plan.Contributions) != 0) {
 			entry.calibration = cal
@@ -169,31 +198,9 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 	entry.State = "not_due"
 	if len(plan.Contributions) == 0 && entry.calibration == nil {
 		if len(issues) != 0 {
-			entry.State = "waiting_estimate"
-			for _, issue := range issues {
-				switch issue.Reason {
-				case "cycle_conflict":
-					entry.State = "cycle_conflict"
-				case "legacy_credit_unverified":
-					if entry.State != "cycle_conflict" {
-						entry.State = "legacy_credit_unverified"
-					}
-				case "amount_precision_unverified":
-					if entry.State != "legacy_credit_unverified" && entry.State != "cycle_conflict" {
-						entry.State = "amount_precision_unverified"
-					}
-				case "waiting_actual_cost":
-					if entry.State == "waiting_estimate" {
-						entry.State = "waiting_actual_cost"
-					}
-				case "usage_unavailable", "usage_conflict":
-					if entry.State == "waiting_estimate" || entry.State == "waiting_actual_cost" {
-						entry.State = "waiting_evidence"
-					}
-				}
-			}
+			entry.State = weeklyIssuanceWaitingState(issues)
 		}
-		return entry, issues, "", "", nil
+		return weeklyIssuanceSelection{entry: entry, issues: issues}, nil
 	}
 	entry.State, entry.Issuance = "ready", plan
 	summarizeWeeklyIssuance(&entry)
@@ -213,10 +220,10 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 	if plan.Amount != "0" || entry.calibration != nil {
 		id, reason, err := s.writeGrant(ctx, tx, env.config, writeWallet, false)
 		if err != nil {
-			return entry, issues, "", "", err
+			return weeklyIssuanceSelection{entry: entry, issues: issues}, err
 		}
 		if reason != "" {
-			return entry, issues, "", "", nil
+			return weeklyIssuanceSelection{entry: entry, issues: issues}, nil
 		}
 		grantID = id
 	}
@@ -224,10 +231,10 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 	if manual == nil || !manual.preview {
 		entry.basis, err = weeklyIssuanceBasis(env, anchor, entry.issuanceRecord, plan, manual != nil)
 		if err != nil {
-			return entry, issues, "", "", err
+			return weeklyIssuanceSelection{entry: entry, issues: issues}, err
 		}
 	}
-	return entry, issues, actorID, grantID, nil
+	return weeklyIssuanceSelection{entry: entry, issues: issues, actorID: actorID, grantID: grantID}, nil
 }
 
 func weeklyIssuanceBasis(env weeklyWalletGroupEnvironment, anchor string, record weeklyIssuanceRecord, plan *weeklyIssuancePlan, manual bool) (string, error) {

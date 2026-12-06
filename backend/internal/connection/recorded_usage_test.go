@@ -45,7 +45,7 @@ func TestRecordedUsageLatestUsesPreciseTimeAndActualInterval(t *testing.T) {
 	}
 	insert(captured.Add(900 * time.Nanosecond))
 	expected := insert(captured.Add(900 * time.Nanosecond))
-	insert(captured.Add(100 * time.Nanosecond))
+	manualHead := insert(captured.Add(100 * time.Nanosecond))
 	query := RecordedUsageQuery{AccountIDs: []string{account.ID}, ParticipantBreakdown: "summary",
 		AttributedUsageQuery: AttributedUsageQuery{After: "0", Grain: "day", StartAt: end.Format(time.RFC3339Nano), EndAt: end.Add(time.Hour).Format(time.RFC3339Nano)}}
 	explicit, err := s.GetRecordedUsage(ctx, token, query)
@@ -65,6 +65,14 @@ func TestRecordedUsageLatestUsesPreciseTimeAndActualInterval(t *testing.T) {
 	}
 	if latest.ParticipantBreakdown == nil || len(*latest.ParticipantBreakdown) != 0 {
 		t.Fatal("requested empty participant breakdown must use an empty array")
+	}
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, head, _, err := estimateHeads(ctx, tx, account.ID); err != nil || head != manualHead {
+		t.Fatalf("maintenance lost retained capture head: %s (%v)", head, err)
 	}
 }
 

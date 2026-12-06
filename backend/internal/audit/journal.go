@@ -2,14 +2,13 @@ package audit
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"regexp"
 	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"sub-pool/backend/internal/identifier"
 )
 
 type Entry struct {
@@ -47,11 +46,11 @@ func Record(ctx context.Context, tx pgx.Tx, e Entry) (string, error) {
 		return "", errors.New("invalid management audit metadata")
 	}
 	if e.OperationID == "" {
-		id := make([]byte, 16)
-		if _, err := rand.Read(id); err != nil {
+		id, err := identifier.New()
+		if err != nil {
 			return "", err
 		}
-		e.OperationID = base64.RawURLEncoding.EncodeToString(id)
+		e.OperationID = id
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO management_events(operation_id,occurred_at,actor_id,task_id,action,outcome,target_type,target_id,target_revision,source_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, e.OperationID, time.Now().UTC(), e.ActorID, e.TaskID, e.Action, e.Outcome, e.TargetType, e.TargetID, e.Revision, e.SourceID)
 	return e.OperationID, err

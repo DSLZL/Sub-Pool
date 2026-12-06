@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,11 +43,7 @@ func validPricingChanges(changes []PricingChange) bool {
 			if c.RuleIndex == nil || *c.RuleIndex < 0 || *c.RuleIndex >= 100 || c.Enabled != nil || c.ForceFast != nil || c.FreeFast != nil {
 				return false
 			}
-			found := false
-			for _, name := range pricingAmounts {
-				found = found || c.PriceField == name
-			}
-			if !found || c.Value != nil && !nativePricingNumber(*c.Value) {
+			if !slices.Contains(pricingAmounts, c.PriceField) || c.Value != nil && !nativePricingNumber(*c.Value) {
 				return false
 			}
 			key += ":" + strconv.Itoa(*c.RuleIndex) + ":" + c.PriceField
@@ -121,7 +118,7 @@ func canonicalPricing(raw json.RawMessage, secret string) (json.RawMessage, bool
 			return out, true
 		case '"':
 			var value string
-			if decode(body, &value) != nil || len(value) > 512 || value != "" && !pricingText(value, 512, secret) {
+			if decode(body, &value) != nil || len(value) > 512 || value != "" && !safeText(value, 512, secret) {
 				return nil, false
 			}
 			return value, true
@@ -179,9 +176,8 @@ func pricingFingerprint(n pricingNative) string {
 }
 
 func pricingTarget(before pricingNative, changes []PricingChange) (pricingNative, []byte, error) {
-	body, _ := json.Marshal(before)
-	var target pricingNative
-	_ = json.Unmarshal(body, &target)
+	target := before
+	target.Values = maps.Clone(before.Values)
 	patch := map[string]json.RawMessage{}
 	for _, change := range changes {
 		switch change.Kind {
@@ -207,7 +203,7 @@ func pricingTarget(before pricingNative, changes []PricingChange) (pricingNative
 	if pricingValuesEqual(before, target) {
 		return target, nil, errors.New("pricing change has no effect")
 	}
-	body, _ = json.Marshal(patch)
+	body, _ := json.Marshal(patch)
 	return target, body, nil
 }
 

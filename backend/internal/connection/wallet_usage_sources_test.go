@@ -109,7 +109,7 @@ func TestWalletLocalUsageUsesPublishedCurrentBinding(t *testing.T) {
 	if bytes.Contains(body, []byte("usage_sources")) || bytes.Contains(body, []byte("upstream_account_id")) || view.LatestRead == nil {
 		t.Fatal("restricted wallet view leaked source metadata or dropped balance", view)
 	}
-	if _, err = f.s.ListWalletHistory(ctx, reader, f.p.ID, "wallet", "0", 100); !errors.Is(err, auth.ErrForbidden) {
+	if _, err = f.s.listWalletHistory(ctx, reader, f.p.ID, "wallet", "0", 100, "", ""); !errors.Is(err, auth.ErrForbidden) {
 		t.Fatal("administrator evidence reached a scoped balances reader", err)
 	}
 
@@ -125,7 +125,7 @@ func TestWalletLocalUsageUsesPublishedCurrentBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	history, err := restarted.ListWalletHistory(ctx, f.token, f.p.ID, "wallet", "0", 100)
+	history, err := restarted.listWalletHistory(ctx, f.token, f.p.ID, "wallet", "0", 100, "", "")
 	if err != nil || len(history.WalletReads) != 2 || history.WalletReads[0].UsageSources == nil ||
 		history.WalletReads[0].LocalUsageSources != nil || history.WalletReads[0].UsageSources.Accounts[1].ManagedAccountID != nil ||
 		history.WalletReads[1].LocalUsageSources == nil || history.WalletReads[1].LocalUsageSources.State != "recorded" {

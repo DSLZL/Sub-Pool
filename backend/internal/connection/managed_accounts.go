@@ -3,7 +3,6 @@ package connection
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -17,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/identifier"
 )
 
 type ManagedAccount struct {
@@ -266,11 +266,10 @@ func (s *Service) Adopt(ctx context.Context, token string, input AdoptInput) (Ad
 		if _, err = s.auth.AuthorizeAdmin(ctx, tx, token); err != nil {
 			return Adoption{}, err
 		}
-		id := make([]byte, 16)
-		if _, err = rand.Read(id); err != nil {
+		localID, err := identifier.New()
+		if err != nil {
 			return Adoption{}, err
 		}
-		localID := base64.RawURLEncoding.EncodeToString(id)
 		snapshot, err := json.Marshal(observation.AccountSnapshot)
 		if err != nil {
 			return Adoption{}, err

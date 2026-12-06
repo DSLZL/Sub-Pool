@@ -277,7 +277,7 @@ func validateRows(ctx context.Context, tx pgx.Tx, shape schema, data snapshot) e
 		if t.Name != name || !reflect.DeepEqual(t.Columns, names(expected.Columns)) || t.Rows == nil || len(t.Rows) > maxTableRows {
 			return ErrSchema
 		}
-		if contains(singletonTables, name) && len(t.Rows) != 1 {
+		if slices.Contains(singletonTables, name) && len(t.Rows) != 1 {
 			return ErrInvalid
 		}
 		for _, row := range t.Rows {
@@ -339,7 +339,7 @@ func validateCandidate(ctx context.Context, tx pgx.Tx, shape schema, includeSecr
 			return err
 		}
 		for _, c := range all {
-			if _, ok := shape.Tables[c.target]; !ok || !contains(businessTables, c.target) {
+			if _, ok := shape.Tables[c.target]; !ok || !slices.Contains(businessTables, c.target) {
 				return ErrSchema
 			}
 			needle := "REFERENCES " + c.reference
@@ -369,8 +369,4 @@ func validateCandidate(ctx context.Context, tx pgx.Tx, shape schema, includeSecr
 		}
 	}
 	return validateSequences(ctx, tx, shape, snapshot{Sequences: sequences})
-}
-
-func contains(list []string, value string) bool {
-	return slices.Contains(list, value)
 }
