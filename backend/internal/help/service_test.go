@@ -45,9 +45,7 @@ func setup(t *testing.T) fixture {
 }
 func exec(t *testing.T, f fixture, q string, args ...any) {
 	t.Helper()
-	if _, err := f.pool.Exec(context.Background(), q, args...); err != nil {
-		t.Fatal(err)
-	}
+	testdb.Exec(t, f.pool, q, args...)
 }
 func member(t *testing.T, f fixture, name string, features []string) (auth.ManagedUser, string) {
 	t.Helper()
@@ -186,28 +184,11 @@ func TestAnnouncementReadRechecksExpiryAfterUniqueRowWait(t *testing.T) {
 	if _, err = hold.Exec(ctx, "INSERT INTO announcement_reads(user_id,announcement_id,content_sha256) VALUES($1,$2,$3)", f.admin.ID, a.ID, a.ContentSHA256); err != nil {
 		t.Fatal(err)
 	}
-	exec(t, f, "UPDATE auth_sessions SET idle_expires_at=clock_timestamp()+interval '2 seconds'")
+	deadline := testdb.SessionExpiresIn(t, f.pool, f.token, 350*time.Millisecond)
 	done := make(chan error, 1)
 	go func() { _, err := f.s.Read(ctx, f.token, a.ID, a.ContentSHA256); done <- err }()
-	var application string
-	if err = f.pool.QueryRow(ctx, "SELECT current_setting('application_name')").Scan(&application); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(time.Second)
-	waiting := false
-	for time.Now().Before(deadline) {
-		if err = f.pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock' AND query LIKE 'INSERT INTO announcement_reads%')", application).Scan(&waiting); err != nil {
-			t.Fatal(err)
-		}
-		if waiting {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !waiting {
-		t.Fatal("read never reached actual unique row wait")
-	}
-	time.Sleep(2100 * time.Millisecond)
+	testdb.AwaitLockWait(t, f.pool, "INSERT INTO announcement_reads%")
+	time.Sleep(time.Until(deadline))
 	if err = hold.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -3,7 +3,6 @@ package connection
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -311,9 +310,6 @@ func TestDispatchRechecksSessionExpiryAfterObservedLocksAndNativeWait(t *testing
 			c := save(t, s, token, server.URL)
 			a := adoptManaged(t, s, token, c, 1, "Root")
 			before := calls.Load()
-			deadline := time.Now().Add(time.Second)
-			digest := sha256.Sum256([]byte(token))
-			exec(t, db, "UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1", digest[:], deadline)
 			lock, err := db.Begin(ctx)
 			if err != nil {
 				t.Fatal(err)
@@ -331,6 +327,7 @@ func TestDispatchRechecksSessionExpiryAfterObservedLocksAndNativeWait(t *testing
 			if err != nil {
 				t.Fatal(err)
 			}
+			deadline := sessionExpiresIn(t, db, token, 500*time.Millisecond)
 			done := make(chan error, 1)
 			go func() {
 				if wait == "list-configuration" {
@@ -356,11 +353,9 @@ func TestDispatchRechecksSessionExpiryAfterObservedLocksAndNativeWait(t *testing
 					t.Fatal("native wait not observed")
 				}
 			} else {
-				observePoolWait(t, db, pattern)
+				awaitLockWait(t, db, pattern)
 			}
-			if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-				time.Sleep(delay)
-			}
+			time.Sleep(time.Until(deadline))
 			unblock()
 			_ = lock.Rollback(ctx)
 			select {

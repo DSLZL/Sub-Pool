@@ -3,7 +3,6 @@ package connection
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -289,9 +288,7 @@ func TestPricingDiscardsProtectedResultAfterObservedNetworkWaitAndSessionExpiry(
 	}))
 	defer server.Close()
 	c := save(t, s, token, server.URL)
-	digest := sha256.Sum256([]byte(token))
-	deadline := time.Now().Add(time.Second)
-	exec(t, db, "UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1", digest[:], deadline)
+	deadline := sessionExpiresIn(t, db, token, 500*time.Millisecond)
 	result := make(chan error, 1)
 	go func() {
 		out, err := s.ListPricingGroups(context.Background(), token, PricingGroupsInput{Revision: c.Revision, SourceID: *c.SourceID, Page: 1})
@@ -307,9 +304,7 @@ func TestPricingDiscardsProtectedResultAfterObservedNetworkWaitAndSessionExpiry(
 		close(release)
 		t.Fatal("native barrier not observed")
 	}
-	if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-		time.Sleep(delay)
-	}
+	time.Sleep(time.Until(deadline))
 	close(release)
 	if err := <-result; !errors.Is(err, auth.ErrUnauthorized) {
 		t.Fatal("network wait bypassed session expiry", err)

@@ -427,9 +427,7 @@ func TestManagedRemoteWaitRechecksExpiryBeforePersistenceAndModelDispatch(t *tes
 	c := save(t, s, token, server.URL)
 	a := adoptManaged(t, s, token, c, 1, "Original")
 	blocked.Store(true)
-	deadline := time.Now().Add(time.Second)
-	digest := sha256.Sum256([]byte(token))
-	exec(t, pool, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
+	deadline := sessionExpiresIn(t, pool, token, 500*time.Millisecond)
 	done := make(chan error, 1)
 	go func() { _, err := s.ManagedModels(ctx, token, readInput(a, c)); done <- err }()
 	select {
@@ -439,9 +437,7 @@ func TestManagedRemoteWaitRechecksExpiryBeforePersistenceAndModelDispatch(t *tes
 	case <-time.After(3 * time.Second):
 		t.Fatal("upstream barrier not reached")
 	}
-	if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-		time.Sleep(delay)
-	}
+	time.Sleep(time.Until(deadline))
 	unblock()
 	if err := <-done; !errors.Is(err, auth.ErrUnauthorized) || modelCalls.Load() != 0 {
 		t.Fatal("expired read dispatched a second request or returned model data")
@@ -487,14 +483,7 @@ func TestManagedRefreshAndEditRecheckExpiryAfterRealWaits(t *testing.T) {
 			} else {
 				blocked.Store(true)
 			}
-			lifetime := time.Second
-			if wait == "account-lock" {
-				// Leave scheduling headroom to reach the observed lock before expiring.
-				lifetime = 5 * time.Second
-			}
-			deadline := time.Now().Add(lifetime)
-			digest := sha256.Sum256([]byte(token))
-			exec(t, pool, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
+			deadline := sessionExpiresIn(t, pool, token, 500*time.Millisecond)
 			done := make(chan error, 1)
 			go func() {
 				var err error
@@ -514,28 +503,9 @@ func TestManagedRefreshAndEditRecheckExpiryAfterRealWaits(t *testing.T) {
 					t.Fatal("network barrier not reached")
 				}
 			} else {
-				observed := false
-				for until := time.Now().Add(2 * time.Second); time.Now().Before(until); {
-					select {
-					case err := <-done:
-						t.Fatalf("ended before account lock: %v", err)
-					default:
-					}
-					if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT id,revision,source_id,upstream_id%')`).Scan(&observed); err != nil {
-						t.Fatal(err)
-					}
-					if observed {
-						break
-					}
-					time.Sleep(5 * time.Millisecond)
-				}
-				if !observed {
-					t.Fatal("actual account lock wait not observed")
-				}
+				awaitLockWait(t, pool, "SELECT id,revision,source_id,upstream_id%")
 			}
-			if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-				time.Sleep(delay)
-			}
+			time.Sleep(time.Until(deadline))
 			unblock()
 			_ = lock.Rollback(ctx)
 			if err := <-done; !errors.Is(err, auth.ErrUnauthorized) {

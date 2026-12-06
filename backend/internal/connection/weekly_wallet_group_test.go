@@ -19,6 +19,13 @@ import (
 	"sub-pool/backend/internal/auth"
 )
 
+func walletTestCycle(pool, account string, at time.Time, gross string) weeklyWalletContribution {
+	return weeklyWalletContribution{
+		weeklyWalletCycle: weeklyWalletCycle{weeklyWalletAccountKey: weeklyWalletAccountKey{pool, account}, Start: at, End: at.Add(nativeWeek)},
+		Gross:             gross, Spent: "0", OpeningDebt: "0", Covered: "0", UsedToCover: "0",
+	}
+}
+
 func TestWeeklyWalletGroupNativeSettlement(t *testing.T) {
 	t.Run("manual", func(t *testing.T) { testWeeklyWalletGroupNativeSettlement(t, false, false) })
 	t.Run("automatic", func(t *testing.T) { testWeeklyWalletGroupNativeSettlement(t, true, false) })

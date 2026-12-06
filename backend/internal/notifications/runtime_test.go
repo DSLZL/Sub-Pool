@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"sub-pool/backend/internal/database"
+	"sub-pool/backend/internal/testdb"
 )
 
 func TestMailRecoveryCannotCrossRuntimeReplacement(t *testing.T) {
@@ -31,11 +32,7 @@ func TestMailRecoveryCannotCrossRuntimeReplacement(t *testing.T) {
 	done := make(chan error, 1)
 	err = gate.Exclusive(ctx, func(*pgxpool.Conn) error {
 		go func() { done <- s.lead(ctx, conn) }()
-		select {
-		case e := <-done:
-			t.Fatalf("mail entered replacement: %v", e)
-		case <-time.After(30 * time.Millisecond):
-		}
+		testdb.AwaitRuntimeReadLock(t)
 		var state string
 		if e := s.pool.QueryRow(ctx, `SELECT state FROM notifications WHERE id=$1`, n.ID).Scan(&state); e != nil || state != "dispatching" || sink.count.Load() != 0 {
 			t.Fatal("mail recovered during replacement", state, e)
@@ -51,20 +48,11 @@ func TestMailRecoveryCannotCrossRuntimeReplacement(t *testing.T) {
 	runCtx, cancel := context.WithCancel(ctx)
 	go func() { done <- s.lead(runCtx, conn) }()
 	defer func() { cancel(); <-done }()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
+	testdb.Eventually(t, 2*time.Second, func(waitCtx context.Context) (bool, error) {
 		var state string
-		if err = s.pool.QueryRow(ctx, `SELECT state FROM notifications WHERE id=$1`, n.ID).Scan(&state); err != nil {
-			t.Fatal(err)
-		}
-		if state == "unknown" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("fresh worker did not recover interrupted mail")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		err := s.pool.QueryRow(waitCtx, `SELECT state FROM notifications WHERE id=$1`, n.ID).Scan(&state)
+		return state == "unknown", err
+	}, "fresh worker did not recover interrupted mail")
 	if sink.count.Load() != 0 {
 		t.Fatal("interrupted mail was replayed")
 	}

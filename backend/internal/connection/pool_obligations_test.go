@@ -2,7 +2,6 @@ package connection
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"reflect"
 	"strings"
@@ -93,15 +92,11 @@ func TestPoolObligationDenialRechecksExpiryAfterPoolLockWait(t *testing.T) {
 	if _, err = barrier.Exec(ctx, `SELECT id FROM pools WHERE id=$1 FOR UPDATE`, old.PoolID); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	digest := sha256.Sum256([]byte(token))
-	exec(t, db, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
+	deadline := sessionExpiresIn(t, db, token, 500*time.Millisecond)
 	done := make(chan error, 1)
 	go func() { _, err := s.DisablePool(ctx, token, old.PoolID, old.Revision); done <- err }()
 	observePoolWait(t, db, "SELECT revision::text FROM pools WHERE id=%FOR UPDATE")
-	if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-		time.Sleep(delay)
-	}
+	time.Sleep(time.Until(deadline))
 	if err = barrier.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}

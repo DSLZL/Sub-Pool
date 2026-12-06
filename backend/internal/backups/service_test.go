@@ -64,12 +64,9 @@ func setup(t *testing.T) fixture {
 	c.Runtime = gate
 	return fixture{s, pool, identity, token, admin, c}
 }
-func exec(t *testing.T, pool *pgxpool.Pool, query string, args ...any) {
-	t.Helper()
-	if _, err := pool.Exec(context.Background(), query, args...); err != nil {
-		t.Fatal(err)
-	}
-}
+
+var exec = testdb.Exec
+
 func id(t *testing.T) string {
 	t.Helper()
 	value, err := newID()

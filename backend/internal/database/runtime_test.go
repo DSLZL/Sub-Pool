@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,21 +62,11 @@ func TestRuntimeLostLifetimeSessionDeniesPoolReconnect(t *testing.T) {
 	if err != nil || !terminated {
 		t.Fatal("owned lifetime session was not terminated", err)
 	}
-	for {
+	testdb.Eventually(t, 5*time.Second, func(waitCtx context.Context) (bool, error) {
 		var alive bool
-		if err = observer.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND backend_start=$2)`, gate.pid, gate.startedAt).Scan(&alive); err != nil {
-			t.Fatal(err)
-		}
-		if !alive {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("owned lifetime session did not exit")
-		default:
-			time.Sleep(10 * time.Millisecond)
-		}
-	}
+		err := observer.QueryRow(waitCtx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND backend_start=$2)`, gate.pid, gate.startedAt).Scan(&alive)
+		return !alive, err
+	}, "owned lifetime session did not exit")
 	opened := pool.Stat().NewConnsCount()
 	if err = pool.Ping(ctx); !errors.Is(err, ErrRuntimeUnavailable) || gate.Available() {
 		t.Fatal("pool did not report the lost lifetime exclusion", err)
@@ -97,6 +88,8 @@ func TestRuntimeDrainsWorkAndRejectsRequestsWaitingAcrossReplacement(t *testing.
 		t.Fatal(err)
 	}
 	exclusive, finish := make(chan struct{}), make(chan struct{})
+	finishReplacement := sync.OnceFunc(func() { close(finish) })
+	defer finishReplacement()
 	done := make(chan error, 1)
 	go func() {
 		done <- gate.Exclusive(ctx, func(*pgxpool.Conn) error {
@@ -116,18 +109,16 @@ func TestRuntimeDrainsWorkAndRejectsRequestsWaitingAcrossReplacement(t *testing.
 	case <-ctx.Done():
 		t.Fatal("exclusive work did not drain the domain unit")
 	}
-	started, pending := make(chan struct{}), make(chan error, 1)
+	pending := make(chan error, 1)
 	go func() {
-		close(started)
 		unlock, err := gate.Enter(ctx)
 		if err == nil {
 			unlock()
 		}
 		pending <- err
 	}()
-	<-started
-	time.Sleep(20 * time.Millisecond) // Let the real reader wait on the held write lock.
-	close(finish)
+	testdb.AwaitRuntimeReadLock(t)
+	finishReplacement()
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
@@ -177,23 +168,17 @@ func TestRuntimeExcludesOtherInstancesClientsAndConcurrentMigrations(t *testing.
 	other.Close()
 	err = gate.Exclusive(ctx, func(conn *pgxpool.Conn) error {
 		migrationCtx, stop := context.WithCancel(ctx)
+		defer stop()
 		result := make(chan error, 1)
 		go func() { result <- Migrate(migrationCtx, pool) }()
-		observed := false
-		for until := time.Now().Add(2 * time.Second); time.Now().Before(until); {
-			if err := conn.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event='advisory' AND query LIKE '%pg_advisory_xact_lock_shared%')`).Scan(&observed); err != nil {
-				stop()
-				<-result
-				return err
-			}
-			if observed {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+		testdb.Eventually(t, 2*time.Second, func(waitCtx context.Context) (bool, error) {
+			var observed bool
+			err := conn.QueryRow(waitCtx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event='advisory' AND query LIKE '%pg_advisory_xact_lock_shared%')`).Scan(&observed)
+			return observed, err
+		}, "migration did not wait on the actual restore barrier")
 		stop()
-		if err := <-result; err == nil || !observed {
-			t.Error("migration was not observed waiting on the actual restore barrier")
+		if err := <-result; err == nil {
+			t.Error("canceled migration succeeded during replacement")
 		}
 		blocked, err := pgxpool.NewWithConfig(ctx, config)
 		if err != nil {

@@ -167,7 +167,7 @@ export async function startServices() {
       origin, fixtureOrigin, work, initialPassword, adminPassword, userPassword, stop, logs, redact,
       async seedRecordedUsage(session: string, day: string) {
         secrets.push(session);
-        await run("go", ["-C", "backend", "test", "-count=1", "-timeout=12m", "-run", "^TestSeedBrowserRecordedUsage$", "./internal/connection"],
+        await run("go", ["-C", "backend", "test", "-tags=e2e", "-count=1", "-timeout=12m", "-run", "^TestSeedBrowserRecordedUsage$", "./internal/connection"],
           "Seed recorded usage", 13 * 60_000, {
             SUB_POOL_E2E_SEED_DATABASE: testDB.href, SUB_POOL_E2E_SEED_DAY: day,
             SUB_POOL_E2E_SEED_KEY: secretKey, SUB_POOL_E2E_SEED_SESSION: session,

@@ -2,7 +2,6 @@ package connection
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -245,9 +244,7 @@ func TestDailyObservationHistoryRejectsExpiryAfterActualQueryWait(t *testing.T) 
 			if _, err = barrier.Exec(ctx, `LOCK TABLE `+table+` IN ACCESS EXCLUSIVE MODE`); err != nil {
 				t.Fatal(err)
 			}
-			deadline := time.Now().Add(2 * time.Second)
-			digest := sha256.Sum256([]byte(token))
-			exec(t, db, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
+			deadline := sessionExpiresIn(t, db, token, 500*time.Millisecond)
 			done := make(chan error, 1)
 			go func() {
 				value, e := s.GetDailyObservationHistory(ctx, token, input)
@@ -257,9 +254,7 @@ func TestDailyObservationHistoryRejectsExpiryAfterActualQueryWait(t *testing.T) 
 				done <- e
 			}()
 			awaitMaintenanceLock(t, db, table)
-			if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-				time.Sleep(delay)
-			}
+			time.Sleep(time.Until(deadline))
 			if err = barrier.Rollback(ctx); err != nil {
 				t.Fatal(err)
 			}

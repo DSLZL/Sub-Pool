@@ -16,6 +16,9 @@ import (
 )
 
 func TestBackgroundSevenDaysAfterAPILogout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("seven-day background integration soak")
+	}
 	s, db, token := setup(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
 	defer cancel()

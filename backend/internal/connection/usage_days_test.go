@@ -104,6 +104,9 @@ func TestUsageDayResumesBeyondPreviousEstimatorLimit(t *testing.T) {
 
 func testUsageDayResumesAndPublishes(t *testing.T, count int, spacing time.Duration) {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("large usage pagination and recovery fixture")
+	}
 	s, pool, token := setup(t)
 	ctx := context.Background()
 	leader, err := pool.Acquire(ctx)
@@ -190,7 +193,7 @@ func testUsageDayResumesAndPublishes(t *testing.T, count int, spacing time.Durat
 		t.Fatalf("waiting job dispatched early: %v %v", did, err)
 	}
 	fault.Store(0)
-	time.Sleep(time.Until(*limited.NextAttempt) + 50*time.Millisecond)
+	makeDue()
 	for i := 0; i < 150 && status().State != "complete"; i++ {
 		process()
 	}

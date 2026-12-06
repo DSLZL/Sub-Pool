@@ -3,7 +3,6 @@ package connection
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -47,12 +46,13 @@ func setup(t *testing.T) (*Service, *pgxpool.Pool, string) {
 	return s, pool, token
 }
 
-func exec(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
-	t.Helper()
-	if _, err := pool.Exec(context.Background(), sql, args...); err != nil {
-		t.Fatal(err)
-	}
-}
+var (
+	exec             = testdb.Exec
+	awaitLockWait    = testdb.AwaitLockWait
+	eventually       = testdb.Eventually
+	expireSession    = testdb.ExpireSession
+	sessionExpiresIn = testdb.SessionExpiresIn
+)
 
 func save(t *testing.T, s *Service, token, base string) Configuration {
 	t.Helper()
@@ -79,26 +79,11 @@ func TestSettingsRejectsSessionExpiredWhileWaitingForRead(t *testing.T) {
 	if _, err := tx.Exec(ctx, `LOCK TABLE system_settings IN ACCESS EXCLUSIVE MODE`); err != nil {
 		t.Fatal(err)
 	}
-	var deadline time.Time
-	if err := pool.QueryRow(ctx, `UPDATE auth_sessions SET idle_expires_at=clock_timestamp()+interval '2 seconds' RETURNING idle_expires_at`).Scan(&deadline); err != nil {
-		t.Fatal(err)
-	}
+	deadline := sessionExpiresIn(t, pool, token, 500*time.Millisecond)
 	result := make(chan error, 1)
 	go func() { _, err := s.GetSettings(ctx, token); result <- err }()
-	for {
-		var waiting bool
-		if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE relation='system_settings'::regclass AND NOT granted)`).Scan(&waiting); err != nil {
-			t.Fatal(err)
-		}
-		if waiting {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("settings read never reached the held lock")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	time.Sleep(time.Until(deadline) + 10*time.Millisecond)
+	awaitLockWait(t, pool, "SELECT revision,timezone,saved_at FROM system_settings WHERE singleton%")
+	time.Sleep(time.Until(deadline))
 	if err := tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -309,9 +294,6 @@ func TestConfigLockAndUpstreamWaitRecheckSessionExpiry(t *testing.T) {
 	s, pool, token := setup(t)
 	ctx := context.Background()
 	c := save(t, s, token, "https://original.example")
-	digest := sha256.Sum256([]byte(token))
-	deadline := time.Now().Add(time.Second)
-	exec(t, pool, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
 	lock, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -320,32 +302,14 @@ func TestConfigLockAndUpstreamWaitRecheckSessionExpiry(t *testing.T) {
 	if _, err = lock.Exec(ctx, `SELECT singleton FROM connection_config FOR UPDATE`); err != nil {
 		t.Fatal(err)
 	}
+	deadline := sessionExpiresIn(t, pool, token, 500*time.Millisecond)
 	done := make(chan error, 1)
 	go func() {
 		_, err := s.Save(ctx, token, SaveInput{Revision: c.Revision, BaseURL: c.BaseURL, CredentialAction: "clear"})
 		done <- err
 	}()
-	observed := false
-	for until := time.Now().Add(2 * time.Second); time.Now().Before(until); {
-		select {
-		case err := <-done:
-			t.Fatalf("save ended before the configuration lock: %v", err)
-		default:
-		}
-		if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT c.revision,c.source_id%')`).Scan(&observed); err != nil {
-			t.Fatal(err)
-		}
-		if observed {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !observed {
-		t.Fatal("did not observe actual config lock wait")
-	}
-	if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-		time.Sleep(delay)
-	}
+	awaitLockWait(t, pool, "SELECT c.revision,c.source_id%")
+	time.Sleep(time.Until(deadline))
 	_ = lock.Rollback(ctx)
 	if err = <-done; !errors.Is(err, auth.ErrUnauthorized) {
 		t.Fatal("session expiry during config wait allowed mutation")
@@ -371,9 +335,6 @@ func TestConfigLockAndUpstreamWaitRecheckSessionExpiry(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
 	c = save(t, s, token, server.URL)
-	digest = sha256.Sum256([]byte(token))
-	deadline = time.Now().Add(time.Second)
-	exec(t, pool, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
 	go func() { _, err := s.Test(ctx, token, TestInput{Revision: c.Revision, BaseURL: c.BaseURL}); done <- err }()
 	select {
 	case <-entered:
@@ -382,9 +343,7 @@ func TestConfigLockAndUpstreamWaitRecheckSessionExpiry(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("upstream barrier was not reached")
 	}
-	if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-		time.Sleep(delay)
-	}
+	expireSession(t, pool, token)
 	unblock()
 	if err = <-done; !errors.Is(err, auth.ErrUnauthorized) {
 		t.Fatal("expired session received upstream data")

@@ -44,12 +44,7 @@ func login(t *testing.T, s *Service) (Session, string) {
 	return view, token
 }
 
-func exec(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
-	t.Helper()
-	if _, err := pool.Exec(context.Background(), sql, args...); err != nil {
-		t.Fatal(err)
-	}
-}
+var exec = testdb.Exec
 
 func TestBootstrapConcurrentDifferentNamesAndRestart(t *testing.T) {
 	s, pool := setup(t)
@@ -316,7 +311,7 @@ func TestLockWaitRechecksExpiryAndKDFBudget(t *testing.T) {
 	ctx := context.Background()
 	_, token := login(t, s)
 	digest, _ := tokenDigest(token)
-	exec(t, pool, `UPDATE auth_sessions SET created_at=$2,idle_expires_at=$3 WHERE digest=$1`, digest, time.Now().Add(-time.Hour), time.Now().Add(350*time.Millisecond))
+	exec(t, pool, `UPDATE auth_sessions SET created_at=$2 WHERE digest=$1`, digest, time.Now().Add(-time.Hour))
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -328,20 +323,12 @@ func TestLockWaitRechecksExpiryAndKDFBudget(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { _, err := s.Current(ctx, token, true); done <- err }()
 	holder := int32(tx.Conn().PgConn().PID())
-	observed := false
-	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
-		if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))`, holder).Scan(&observed); err != nil {
-			t.Fatal(err)
-		}
-		if observed {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !observed {
-		t.Fatal("session check never reached the held user lock")
-	}
-	time.Sleep(450 * time.Millisecond)
+	testdb.Eventually(t, 2*time.Second, func(waitCtx context.Context) (bool, error) {
+		var observed bool
+		err := pool.QueryRow(waitCtx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))`, holder).Scan(&observed)
+		return observed, err
+	}, "session check never reached the held user lock")
+	testdb.ExpireSession(t, pool, token)
 	if err = tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}

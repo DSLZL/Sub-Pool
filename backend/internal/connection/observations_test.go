@@ -3,7 +3,6 @@ package connection
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -391,9 +390,7 @@ func TestObservationActualLockExpiryReturnsNoDataOrMutation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			deadline := time.Now().Add(2 * time.Second)
-			digest := sha256.Sum256([]byte(token))
-			exec(t, db, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
+			deadline := sessionExpiresIn(t, db, token, 500*time.Millisecond)
 			done := make(chan error, 1)
 			go func() {
 				if operation == "state" {
@@ -419,9 +416,7 @@ func TestObservationActualLockExpiryReturnsNoDataOrMutation(t *testing.T) {
 				pattern = "INSERT INTO management_events%"
 			}
 			observePoolWait(t, db, pattern)
-			if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-				time.Sleep(delay)
-			}
+			time.Sleep(time.Until(deadline))
 			if err = barrier.Rollback(ctx); err != nil {
 				t.Fatal(err)
 			}

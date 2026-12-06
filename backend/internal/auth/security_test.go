@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"sub-pool/backend/internal/audit"
+	"sub-pool/backend/internal/testdb"
 )
 
 func managementContext() context.Context {
@@ -413,27 +414,13 @@ func TestSecurityConcurrentRulesAndExpiryAfterActualConfigurationWait(t *testing
 	if _, err := blocker.Exec(ctx, `SELECT singleton FROM security_config WHERE singleton FOR UPDATE`); err != nil {
 		t.Fatal(err)
 	}
-	digest, _ := tokenDigest(token)
-	exec(t, pool, `UPDATE auth_sessions SET idle_expires_at=clock_timestamp()+interval '1 second' WHERE digest=$1`, digest)
 	done := make(chan error, 1)
 	go func() {
 		_, err := s.UpdateSource(ctx, token, SourceUpdate{IP: "203.0.113.61", Revision: "0", Blocked: true})
 		done <- err
 	}()
-	deadline, waiting := time.Now().Add(5*time.Second), false
-	for time.Now().Before(deadline) {
-		if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%network_diagnostics_enabled FROM security_config%')`).Scan(&waiting); err != nil {
-			t.Fatal(err)
-		}
-		if waiting {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !waiting {
-		t.Fatal("operation did not reach the real configuration lock")
-	}
-	time.Sleep(1100 * time.Millisecond)
+	testdb.AwaitLockWait(t, pool, "%network_diagnostics_enabled FROM security_config%")
+	testdb.ExpireSession(t, pool, token)
 	if err := blocker.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}

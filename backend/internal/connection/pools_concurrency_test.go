@@ -2,7 +2,6 @@ package connection
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"sync"
 	"testing"
@@ -15,17 +14,7 @@ import (
 
 func observePoolWait(t *testing.T, db *pgxpool.Pool, pattern string) {
 	t.Helper()
-	for until := time.Now().Add(3 * time.Second); time.Now().Before(until); {
-		var waiting bool
-		if err := db.QueryRow(context.Background(), `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE $1)`, pattern).Scan(&waiting); err != nil {
-			t.Fatal(err)
-		}
-		if waiting {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatal("actual PostgreSQL wait was not observed", pattern)
+	awaitLockWait(t, db, pattern)
 }
 
 func TestPoolCaptureAndContractChangeUseActualAccountLock(t *testing.T) {
@@ -135,9 +124,7 @@ func TestPoolActualLockExpiryReturnsNoProtectedResultOrPersistence(t *testing.T)
 			if err != nil {
 				t.Fatal(err)
 			}
-			deadline := time.Now().Add(5 * time.Second)
-			digest := sha256.Sum256([]byte(token))
-			exec(t, db, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
+			deadline := sessionExpiresIn(t, db, token, 500*time.Millisecond)
 			done := make(chan error, 1)
 			go func() {
 				var result PoolContract
@@ -163,9 +150,7 @@ func TestPoolActualLockExpiryReturnsNoProtectedResultOrPersistence(t *testing.T)
 				pattern = "INSERT INTO pool_events%"
 			}
 			observePoolWait(t, db, pattern)
-			if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-				time.Sleep(delay)
-			}
+			time.Sleep(time.Until(deadline))
 			if err = barrier.Rollback(ctx); err != nil {
 				t.Fatal(err)
 			}

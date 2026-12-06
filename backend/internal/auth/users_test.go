@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"sub-pool/backend/internal/testdb"
 )
 
 func userInput(user ManagedUser) UserUpdate {
@@ -346,24 +347,11 @@ func TestUserMutationRechecksExpiryAfterTargetLockWait(t *testing.T) {
 	if _, err = blocker.Exec(ctx, "SELECT id FROM auth_users WHERE id=$1 FOR UPDATE", user.ID); err != nil {
 		t.Fatal(err)
 	}
-	digest, _ := tokenDigest(admin)
-	deadline := time.Now().Add(800 * time.Millisecond)
-	exec(t, pool, "UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1", digest, deadline)
+	deadline := testdb.SessionExpiresIn(t, pool, admin, 350*time.Millisecond)
 	done := make(chan error, 1)
 	go func() { _, err := s.UpdateUser(ctx, admin, userInput(user)); done <- err }()
-	blocked := false
-	for time.Now().Before(deadline) {
-		err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock'
-			AND query LIKE 'SELECT id,username,role,revision,enabled,created_at%FOR UPDATE')`).Scan(&blocked)
-		if err != nil || blocked {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if err != nil || !blocked {
-		t.Fatal("did not observe target row lock wait", err)
-	}
-	time.Sleep(time.Until(deadline) + 20*time.Millisecond)
+	testdb.AwaitLockWait(t, pool, "SELECT id,username,role,revision,enabled,created_at%FOR UPDATE")
+	time.Sleep(time.Until(deadline))
 	if err = blocker.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -446,18 +434,7 @@ func TestReadScopeGuardSerializesPermissionContraction(t *testing.T) {
 	input.Features, input.AccountIDs = []string{}, []string{}
 	done := make(chan error, 1)
 	go func() { _, err := s.UpdateUser(ctx, admin, input); done <- err }()
-	blocked := false
-	for !blocked && ctx.Err() == nil {
-		err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock'
-			AND query LIKE 'SELECT id,username,role,revision,enabled,created_at%FOR UPDATE')`).Scan(&blocked)
-		if err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !blocked {
-		t.Fatal("permission edit did not wait for protected transaction")
-	}
+	testdb.AwaitLockWait(t, pool, "SELECT id,username,role,revision,enabled,created_at%FOR UPDATE")
 	if err = read.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}

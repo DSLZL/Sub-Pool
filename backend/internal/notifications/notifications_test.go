@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"sub-pool/backend/internal/auth"
 	"sub-pool/backend/internal/database"
 	"sub-pool/backend/internal/testdb"
@@ -46,18 +44,10 @@ func setup(t *testing.T) (*Service, string) {
 	}
 	return s, token
 }
-func exec(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
-	t.Helper()
-	if _, e := pool.Exec(context.Background(), sql, args...); e != nil {
-		t.Fatal(e)
-	}
-}
-func id(n int) string {
-	b := make([]byte, 16)
-	b[14] = byte(n >> 8)
-	b[15] = byte(n)
-	return base64.RawURLEncoding.EncodeToString(b)
-}
+
+var exec = testdb.Exec
+var id = testdb.FixtureID
+
 func input(c Configuration) SaveInput {
 	return SaveInput{Revision: c.Revision, Enabled: c.Enabled, FinancialEnabled: c.FinancialEnabled, Channel: c.Channel, From: c.From, Recipient: c.Recipient, SMTP: c.SMTP, Preferences: c.Preferences, DedupeSeconds: c.DedupeSeconds, CredentialAction: "keep"}
 }
@@ -395,8 +385,6 @@ func TestQueuedTestsKeepAuthorityAfterSessionExpiryAndCheckConfiguration(t *test
 		t.Fatal("retargeted queued test")
 	}
 	n = request(t, s, token, c.Revision, 2)
-	expires := time.Now().Add(time.Second)
-	exec(t, s.pool, `UPDATE auth_sessions SET idle_expires_at=$1`, expires)
 	block, e := s.pool.Begin(context.Background())
 	if e != nil {
 		t.Fatal(e)
@@ -416,24 +404,8 @@ func TestQueuedTestsKeepAuthorityAfterSessionExpiryAndCheckConfiguration(t *test
 		_, e = s.process(context.Background(), conn)
 		done <- e
 	}()
-	deadline := time.Now().Add(4 * time.Second)
-	observed := false
-	for time.Now().Before(deadline) {
-		var wait bool
-		e = s.pool.QueryRow(context.Background(), `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%FROM notification_config%')`).Scan(&wait)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if wait {
-			observed = true
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !observed {
-		t.Fatal("configuration wait was not observed")
-	}
-	time.Sleep(time.Until(expires) + 25*time.Millisecond)
+	testdb.AwaitLockWait(t, s.pool, "%FROM notification_config%")
+	testdb.ExpireSession(t, s.pool, token)
 	if e = block.Commit(context.Background()); e != nil {
 		t.Fatal(e)
 	}
@@ -501,10 +473,9 @@ func TestWorkerRecoveryKeepsUnknownAndDoesNotReplay(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); s.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
-	deadline := time.Now().Add(4 * time.Second)
-	for sink.count.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	testdb.Eventually(t, 4*time.Second, func(context.Context) (bool, error) {
+		return sink.count.Load() > 0, nil
+	}, "background delivery did not run")
 	if sink.count.Load() != 1 {
 		t.Fatal("background delivery did not run")
 	}
@@ -579,12 +550,10 @@ func TestExpiredSessionCannotEraseAnAlreadyAcceptedMailReceipt(t *testing.T) {
 	in.Credential = "owned-private-mail-key"
 	c := save(t, s, token, in)
 	n := request(t, s, token, c.Revision, 1)
-	expires := time.Now().Add(time.Second)
-	exec(t, s.pool, `UPDATE auth_sessions SET idle_expires_at=$1`, expires)
 	calls := 0
 	s.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 		calls++
-		time.Sleep(time.Until(expires) + 25*time.Millisecond)
+		testdb.ExpireSession(t, s.pool, token)
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"id":"49a3999c-0ce1-4ea6-ab68-afcd6dc2e794"}`))}, nil
 	})
 	process(t, s)
@@ -675,23 +644,18 @@ func TestWorkerLeaderFencesACompetingServiceDuringActualDATA(t *testing.T) {
 		t.Fatal("live owner was not fenced", e)
 	}
 	go func() { defer close(secondDone); second.Run(ctx) }()
-	time.Sleep(100 * time.Millisecond)
+	testdb.Eventually(t, 4*time.Second, func(context.Context) (bool, error) {
+		return second.Heartbeat.Recent(time.Minute), nil
+	}, "competing worker did not check its leadership")
 	got, e := s.Get(ctx, token, n.ID)
 	if e != nil || got.State != "dispatching" || sink.count.Load() != 1 {
 		t.Fatal("competing owner recovered live DATA", got.State, e)
 	}
 	close(sink.release)
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		got, e = s.Get(ctx, token, n.ID)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if got.State == "accepted" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	testdb.Eventually(t, 4*time.Second, func(waitCtx context.Context) (bool, error) {
+		got, e = s.Get(waitCtx, token, n.ID)
+		return got.State == "accepted", e
+	}, "DATA receipt did not become accepted")
 	if got.State != "accepted" || sink.count.Load() != 1 {
 		t.Fatal("DATA receipt lost", got.State)
 	}

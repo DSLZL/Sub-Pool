@@ -251,25 +251,7 @@ func TestWriteGrantPricingRevocationDuringPreflightAndDispatch(t *testing.T) {
 		_, err := f.s.UpdateWriteGrant(ctx, f.token, testGrantInput(view, writePricing, false))
 		revoked <- err
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		var waiting bool
-		if err = f.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock'
-			AND query LIKE 'UPDATE upstream_write_grants SET revoked_by=%')`).Scan(&waiting); err != nil {
-			t.Fatal(err)
-		}
-		if waiting {
-			break
-		}
-		select {
-		case err := <-revoked:
-			t.Fatal("revoke completed before the already-sent write", err)
-		case <-time.After(20 * time.Millisecond):
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("revoke did not reach the grant row")
-		}
-	}
+	awaitLockWait(t, f.db, "UPDATE upstream_write_grants SET revoked_by=%")
 	close(complete)
 	applied := <-done
 	if applied.err != nil || applied.record.State != "applied" || applied.record.AfterFingerprint == nil {

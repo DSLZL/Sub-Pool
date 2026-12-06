@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -736,10 +737,8 @@ func TestMonitoringQueuedSessionExpiryAfterObservedNetworkAndConfigWait(t *testi
 			a := passiveManaged(t, s, token, c, 1)
 			if where == "network" {
 				r := queueAccount(t, s, token, c, a.ID)
-				expires := time.Now().UTC().Add(1200 * time.Millisecond)
-				if _, err := pool.Exec(ctx, `UPDATE auth_sessions SET idle_expires_at=$1`, expires); err != nil {
-					t.Fatal(err)
-				}
+				unblock := sync.OnceFunc(func() { close(f.release) })
+				defer unblock()
 				f.block.Store(true)
 				done := make(chan error, 1)
 				go func() {
@@ -755,11 +754,10 @@ func TestMonitoringQueuedSessionExpiryAfterObservedNetworkAndConfigWait(t *testi
 				select {
 				case <-f.arrived:
 				case <-time.After(time.Second):
-					close(f.release)
 					t.Fatal("expiry fixture did not reach actual upstream barrier")
 				}
-				time.Sleep(time.Until(expires) + 30*time.Millisecond)
-				close(f.release)
+				expireSession(t, pool, token)
+				unblock()
 				if err := <-done; err != nil {
 					t.Fatal(err)
 				}
@@ -780,33 +778,14 @@ func TestMonitoringQueuedSessionExpiryAfterObservedNetworkAndConfigWait(t *testi
 				if _, err = locker.Exec(ctx, `SELECT revision FROM monitoring_config FOR UPDATE`); err != nil {
 					t.Fatal(err)
 				}
-				expires := time.Now().UTC().Add(1200 * time.Millisecond)
-				if _, err = pool.Exec(ctx, `UPDATE auth_sessions SET idle_expires_at=$1`, expires); err != nil {
-					t.Fatal(err)
-				}
+				deadline := sessionExpiresIn(t, pool, token, 500*time.Millisecond)
 				done := make(chan error, 1)
 				go func() {
 					_, err := s.QueueCollection(ctx, token, CollectInput{SourceID: *c.SourceID, ConnectionRevision: c.Revision, AccountIDs: []string{a.ID}})
 					done <- err
 				}()
-				deadline := time.Now().Add(time.Second)
-				waiting := false
-				for time.Now().Before(deadline) {
-					var count int
-					err = pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT revision::text,enabled,interval_seconds%'`).Scan(&count)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if count > 0 {
-						waiting = true
-						break
-					}
-					time.Sleep(5 * time.Millisecond)
-				}
-				if !waiting {
-					t.Fatal("did not observe actual configuration lock wait")
-				}
-				time.Sleep(time.Until(expires) + 30*time.Millisecond)
+				awaitLockWait(t, pool, "SELECT revision::text,enabled,interval_seconds%")
+				time.Sleep(time.Until(deadline))
 				if err = locker.Commit(ctx); err != nil {
 					t.Fatal(err)
 				}

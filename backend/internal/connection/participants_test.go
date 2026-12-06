@@ -3,7 +3,6 @@ package connection
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -535,19 +534,16 @@ func TestParticipantWaitsRecheckActualExpiryBeforePersistence(t *testing.T) {
 			}
 			defer lock.Rollback(ctx)
 			input := participantEdit(p, c)
-			lifetime := time.Second
+			var deadline time.Time
 			if wait == "participant-lock" {
 				if _, err := lock.Exec(ctx, `SELECT id FROM participants WHERE id=$1 FOR UPDATE`, p.ID); err != nil {
 					t.Fatal(err)
 				}
-				lifetime = 5 * time.Second
+				deadline = sessionExpiresIn(t, pool, token, 500*time.Millisecond)
 				input.Name = "Expired edit"
 			} else {
 				input.ID, input.Revision, input.UpstreamID = "", "", "22"
 			}
-			deadline := time.Now().Add(lifetime)
-			digest := sha256.Sum256([]byte(token))
-			exec(t, pool, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
 			done := make(chan error, 1)
 			go func() {
 				result, err := s.SaveParticipant(ctx, token, input)
@@ -565,28 +561,10 @@ func TestParticipantWaitsRecheckActualExpiryBeforePersistence(t *testing.T) {
 				case <-time.After(3 * time.Second):
 					t.Fatal("native request not observed")
 				}
+				expireSession(t, pool, token)
 			} else {
-				observed := false
-				for until := time.Now().Add(3 * time.Second); time.Now().Before(until); {
-					select {
-					case err := <-done:
-						t.Fatalf("ended before actual participant lock: %v", err)
-					default:
-					}
-					if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT p.id,p.revision,p.name%')`).Scan(&observed); err != nil {
-						t.Fatal(err)
-					}
-					if observed {
-						break
-					}
-					time.Sleep(5 * time.Millisecond)
-				}
-				if !observed {
-					t.Fatal("actual participant lock was not observed")
-				}
-			}
-			if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-				time.Sleep(delay)
+				awaitLockWait(t, pool, "SELECT p.id,p.revision,p.name%")
+				time.Sleep(time.Until(deadline))
 			}
 			unblock()
 			_ = lock.Rollback(ctx)
@@ -704,25 +682,11 @@ func TestParticipantConcurrentCaptureCommitsHistoryBeforeRebindGuard(t *testing.
 		_, err := s.CaptureUsage(ctx, token, UsageCaptureInput{AccountReadInput: readInput(a, c), StartAt: p.CreatedAt.Add(-time.Minute).Format(time.RFC3339Nano), EndAt: p.CreatedAt.Add(time.Hour).Format(time.RFC3339Nano)})
 		captured <- err
 	}()
-	witness := func(pattern string) {
-		t.Helper()
-		for until := time.Now().Add(3 * time.Second); time.Now().Before(until); {
-			var observed bool
-			if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE $1)`, pattern).Scan(&observed); err != nil {
-				t.Fatal(err)
-			}
-			if observed {
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Fatalf("real database wait not observed: %s", pattern)
-	}
-	witness("INSERT INTO usage_attributions%")
+	awaitLockWait(t, pool, "INSERT INTO usage_attributions%")
 	edit := participantEdit(p, c)
 	edit.UpstreamID = "23"
 	go func() { _, err := s.SaveParticipant(ctx, token, edit); edited <- err }()
-	witness("SELECT id::text FROM participant_bindings%")
+	awaitLockWait(t, pool, "SELECT id::text FROM participant_bindings%")
 	if err := barrier.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}

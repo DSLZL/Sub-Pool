@@ -3,7 +3,6 @@ package connection
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -279,9 +278,7 @@ func TestUsageCaptureAuthorityAuditAndObservedNetworkExpiry(t *testing.T) {
 	}
 	exec(t, pool, `DROP TRIGGER reject_usage_audit ON management_events`)
 	blocked.Store(true)
-	deadline := time.Now().Add(time.Second)
-	digest := sha256.Sum256([]byte(token))
-	exec(t, pool, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
+	deadline := sessionExpiresIn(t, pool, token, 500*time.Millisecond)
 	done := make(chan error, 1)
 	go func() { _, err := s.CaptureUsage(ctx, token, input); done <- err }()
 	select {
@@ -291,9 +288,7 @@ func TestUsageCaptureAuthorityAuditAndObservedNetworkExpiry(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("capture never reached upstream")
 	}
-	if delay := time.Until(deadline) + 25*time.Millisecond; delay > 0 {
-		time.Sleep(delay)
-	}
+	time.Sleep(time.Until(deadline))
 	unblock()
 	if err := <-done; !errors.Is(err, auth.ErrUnauthorized) {
 		t.Fatalf("expired observed read returned/persisted facts: %v", err)
@@ -324,32 +319,14 @@ func TestUsageCaptureRechecksExpiryAfterObservedConfigurationWait(t *testing.T) 
 	if _, err = locker.Exec(ctx, `SELECT revision FROM connection_config FOR UPDATE`); err != nil {
 		t.Fatal(err)
 	}
-	expires := time.Now().Add(1200 * time.Millisecond)
-	digest := sha256.Sum256([]byte(token))
-	exec(t, pool, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], expires)
+	deadline := sessionExpiresIn(t, pool, token, 500*time.Millisecond)
 	done := make(chan error, 1)
 	go func() {
 		_, err := s.CaptureUsage(ctx, token, UsageCaptureInput{AccountReadInput: readInput(a, c), StartAt: "2026-11-01T00:00:00Z", EndAt: "2026-11-02T00:00:00Z"})
 		done <- err
 	}()
-	waiting := false
-	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
-		var count int
-		if err = pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT c.revision,c.source_id,%'`).Scan(&count); err != nil {
-			t.Fatal(err)
-		}
-		if count > 0 {
-			waiting = true
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !waiting {
-		t.Fatal("configuration wait was not actually observed")
-	}
-	if delay := time.Until(expires) + 25*time.Millisecond; delay > 0 {
-		time.Sleep(delay)
-	}
+	awaitLockWait(t, pool, "SELECT c.revision,c.source_id,%")
+	time.Sleep(time.Until(deadline))
 	if err = locker.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -4,11 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"sub-pool/backend/internal/testdb"
 )
 
 func issueKey(t *testing.T, s *Service, token, mode string) APIKeyIssuance {
@@ -240,23 +241,6 @@ func TestAPIKeyAuditFailureRollsBackSecretsAndCredentialInvalidation(t *testing.
 	}
 }
 
-func waitAPIKeyLock(t *testing.T, pool *pgxpool.Pool, ctx context.Context) {
-	t.Helper()
-	for ctx.Err() == nil {
-		var blocked bool
-		err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
-  AND wait_event_type='Lock' AND query LIKE '%auth_api_keys%FOR UPDATE%')`).Scan(&blocked)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if blocked {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("did not witness key lock wait")
-}
-
 func TestAPIKeyConcurrentRotationReadsAndRevocationSerialize(t *testing.T) {
 	s, pool := setup(t)
 	bootstrap(t, s)
@@ -316,7 +300,7 @@ func TestAPIKeyConcurrentRotationReadsAndRevocationSerialize(t *testing.T) {
 		_, err := New(pool).RevokeAPIKey(ctx, admin, current.Key.ID, current.Key.Revision)
 		revoked <- err
 	}()
-	waitAPIKeyLock(t, pool, ctx)
+	testdb.AwaitLockWait(t, pool, "%auth_api_keys%FOR UPDATE%")
 	if err = read.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -343,9 +327,7 @@ func TestAPIKeyRotationRechecksSessionExpiryAfterKeyWait(t *testing.T) {
 	if _, err = blocker.Exec(ctx, "SELECT id FROM auth_api_keys WHERE id=$1 FOR UPDATE", key.Key.ID); err != nil {
 		t.Fatal(err)
 	}
-	digest, _ := tokenDigest(admin)
-	deadline := time.Now().Add(800 * time.Millisecond)
-	exec(t, pool, "UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1", digest, deadline)
+	deadline := testdb.SessionExpiresIn(t, pool, admin, 350*time.Millisecond)
 	done := make(chan error, 1)
 	go func() {
 		out, err := s.RotateAPIKey(ctx, admin, key.Key.ID, "1")
@@ -354,8 +336,8 @@ func TestAPIKeyRotationRechecksSessionExpiryAfterKeyWait(t *testing.T) {
 		}
 		done <- err
 	}()
-	waitAPIKeyLock(t, pool, ctx)
-	time.Sleep(time.Until(deadline) + 20*time.Millisecond)
+	testdb.AwaitLockWait(t, pool, "%auth_api_keys%FOR UPDATE%")
+	time.Sleep(time.Until(deadline))
 	if err = blocker.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}

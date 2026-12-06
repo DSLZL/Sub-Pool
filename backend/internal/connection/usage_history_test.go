@@ -3,7 +3,6 @@ package connection
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -333,21 +332,7 @@ func TestUsageHistoryReusesCapturedFactsWithCalendarMonthsAndCurrentScopes(t *te
 		calendarRead <- v
 		calendarError <- e
 	}()
-	waitCalendarLock := func(prefix string) {
-		t.Helper()
-		for until := time.Now().Add(3 * time.Second); time.Now().Before(until); {
-			var waiting bool
-			if e := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE $1)`, prefix+"%").Scan(&waiting); e != nil {
-				t.Fatal(e)
-			}
-			if waiting {
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Fatal("actual statistical setting/capture lock was not observed")
-	}
-	waitCalendarLock("SELECT c.id::text,c.account_id,c.snapshot FROM usage_captures")
+	awaitLockWait(t, pool, "SELECT c.id::text,c.account_id,c.snapshot FROM usage_captures%")
 	system, err = s.GetSettings(ctx, admin)
 	if err != nil {
 		t.Fatal(err)
@@ -357,7 +342,7 @@ func TestUsageHistoryReusesCapturedFactsWithCalendarMonthsAndCurrentScopes(t *te
 		_, e := s.UpdateSettings(calendarContext, admin, system.Revision, "Asia/Tokyo")
 		calendarWrite <- e
 	}()
-	waitCalendarLock("SELECT revision,timezone,saved_at FROM system_settings WHERE singleton FOR UPDATE")
+	awaitLockWait(t, pool, "SELECT revision,timezone,saved_at FROM system_settings WHERE singleton FOR UPDATE%")
 	_ = calendarLock.Rollback(ctx)
 	consistent := <-calendarRead
 	if err = <-calendarError; err != nil || consistent.History == nil || consistent.History.Timezone != "UTC" || consistent.History.SettingsRevision != system.Revision {
@@ -378,9 +363,7 @@ func TestUsageHistoryReusesCapturedFactsWithCalendarMonthsAndCurrentScopes(t *te
 	if _, err = lock.Exec(ctx, `LOCK TABLE usage_captures IN ACCESS EXCLUSIVE MODE`); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	digest := sha256.Sum256([]byte(admin))
-	exec(t, pool, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
+	deadline := sessionExpiresIn(t, pool, admin, 500*time.Millisecond)
 	done := make(chan error, 1)
 	go func() {
 		result, readErr := s.GetUsageHistory(ctx, admin, query)
@@ -390,22 +373,8 @@ func TestUsageHistoryReusesCapturedFactsWithCalendarMonthsAndCurrentScopes(t *te
 		}
 		done <- readErr
 	}()
-	observed := false
-	for until := time.Now().Add(3 * time.Second); time.Now().Before(until); {
-		if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT c.id::text,c.account_id,c.snapshot FROM usage_captures%')`).Scan(&observed); err != nil {
-			t.Fatal(err)
-		}
-		if observed {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !observed {
-		t.Fatal("actual history metadata lock was not observed")
-	}
-	if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-		time.Sleep(delay)
-	}
+	awaitLockWait(t, pool, "SELECT c.id::text,c.account_id,c.snapshot FROM usage_captures%")
+	time.Sleep(time.Until(deadline))
 	_ = lock.Rollback(ctx)
 	if err = <-done; !errors.Is(err, auth.ErrUnauthorized) {
 		t.Fatal("expired actual history wait returned a protected result", err)

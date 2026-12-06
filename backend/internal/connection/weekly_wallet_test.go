@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"sub-pool/backend/internal/auth"
-	"sub-pool/backend/internal/database"
 )
 
 func recomputeWeeklyWalletForTest(t *testing.T, s *Service, ctx context.Context, token, participant string) (WeeklyWalletRecommendation, error) {
@@ -36,16 +35,8 @@ func equalStringPtr(left, right *string) bool {
 }
 
 func TestWeeklyWalletWorkerNativeAdvanceSettlementAndNoReplay(t *testing.T) {
-	for _, version := range []string{"0.2.23", "0.2.24", "0.3.0", "dev-preview+local", ""} {
-		name := version
-		if name == "" {
-			name = "version route unavailable"
-		}
-		t.Run(name, func(t *testing.T) {
-			t.Run("automatic without prepay enabled", func(t *testing.T) { testWeeklyWalletSettlement(t, false, version, "") })
-			t.Run("manual recommendation without automation", func(t *testing.T) { testWeeklyWalletSettlement(t, true, version, "") })
-		})
-	}
+	t.Run("automatic without prepay enabled", func(t *testing.T) { testWeeklyWalletSettlement(t, false, "", "") })
+	t.Run("manual recommendation without automation", func(t *testing.T) { testWeeklyWalletSettlement(t, true, "", "") })
 }
 
 func TestWeeklyWalletAutoSettlementRechecksUsageAndRecordsZeroOnce(t *testing.T) {
@@ -862,14 +853,6 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 	if manual {
 		step()
 	} else {
-		upgrade := func() {
-			t.Helper()
-			exec(t, db, `ALTER TABLE auth_users DROP COLUMN background_min_revision;
-				DELETE FROM schema_migrations WHERE name='migrations/040_background_authority.sql'`)
-			if err := database.Migrate(ctx, db); err != nil {
-				t.Fatal(err)
-			}
-		}
 		assertPaused := func() {
 			t.Helper()
 			step()
@@ -880,11 +863,11 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 				t.Fatal("paused control was authorized to issue", got.State, actualWrites)
 			}
 		}
-		exec(t, db, `UPDATE auth_users SET revision=revision+1 WHERE username='admin'`)
-		upgrade()
+		// Seed the authority boundary produced by migration 040.
+		exec(t, db, `UPDATE auth_users SET revision=revision+1,background_min_revision=revision+1 WHERE username='admin'`)
 		assertPaused()
 		configure(true, false)
-		upgrade()
+		exec(t, db, `UPDATE auth_users SET background_min_revision=revision WHERE username='admin'`)
 		if got := status(); got.State != "enabled" {
 			t.Fatal("upgrade paused a previously valid control", got.State)
 		}

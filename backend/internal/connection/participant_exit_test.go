@@ -2,7 +2,6 @@ package connection
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"reflect"
 	"strings"
@@ -265,9 +264,7 @@ func TestParticipantExitFinalAuditWaitRechecksActualSessionExpiry(t *testing.T) 
 	if _, err = barrier.Exec(ctx, "LOCK TABLE participant_events IN ACCESS EXCLUSIVE MODE"); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	digest := sha256.Sum256([]byte(token))
-	exec(t, db, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
+	deadline := sessionExpiresIn(t, db, token, 500*time.Millisecond)
 	done := make(chan error, 1)
 	go func() {
 		out, e := s.ExitParticipant(ctx, token, p.ID, p.Revision, p.Name)
@@ -278,9 +275,7 @@ func TestParticipantExitFinalAuditWaitRechecksActualSessionExpiry(t *testing.T) 
 		done <- e
 	}()
 	observePoolWait(t, db, "INSERT INTO participant_events%")
-	if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-		time.Sleep(delay)
-	}
+	time.Sleep(time.Until(deadline))
 	if err = barrier.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}

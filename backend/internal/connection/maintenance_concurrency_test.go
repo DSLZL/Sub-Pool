@@ -12,19 +12,15 @@ import (
 
 func awaitMaintenanceLock(t *testing.T, db *pgxpool.Pool, table string) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, 5*time.Second, func(ctx context.Context) (bool, error) {
 		var waiting bool
-		err := db.QueryRow(context.Background(), `SELECT EXISTS(SELECT 1 FROM pg_stat_activity a JOIN pg_locks l ON a.pid=l.pid WHERE a.wait_event_type='Lock' AND l.relation=to_regclass($1))`, table).Scan(&waiting)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if waiting {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("maintenance never reached the observed %s lock", table)
+		err := db.QueryRow(ctx, `SELECT EXISTS(
+			SELECT 1 FROM pg_stat_activity a JOIN pg_locks l ON a.pid=l.pid
+			WHERE a.datname=current_database() AND a.application_name=current_setting('application_name')
+				AND a.wait_event_type='Lock' AND l.relation=to_regclass($1)
+		)`, table).Scan(&waiting)
+		return waiting, err
+	}, "maintenance never reached the observed lock on "+table)
 }
 
 func TestMaintenanceSessionExpiryDuringActualDatabaseWait(t *testing.T) {
@@ -62,9 +58,9 @@ func TestMaintenanceSessionExpiryDuringActualDatabaseWait(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var expires time.Time
-			if err = db.QueryRow(ctx, `UPDATE auth_sessions SET idle_expires_at=clock_timestamp()+interval '900 milliseconds' RETURNING idle_expires_at`).Scan(&expires); err != nil {
-				t.Fatal(err)
+			var deadline time.Time
+			if stage == "preflight-account" {
+				deadline = sessionExpiresIn(t, db, token, 500*time.Millisecond)
 			}
 			done := make(chan error, 1)
 			go func() {
@@ -81,8 +77,10 @@ func TestMaintenanceSessionExpiryDuringActualDatabaseWait(t *testing.T) {
 				done <- err
 			}()
 			awaitMaintenanceLock(t, db, table)
-			if delay := time.Until(expires.Add(25 * time.Millisecond)); delay > 0 {
-				time.Sleep(delay)
+			if stage == "preflight-account" {
+				time.Sleep(time.Until(deadline))
+			} else {
+				expireSession(t, db, token)
 			}
 			if err = blocker.Commit(ctx); err != nil {
 				t.Fatal(err)

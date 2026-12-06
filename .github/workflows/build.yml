@@ -59,10 +59,13 @@ jobs:
           names = set()
           for path in sorted(glob.glob('backend/internal/connection/*_test.go')):
               with open(path, encoding='utf-8') as source:
-                  for match in pattern.finditer(source.read()):
-                      name = match.group(1) or match.group(2)
-                      if name != 'TestMain':
-                          names.add(name)
+                  text = source.read()
+              if text.startswith('//go:build e2e\n'):
+                  continue
+              for match in pattern.finditer(text):
+                  name = match.group(1) or match.group(2)
+                  if name != 'TestMain':
+                      names.add(name)
           names = sorted(names)
           plan_dir = os.path.join(os.environ['RUNNER_TEMP'], 'go-shards')
           with open(os.path.join(plan_dir, 'names.json'), 'w') as out:
@@ -204,9 +207,8 @@ jobs:
         run: |
           go test -list '.*' ./internal/connection | grep -E '^(Test|Fuzz|Example)' | sort > "$RUNNER_TEMP/compiled.txt"
           tr ' ' '\n' <<< "$PLANNED" | sort > "$RUNNER_TEMP/planned.txt"
-          missing="$(comm -23 "$RUNNER_TEMP/compiled.txt" "$RUNNER_TEMP/planned.txt")"
-          if [ -n "$missing" ]; then
-            echo "::error::Tests not assigned to any shard: $(echo $missing)"
+          if ! diff -u "$RUNNER_TEMP/compiled.txt" "$RUNNER_TEMP/planned.txt"; then
+            echo "::error::Compiled connection tests do not match the shard plan"
             exit 1
           fi
           echo "$(wc -l < "$RUNNER_TEMP/compiled.txt") compiled tests are all assigned"
@@ -509,7 +511,7 @@ jobs:
           restore-keys: |
             go-test-other-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/go.sum') }}-
             go-test-other-${{ runner.os }}-${{ runner.arch }}-
-      # 性能用例用 go test 运行 TestSeedBrowserRecordedUsage 造数，需要 connection 的测试编译结果。
+      # 性能用例以 -tags=e2e 编译种子，复用 connection 分片的模块和公共依赖缓存。
       - name: Restore Go cache (connection tests)
         if: matrix.suite == 'performance'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

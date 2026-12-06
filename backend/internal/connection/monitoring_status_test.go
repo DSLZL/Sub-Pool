@@ -163,27 +163,11 @@ func TestMonitoringStatusRechecksSessionAfterObservedPolicyWait(t *testing.T) {
 	if _, err = locker.Exec(ctx, `SELECT revision FROM monitoring_config FOR UPDATE`); err != nil {
 		t.Fatal(err)
 	}
-	expires := time.Now().UTC().Add(1200 * time.Millisecond)
-	exec(t, pool, `UPDATE auth_sessions SET idle_expires_at=$1`, expires)
+	deadline := sessionExpiresIn(t, pool, token, 500*time.Millisecond)
 	done := make(chan error, 1)
 	go func() { _, err := s.GetMonitoringStatus(ctx, token); done <- err }()
-	waiting := false
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		var count int
-		if err = pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT revision::text,enabled,interval_seconds%'`).Scan(&count); err != nil {
-			t.Fatal(err)
-		}
-		if count > 0 {
-			waiting = true
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !waiting {
-		t.Fatal("status did not reach the actual policy lock barrier")
-	}
-	time.Sleep(time.Until(expires) + 30*time.Millisecond)
+	awaitLockWait(t, pool, "SELECT revision::text,enabled,interval_seconds%")
+	time.Sleep(time.Until(deadline))
 	if err = locker.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}

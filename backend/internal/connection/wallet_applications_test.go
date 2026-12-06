@@ -192,8 +192,7 @@ func TestWalletApplicationConcurrentKeyExpiryAndAtomicAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	digest := sha256.Sum256([]byte(f.token))
-	deadline := time.Now().Add(2 * time.Second)
-	exec(t, f.db, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
+	deadline := sessionExpiresIn(t, f.db, f.token, 500*time.Millisecond)
 	done := make(chan error, 1)
 	go func() {
 		r, e := f.s.RequestWalletApplication(ctx, f.token, applicationInput(f, 2))
@@ -203,9 +202,7 @@ func TestWalletApplicationConcurrentKeyExpiryAndAtomicAudit(t *testing.T) {
 		done <- e
 	}()
 	observePoolWait(t, f.db, "%pg_advisory_xact_lock%")
-	if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-		time.Sleep(delay)
-	}
+	time.Sleep(time.Until(deadline))
 	if err = blocker.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -235,9 +232,7 @@ func TestWalletApplicationFinalAuditWaitRechecksExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	exec(t, f.db, `CREATE FUNCTION application_audit_wait() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action='wallet.application.request' THEN PERFORM pg_advisory_xact_lock(1380991565); END IF; RETURN NEW; END $$; CREATE TRIGGER application_audit_wait BEFORE INSERT ON management_events FOR EACH ROW EXECUTE FUNCTION application_audit_wait()`)
-	digest := sha256.Sum256([]byte(f.token))
-	deadline := time.Now().Add(2 * time.Second)
-	exec(t, f.db, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
+	deadline := sessionExpiresIn(t, f.db, f.token, 500*time.Millisecond)
 	done := make(chan error, 1)
 	go func() {
 		r, e := f.s.RequestWalletApplication(ctx, f.token, applicationInput(f, 1))
@@ -247,9 +242,7 @@ func TestWalletApplicationFinalAuditWaitRechecksExpiry(t *testing.T) {
 		done <- e
 	}()
 	observePoolWait(t, f.db, "%INSERT INTO management_events%")
-	if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-		time.Sleep(delay)
-	}
+	time.Sleep(time.Until(deadline))
 	if err = blocker.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}

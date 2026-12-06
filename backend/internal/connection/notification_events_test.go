@@ -119,8 +119,6 @@ func TestCollectionNotificationWaitOutlivesExpiredSession(t *testing.T) {
 	if _, e = block.Exec(ctx, `SELECT pg_advisory_xact_lock(1380991565)`); e != nil {
 		t.Fatal(e)
 	}
-	expires := time.Now().Add(time.Second)
-	exec(t, s.pool, `UPDATE auth_sessions SET idle_expires_at=$1`, expires)
 	conn, e := s.pool.Acquire(ctx)
 	if e != nil {
 		t.Fatal(e)
@@ -132,25 +130,12 @@ func TestCollectionNotificationWaitOutlivesExpiredSession(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { _, e := s.processCollection(ctx, conn); done <- e }()
-	observed := false
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		var wait bool
-		if e = s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND wait_event_type='Lock' AND query LIKE '%pg_advisory_xact_lock%')`, pid).Scan(&wait); e != nil {
-			t.Fatal(e)
-		}
-		if wait {
-			observed = true
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !observed {
-		t.Fatal("actual event enqueue wait not reached")
-	}
-	if delay := time.Until(expires) + 25*time.Millisecond; delay > 0 {
-		time.Sleep(delay)
-	}
+	eventually(t, 4*time.Second, func(waitCtx context.Context) (bool, error) {
+		var waiting bool
+		err := s.pool.QueryRow(waitCtx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND wait_event_type='Lock' AND query LIKE '%pg_advisory_xact_lock%')`, pid).Scan(&waiting)
+		return waiting, err
+	}, "actual event enqueue wait not reached")
+	expireSession(t, s.pool, token)
 	if e = block.Commit(ctx); e != nil {
 		t.Fatal(e)
 	}

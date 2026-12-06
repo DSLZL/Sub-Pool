@@ -3,7 +3,6 @@ package connection
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -114,9 +113,6 @@ func TestConnectionImpactRechecksExpiryAfterConfigurationLock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	save(t, s, token, "https://impact.example")
-	digest := sha256.Sum256([]byte(token))
-	deadline := time.Now().Add(250 * time.Millisecond)
-	exec(t, db, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
 	tx, err := db.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -125,24 +121,11 @@ func TestConnectionImpactRechecksExpiryAfterConfigurationLock(t *testing.T) {
 	if _, err = tx.Exec(ctx, `SELECT singleton FROM connection_config FOR UPDATE`); err != nil {
 		t.Fatal(err)
 	}
+	deadline := sessionExpiresIn(t, db, token, 350*time.Millisecond)
 	done := make(chan error, 1)
 	go func() { _, err := s.GetConnectionImpact(ctx, token); done <- err }()
-	var waiting bool
-	for until := time.Now().Add(time.Second); time.Now().Before(until); {
-		if err = db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT c.revision,c.source_id%')`).Scan(&waiting); err != nil {
-			t.Fatal(err)
-		}
-		if waiting {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !waiting {
-		t.Fatal("impact did not reach actual configuration lock")
-	}
-	if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-		time.Sleep(delay)
-	}
+	awaitLockWait(t, db, "SELECT c.revision,c.source_id%")
+	time.Sleep(time.Until(deadline))
 	_ = tx.Rollback(ctx)
 	if err = <-done; !errors.Is(err, auth.ErrUnauthorized) {
 		t.Fatal("expired session received impact after waiting", err)

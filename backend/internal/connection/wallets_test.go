@@ -298,8 +298,8 @@ func TestWalletNativeNetworkExpiryAndAuditRollback(t *testing.T) {
 			f.authorityStatus.Store(0)
 			ctx := context.Background()
 			digest := sha256.Sum256([]byte(f.token))
-			deadline := time.Now().Add(2 * time.Second)
-			exec(t, f.db, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
+			unblock := sync.OnceFunc(func() { close(f.release) })
+			defer unblock()
 			f.block.Store(true)
 			done := make(chan error, 1)
 			go func() {
@@ -314,10 +314,8 @@ func TestWalletNativeNetworkExpiryAndAuditRollback(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("actual wallet GET not observed")
 			}
-			if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-				time.Sleep(delay)
-			}
-			close(f.release)
+			expireSession(t, f.db, f.token)
+			unblock()
 			if err := <-done; !errors.Is(err, auth.ErrUnauthorized) {
 				t.Fatal("expired wallet native read committed", err)
 			}
@@ -351,14 +349,11 @@ func TestWalletAdvisoryWaitExpiryAndSourceVersionsRejectBeforeDispatch(t *testin
 	}
 	before := f.calls.Load()
 	digest := sha256.Sum256([]byte(f.token))
-	deadline := time.Now().Add(2 * time.Second)
-	exec(t, f.db, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
+	deadline := sessionExpiresIn(t, f.db, f.token, 500*time.Millisecond)
 	done := make(chan error, 1)
 	go func() { _, e := f.s.RefreshWallet(ctx, f.token, walletExpected(f.p, f.c, "0")); done <- e }()
 	observePoolWait(t, f.db, "%pg_advisory_xact_lock%")
-	if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-		time.Sleep(delay)
-	}
+	time.Sleep(time.Until(deadline))
 	if err = blocker.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -448,9 +443,7 @@ func TestWalletConcurrentExpectedHeadAndReadLockExpiry(t *testing.T) {
 	if _, err = barrier.Exec(ctx, `SELECT id FROM participants WHERE id=$1 FOR UPDATE`, f.p.ID); err != nil {
 		t.Fatal(err)
 	}
-	digest := sha256.Sum256([]byte(f.token))
-	deadline := time.Now().Add(2 * time.Second)
-	exec(t, f.db, `UPDATE auth_sessions SET idle_expires_at=$2 WHERE digest=$1`, digest[:], deadline)
+	deadline := sessionExpiresIn(t, f.db, f.token, 500*time.Millisecond)
 	done := make(chan error, 1)
 	go func() {
 		view, e := f.s.GetWallet(ctx, f.token, f.p.ID)
@@ -461,9 +454,7 @@ func TestWalletConcurrentExpectedHeadAndReadLockExpiry(t *testing.T) {
 		}
 	}()
 	observePoolWait(t, f.db, "%FROM participants p%FOR SHARE OF p%")
-	if delay := time.Until(deadline) + 20*time.Millisecond; delay > 0 {
-		time.Sleep(delay)
-	}
+	time.Sleep(time.Until(deadline))
 	if err = barrier.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}

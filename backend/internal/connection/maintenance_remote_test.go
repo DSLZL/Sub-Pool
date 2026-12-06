@@ -174,19 +174,7 @@ func TestMaintenanceRemoteDispatchUnknownBlocksPreflightConfirmationAndWorker(t 
 
 func waitMaintenanceConnection(t *testing.T, db *pgxpool.Pool) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		var blocked bool
-		err := db.QueryRow(context.Background(), `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%FROM connection_config%' AND query NOT LIKE '%pg_stat_activity%')`).Scan(&blocked)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if blocked {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("the actual connection-row wait was not observed")
+	awaitLockWait(t, db, "%FROM connection_config%")
 }
 
 func TestMaintenanceRemoteAndNativePricingSerializeBothOrders(t *testing.T) {
