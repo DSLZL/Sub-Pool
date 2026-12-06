@@ -105,12 +105,12 @@ func monitoringServer(t *testing.T) (*httptest.Server, *monitorUpstream) {
 		}
 		mode := f.mode.Load()
 		if mode == 1 && id == 2 {
-			http.Error(w, "private reflected upstream error", 403)
+			http.Error(w, "private reflected upstream error", http.StatusForbidden)
 			return
 		}
 		if mode == 5 {
 			w.Header().Set("Retry-After", "120")
-			http.Error(w, "private rate-limit body", 429)
+			http.Error(w, "private rate-limit body", http.StatusTooManyRequests)
 			return
 		}
 		resource := fmt.Sprintf("private-resource-%d", id)
@@ -177,7 +177,7 @@ func processQueued(t *testing.T, s *Service) {
 		t.Fatal(err)
 	}
 	defer conn.Release()
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		processed, err := s.processCollection(ctx, conn)
 		if err != nil {
 			t.Fatal(err)
@@ -285,7 +285,7 @@ func TestMonitoringCollectorClaimsNumericJobOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Release()
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		processed, err := s.processCollection(ctx, conn)
 		if err != nil || !processed {
 			t.Fatalf("queued collection did not run: %v", err)

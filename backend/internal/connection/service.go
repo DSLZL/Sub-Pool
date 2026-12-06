@@ -209,7 +209,7 @@ func (s *Service) normalizeURL(value string) (string, error) {
 			return "", auth.ErrInput
 		}
 	}
-	for _, part := range strings.Split(u.Path, "/") {
+	for part := range strings.SplitSeq(u.Path, "/") {
 		if part == "." || part == ".." {
 			return "", auth.ErrInput
 		}
@@ -224,8 +224,8 @@ func credential(value string) (string, string, error) {
 		return "", "", auth.ErrInput
 	}
 	kind := "api_key"
-	if strings.HasPrefix(value, "Bearer ") {
-		kind, value = "bearer", strings.TrimPrefix(value, "Bearer ")
+	if after, ok := strings.CutPrefix(value, "Bearer "); ok {
+		kind, value = "bearer", after
 	}
 	if value == "" {
 		return "", "", auth.ErrInput

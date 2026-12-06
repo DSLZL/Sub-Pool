@@ -185,7 +185,7 @@ func TestSecurityAuditUsesExplicitCurrentReadGrantsAndSafeCounts(t *testing.T) {
 		t.Fatal("ordinary user received global source data by default")
 	}
 	exec(t, pool, `UPDATE auth_users SET read_features=ARRAY['security'],revision=revision+1 WHERE id=$1`, member.ID)
-	for i := 0; i < 6; i++ {
+	for range 6 {
 		_, _, _ = s.Login(context.Background(), "unknown.user", "NeverLoggedSecret", netip.MustParseAddr("203.0.113.30"))
 	}
 	page, err := s.LoginAudit(ctx, memberToken, auditRange(), "all")
@@ -347,7 +347,7 @@ func TestSecurityManagementAuditPaginatesNumericIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 12; i++ {
+	for range 12 {
 		config, err = s.UpdateSecurityConfig(ctx, token, config.Revision, !config.NetworkDiagnosticsEnabled)
 		if err != nil {
 			t.Fatal(err)
@@ -388,12 +388,10 @@ func TestSecurityConcurrentRulesAndExpiryAfterActualConfigurationWait(t *testing
 	var wg sync.WaitGroup
 	results := make(chan error, 2)
 	for range 2 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_, err := s.UpdateSource(ctx, token, SourceUpdate{IP: "203.0.113.60", Revision: "0", Blocked: true})
 			results <- err
-		}()
+		})
 	}
 	wg.Wait()
 	close(results)

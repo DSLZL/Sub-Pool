@@ -300,7 +300,7 @@ func TestUpstreamRedirectAndTimeoutDoNotReplayOrForwardSecrets(t *testing.T) {
 	defer destination.Close()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		http.Redirect(w, r, destination.URL, 302)
+		http.Redirect(w, r, destination.URL, http.StatusFound)
 	}))
 	defer server.Close()
 	u := newUpstreamClient(DefaultUpstreamReadTimeout, DefaultUpstreamConnectTimeout)

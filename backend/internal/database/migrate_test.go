@@ -16,8 +16,7 @@ func TestMigrationsConcurrentRepeatAndDrift(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
 	for range 2 {
-		wg.Add(1)
-		go func() { defer wg.Done(); errs <- Migrate(ctx, pool) }()
+		wg.Go(func() { errs <- Migrate(ctx, pool) })
 	}
 	wg.Wait()
 	close(errs)

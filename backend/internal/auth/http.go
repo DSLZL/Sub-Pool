@@ -53,8 +53,7 @@ func reply(w http.ResponseWriter, status int, value any) {
 
 func failure(ctx context.Context, w http.ResponseWriter, err error) {
 	f := &Failure{Status: 500, Code: "INTERNAL_SERVER_ERROR"}
-	var known *Failure
-	if errors.As(err, &known) {
+	if known, ok := errors.AsType[*Failure](err); ok {
 		f = known
 	}
 	if f.Status >= 500 {
@@ -87,7 +86,7 @@ func (h *Handler) token(r *http.Request) string {
 	var found string
 	count := 0
 	for _, line := range r.Header.Values("Cookie") {
-		for _, part := range strings.Split(line, ";") {
+		for part := range strings.SplitSeq(line, ";") {
 			name, value, _ := strings.Cut(strings.TrimSpace(part), "=")
 			if strings.TrimSpace(name) == h.cookieName {
 				found = value

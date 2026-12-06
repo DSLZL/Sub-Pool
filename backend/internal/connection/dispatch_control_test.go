@@ -321,7 +321,7 @@ func TestDispatchControlUnknownWriteAndInterruptedIntentAreNeverReplayed(t *test
 			if err != nil || p.State != "needs_review" {
 				t.Fatal(p, err)
 			}
-			for i := 0; i < 2; i++ {
+			for range 2 {
 				if _, err = f.s.processDispatchDue(ctx); err != nil {
 					t.Fatal(err)
 				}

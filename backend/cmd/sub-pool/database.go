@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"sub-pool/backend/internal/database"
 	"sub-pool/backend/internal/telemetry"
@@ -52,16 +51,7 @@ func openDatabase(ctx context.Context, config *pgxpool.Config, serve bool, reque
 	}
 	config.ConnConfig.RuntimeParams["application_name"] = "sub-pool-" + base64.RawURLEncoding.EncodeToString(runtimeID)
 	var owner atomic.Pointer[database.Runtime]
-	config.BeforeAcquire = func(ctx context.Context, conn *pgx.Conn) bool {
-		gate := owner.Load()
-		return gate == nil || gate.CheckConnection(ctx, conn)
-	}
-	config.BeforeConnect = func(context.Context, *pgx.ConnConfig) error {
-		if gate := owner.Load(); gate != nil && !gate.Available() {
-			return database.ErrRuntimeUnavailable
-		}
-		return nil
-	}
+	database.GuardPoolConfig(config, &owner)
 	requests, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		telemetry.Error(ctx, "database_pool", err)

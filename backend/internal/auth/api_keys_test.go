@@ -292,8 +292,10 @@ func TestAPIKeyConcurrentRotationReadsAndRevocationSerialize(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, 6)
 	for range 6 {
-		wg.Add(1)
-		go func() { defer wg.Done(); _, err := New(pool).CurrentAccess(keyCtx, current.Secret); errs <- err }()
+		wg.Go(func() {
+			_, err := New(pool).CurrentAccess(keyCtx, current.Secret)
+			errs <- err
+		})
 	}
 	wg.Wait()
 	for range 6 {

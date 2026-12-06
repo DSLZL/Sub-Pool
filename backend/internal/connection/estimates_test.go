@@ -31,8 +31,8 @@ func estimateFixture(t *testing.T) (*Service, *pgxpool.Pool, string, Configurati
 			respond(w, map[string]any{"items": []any{}, "total": 0, "page": 1, "page_size": 100})
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/api/v1/admin/accounts/") {
-			id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/accounts/"))
+		if after, ok := strings.CutPrefix(r.URL.Path, "/api/v1/admin/accounts/"); ok {
+			id, _ := strconv.Atoi(after)
 			row := fullManagedAccount(id, fmt.Sprintf("estimate-resource-%d", id))
 			row["extra"] = map[string]any{"codex_usage_updated_at": time.Now().UTC().Format(time.RFC3339Nano), "codex_5h_used_percent": quota.Add(1), "codex_5h_window_minutes": 180, "codex_5h_reset_at": reset.Format(time.RFC3339), "codex_7d_used_percent": 42}
 			respond(w, row)

@@ -4,11 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"sort"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -28,23 +29,46 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 
 // MigrationManifest identifies the complete schema understood by this binary.
 func MigrationManifest() (map[string]string, error) {
-	names, err := fs.Glob(migrations, "migrations/*.sql")
+	_, manifest, err := readMigrations(migrations)
+	return manifest, err
+}
+
+type migrationFile struct {
+	name string
+	body []byte
+}
+
+func readMigrations(source fs.FS) ([]migrationFile, map[string]string, error) {
+	names, err := fs.Glob(source, "migrations/*.sql")
 	if err != nil || len(names) == 0 {
-		return nil, errors.New("migration source unavailable")
+		return nil, nil, errors.New("migration source unavailable")
 	}
-	result := make(map[string]string, len(names))
+	// File systems implementing fs.GlobFS may return matches in any order.
+	slices.Sort(names)
+	files := make([]migrationFile, 0, len(names))
+	manifest := make(map[string]string, len(names))
 	for _, name := range names {
-		body, err := migrations.ReadFile(name)
+		body, err := fs.ReadFile(source, name)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		result[name] = fmt.Sprintf("%x", sha256.Sum256(body))
+		digest := sha256.Sum256(body)
+		files = append(files, migrationFile{name: name, body: body})
+		manifest[name] = hex.EncodeToString(digest[:])
 	}
-	return result, nil
+	return files, manifest, nil
+}
+
+type migrationQuerier interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
 }
 
 func CheckMigrations(ctx context.Context, pool *pgxpool.Pool, expected map[string]string) error {
-	rows, err := pool.Query(ctx, `SELECT name,digest FROM schema_migrations`)
+	return checkMigrations(ctx, pool, expected)
+}
+
+func checkMigrations(ctx context.Context, db migrationQuerier, expected map[string]string) error {
+	rows, err := db.Query(ctx, `SELECT name,digest FROM schema_migrations`)
 	if err != nil {
 		return err
 	}
@@ -84,20 +108,14 @@ func apply(ctx context.Context, pool *pgxpool.Pool, source fs.FS) error {
 	if _, err = tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, digest text NOT NULL)`); err != nil {
 		return err
 	}
-	names, err := fs.Glob(source, "migrations/*.sql")
-	if err != nil || len(names) == 0 {
-		return errors.New("migration source unavailable")
+	files, known, err := readMigrations(source)
+	if err != nil {
+		return err
 	}
-	sort.Strings(names)
-	known := make(map[string]string, len(names))
 	var upgrading, projectionUpgradeChecked bool
-	for _, name := range names {
-		body, err := fs.ReadFile(source, name)
-		if err != nil {
-			return err
-		}
-		digest := fmt.Sprintf("%x", sha256.Sum256(body))
-		known[name] = digest
+	for _, file := range files {
+		name := file.name
+		digest := known[name]
 		var applied string
 		err = tx.QueryRow(ctx, `SELECT digest FROM schema_migrations WHERE name=$1`, name).Scan(&applied)
 		if err == nil {
@@ -118,7 +136,7 @@ func apply(ctx context.Context, pool *pgxpool.Pool, source fs.FS) error {
 			}
 			projectionUpgradeChecked = true
 		}
-		if _, err = tx.Exec(ctx, string(body)); err != nil {
+		if _, err = tx.Exec(ctx, string(file.body)); err != nil {
 			telemetry.Error(ctx, "migration_apply", err, slog.String("migration", name))
 			return err
 		}
@@ -126,25 +144,13 @@ func apply(ctx context.Context, pool *pgxpool.Pool, source fs.FS) error {
 			return err
 		}
 	}
-	rows, err := tx.Query(ctx, `SELECT name,digest FROM schema_migrations`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var name, digest string
-		if err = rows.Scan(&name, &digest); err != nil {
-			return err
-		}
-		if known[name] != digest {
+	if err = checkMigrations(ctx, tx, known); err != nil {
+		if errors.Is(err, ErrMigrationMismatch) {
 			telemetry.Error(ctx, "migration_version", ErrMigrationMismatch)
 			return errors.New("database migration version is newer than this service")
 		}
-	}
-	if err = rows.Err(); err != nil {
 		return err
 	}
-	rows.Close()
 	return tx.Commit(ctx)
 }
 

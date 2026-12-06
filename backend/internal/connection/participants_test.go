@@ -163,7 +163,7 @@ func TestParticipantCandidatesLifecycleUniquenessAndRetainedBindings(t *testing.
 		}
 		id, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/users/"))
 		if err != nil || id == 999 {
-			http.Error(w, "private denial adm_sc_test_only_secret", 403)
+			http.Error(w, "private denial adm_sc_test_only_secret", http.StatusForbidden)
 			return
 		}
 		respond(w, nativeUserRow(id))
@@ -177,12 +177,12 @@ func TestParticipantCandidatesLifecycleUniquenessAndRetainedBindings(t *testing.
 	input := ParticipantUpdate{ParticipantInput: ParticipantInput{SourceID: *c.SourceID, ConnectionRevision: c.Revision, UpstreamID: "21", Name: "Explicit member", Enabled: true}}
 	results := make(chan ParticipantMutation, 2)
 	errs := make(chan error, 2)
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		go func() { r, e := s.SaveParticipant(ctx, token, input); results <- r; errs <- e }()
 	}
 	passed, conflict := 0, 0
 	var p Participant
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		r := <-results
 		if r.Participant != nil {
 			p = *r.Participant
@@ -306,7 +306,7 @@ func TestParticipantCapturedAttributionPreservesHistoryAndCurrentTwoDimensionalS
 			respond(w, map[string]any{"items": items, "total": len(items), "page": 1, "page_size": 100})
 		default:
 			t.Error("unexpected native route")
-			http.Error(w, "denied", 403)
+			http.Error(w, "denied", http.StatusForbidden)
 		}
 	}))
 	defer server.Close()

@@ -740,7 +740,7 @@ func (s *Service) recoverDispatchIntents(ctx context.Context, startup bool) erro
 	}
 	for _, item := range items {
 		conn, lockErr := s.lockDispatch(ctx, item.account)
-		if lockErr == auth.ErrConflict {
+		if errors.Is(lockErr, auth.ErrConflict) {
 			continue
 		}
 		if lockErr != nil {
@@ -790,7 +790,7 @@ func (s *Service) processDispatchDue(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	conn, err := s.lockDispatch(ctx, accountID)
-	if err == auth.ErrConflict {
+	if errors.Is(err, auth.ErrConflict) {
 		return false, nil
 	}
 	if err != nil {
@@ -800,7 +800,7 @@ func (s *Service) processDispatchDue(ctx context.Context) (bool, error) {
 	workCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	_, err = s.startDispatchRestore(workCtx, conn, "", "", true, DispatchChangeInput{ID: id, Revision: revision})
-	if err == auth.ErrConflict {
+	if errors.Is(err, auth.ErrConflict) {
 		return false, nil
 	}
 	return true, err

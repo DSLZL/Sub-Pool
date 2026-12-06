@@ -208,8 +208,8 @@ func (s *Service) postNativeWalletAdjustment(ctx context.Context, tx pgx.Tx, c s
 
 func (s *Service) dispatchNativeWalletAdjustment(ctx context.Context, tx pgx.Tx, c storedConfig, kind, secret, grantID string, out *WalletApplication, canSend func() (bool, error)) (bool, error) {
 	amount, operation := out.Details.Input.NativeDelta, "add"
-	if strings.HasPrefix(amount, "-") {
-		operation, amount = "subtract", strings.TrimPrefix(amount, "-")
+	if after, ok := strings.CutPrefix(amount, "-"); ok {
+		operation, amount = "subtract", after
 	}
 	key := nativeWalletRequestKey(out)
 	body, err := json.Marshal(struct {

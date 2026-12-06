@@ -354,7 +354,7 @@ func TestMaintenanceNumericPlanPagination(t *testing.T) {
 	ctx := context.Background()
 	a := passiveManaged(t, s, token, c, 1)
 	fact := collectObservation(t, s, db, token, c, a)
-	for i := 0; i < 12; i++ {
+	for range 12 {
 		if _, err := s.PreflightMaintenance(ctx, token, maintenanceInputFor(a, fact, fact)); err != nil {
 			t.Fatal(err)
 		}

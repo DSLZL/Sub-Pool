@@ -110,8 +110,8 @@ func (Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		failure(w, 400, "BAD_REQUEST")
 		return
 	}
-	close, err := d.Token()
-	if err != nil || close != json.Delim('}') || d.Decode(new(any)) != io.EOF {
+	closing, err := d.Token()
+	if err != nil || closing != json.Delim('}') || d.Decode(new(any)) != io.EOF {
 		failure(w, 400, "BAD_REQUEST")
 		return
 	}

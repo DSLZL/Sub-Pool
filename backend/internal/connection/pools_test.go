@@ -67,13 +67,13 @@ func poolUpstream(t *testing.T) (*httptest.Server, *poolFixtureState) {
 		if r.Method != "GET" || r.Header.Get("Cookie") != "" || r.Header.Get("x-api-key") != "adm_sc_test_only_secret" {
 			t.Error("pool workflow sent unsafe upstream request")
 		}
-		if strings.HasPrefix(r.URL.Path, "/api/v1/admin/users/") {
-			id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/users/"))
+		if after, ok := strings.CutPrefix(r.URL.Path, "/api/v1/admin/users/"); ok {
+			id, _ := strconv.Atoi(after)
 			respond(w, nativeUserRow(id))
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/api/v1/admin/accounts/") {
-			id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/accounts/"))
+		if after, ok := strings.CutPrefix(r.URL.Path, "/api/v1/admin/accounts/"); ok {
+			id, _ := strconv.Atoi(after)
 			row := fullManagedAccount(id, fmt.Sprintf("pool-resource-%d", id))
 			if id == 10 {
 				row["parent_account_id"] = 1
@@ -159,7 +159,7 @@ func TestPoolLifecycleExactSharesAndImmutableHistory(t *testing.T) {
 		t.Fatal("stale pool edit overwrote current contract")
 	}
 	current := second
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		nextInput.Name = fmt.Sprintf("Revision %d", i+3)
 		current = savePool(t, s, token, PoolUpdate{ID: first.PoolID, Revision: current.Revision, PoolInput: nextInput})
 	}
@@ -235,7 +235,7 @@ func TestPoolConcurrentMembershipIdentityAndSourceGates(t *testing.T) {
 		err      error
 	}
 	done := make(chan outcome, 2)
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		go func() {
 			r, e := s.SavePool(ctx, token, PoolUpdate{PoolInput: poolInput(c, []ManagedAccount{a}, []Participant{p}, []string{"100"})})
 			done <- outcome{r, e}
@@ -243,7 +243,7 @@ func TestPoolConcurrentMembershipIdentityAndSourceGates(t *testing.T) {
 	}
 	var winner PoolContract
 	success, conflicts := 0, 0
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		r := <-done
 		if r.err == nil {
 			success++

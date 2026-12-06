@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -201,9 +202,7 @@ func pricingTarget(before pricingNative, changes []PricingChange) (pricingNative
 			rules[*change.RuleIndex][change.PriceField] = value
 			patch["model_pricing"], _ = json.Marshal(rules)
 		}
-		for name, value := range patch {
-			target.Values[name] = value
-		}
+		maps.Copy(target.Values, patch)
 	}
 	if pricingValuesEqual(before, target) {
 		return target, nil, errors.New("pricing change has no effect")

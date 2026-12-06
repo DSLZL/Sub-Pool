@@ -89,9 +89,9 @@ func TestSeedBrowserRecordedUsage(t *testing.T) {
 		ALTER TABLE usage_attributions DISABLE TRIGGER ALL;
 		ALTER TABLE usage_fact_projections DISABLE TRIGGER ALL;
 		ALTER TABLE usage_capture_facts DISABLE TRIGGER ALL`)
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		account := adoptManaged(t, s, token, config, i+1, fmt.Sprintf("Load account %d", i+1))
-		for d := 0; d < 7; d++ {
+		for d := range 7 {
 			start := day.AddDate(0, 0, d-6)
 			end := start.Add(24 * time.Hour)
 			snapshot := UsageCapture{AccountID: account.ID, StartAt: start, EndAt: end, CapturedAt: end, State: "exhausted"}

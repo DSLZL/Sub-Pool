@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -89,9 +90,7 @@ func newPricingFixture(t *testing.T) *pricingFixture {
 			}
 			f.patches = append(f.patches, patch)
 			if writeMode != "denied" && writeMode != "ignore" {
-				for key, value := range patch {
-					group[key] = value
-				}
+				maps.Copy(group, patch)
 				var timestamp time.Time
 				_ = json.Unmarshal(group["updated_at"], &timestamp)
 				group["updated_at"], _ = json.Marshal(timestamp.Add(time.Microsecond))
@@ -461,7 +460,7 @@ func TestPricingControlRechecksSessionBeforeNativeWriteAndNeverResumesExpiredAct
 func TestPricingControlHistoryPagesNumericallyAcrossDecimalBoundary(t *testing.T) {
 	f := newPricingFixture(t)
 	ctx := context.Background()
-	for i := 0; i < 12; i++ {
+	for range 12 {
 		p := applyPricing(t, f, "1")
 		if _, err := f.s.RevertPricing(ctx, f.token, PricingOperationInput{ID: p.ID, Revision: p.Revision, AcknowledgeSharedImpact: true}); err != nil {
 			t.Fatal(err)

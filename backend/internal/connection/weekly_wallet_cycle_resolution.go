@@ -108,8 +108,7 @@ func latestWeeklyCyclePosition(book weeklyIssuanceBook, key weeklyWalletAccountK
 }
 
 func selectWeeklyWalletCycle(cycle weeklyWalletCycle, observed time.Time, previous *weeklyIssuancePosition, resolutions []weeklyWalletCycleResolution) (weeklyWalletCycle, bool) {
-	for i := len(resolutions) - 1; i >= 0; i-- {
-		r := resolutions[i]
+	for _, r := range slices.Backward(resolutions) {
 		if !cycle.Start.Equal(r.current.Start) || !cycle.End.Equal(r.current.End) {
 			continue
 		}

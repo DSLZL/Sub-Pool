@@ -155,8 +155,7 @@ func (c Check) canRetryRead() bool {
 }
 
 func temporaryUpstreamError(err error) bool {
-	var dns *net.DNSError
-	if errors.As(err, &dns) {
+	if dns, ok := errors.AsType[*net.DNSError](err); ok {
 		return !dns.IsNotFound && (dns.IsTimeout || dns.IsTemporary)
 	}
 	var address *net.AddrError

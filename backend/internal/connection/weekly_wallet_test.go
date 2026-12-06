@@ -370,7 +370,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 			}
 			// The operation succeeds even though its transport acknowledgement is lost.
 			if hideProof {
-				http.Error(w, "ack lost", 502)
+				http.Error(w, "ack lost", http.StatusBadGateway)
 				return
 			}
 			respond(w, map[string]int{"id": 21})

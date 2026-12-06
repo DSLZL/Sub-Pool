@@ -201,7 +201,7 @@ func TestBackgroundSevenDaysAfterAPILogout(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		offset.Store(int64(at.Sub(time.Now())))
+		offset.Store(int64(time.Until(at)))
 		if day == 0 {
 			go func() { defer close(done); collector.RunCollector(worker) }()
 			defer func() { stop(); <-done }()

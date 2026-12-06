@@ -372,10 +372,5 @@ func validateCandidate(ctx context.Context, tx pgx.Tx, shape schema, includeSecr
 }
 
 func contains(list []string, value string) bool {
-	for _, item := range list {
-		if item == value {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, value)
 }

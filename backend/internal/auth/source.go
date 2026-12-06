@@ -43,7 +43,7 @@ func (h *Handler) ConfigureSources(value string) error {
 		if len(value) > 4096 || len(strings.Split(value, ",")) > 32 {
 			return errors.New("invalid trusted proxy configuration")
 		}
-		for _, item := range strings.Split(value, ",") {
+		for item := range strings.SplitSeq(value, ",") {
 			prefix, err := netip.ParsePrefix(strings.TrimSpace(item))
 			if err != nil || prefix.Addr().Zone() != "" || prefix.Addr().Is4In6() {
 				return errors.New("invalid trusted proxy configuration")

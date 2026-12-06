@@ -117,7 +117,7 @@ func TestManagedLifecyclePreservesHistoryAndIsolatesSourcesAndResources(t *testi
 		id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/accounts/"))
 		resource := "same-resource"
 		if mode.Load() == 1 {
-			http.Error(w, "private-error", 403)
+			http.Error(w, "private-error", http.StatusForbidden)
 			return
 		}
 		if mode.Load() == 2 && id == 1 {
@@ -233,7 +233,7 @@ func TestManagedObservationsRemainBoundToConnectionRevision(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if denied.Load() {
-			http.Error(w, "private-error", 403)
+			http.Error(w, "private-error", http.StatusForbidden)
 			return
 		}
 		respond(w, fullManagedAccount(1, "same-resource"))
@@ -371,7 +371,7 @@ func TestManagedOptimisticConcurrencyAndAuditRollback(t *testing.T) {
 		}(name)
 	}
 	passed, conflicts := 0, 0
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		err := <-done
 		if err == nil {
 			passed++

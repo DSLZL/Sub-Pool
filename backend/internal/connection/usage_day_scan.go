@@ -27,10 +27,10 @@ type usageDayCheckpoint struct {
 	Stored     int64            `json:"stored"`
 	FirstPage  string           `json:"first_page,omitempty"`
 	LastPage   string           `json:"last_page"`
-	PinnedAt   time.Time        `json:"pinned_at,omitempty"`
+	PinnedAt   time.Time        `json:"pinned_at"`
 	Scope      []usageDayRange  `json:"scope,omitempty"`
 	Coverage   []usageDayRange  `json:"coverage,omitempty"`
-	Omitted    usageDayRange    `json:"omitted,omitempty"`
+	Omitted    usageDayRange    `json:"omitted"`
 	Weekly     *usageDayDemand  `json:"weekly,omitempty"`
 	WeeklyOnly bool             `json:"weekly_only,omitempty"`
 	Repair     []usageDayRepair `json:"repair,omitempty"`

@@ -31,13 +31,13 @@ func observationFixture(t *testing.T) (*Service, *pgxpool.Pool, string, Configur
 		if r.Method != "GET" || r.Header.Get("Cookie") != "" || r.Header.Get("x-api-key") != "adm_sc_test_only_secret" {
 			t.Error("unsafe observation fixture request")
 		}
-		if strings.HasPrefix(r.URL.Path, "/api/v1/admin/users/") {
-			id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/users/"))
+		if after, ok := strings.CutPrefix(r.URL.Path, "/api/v1/admin/users/"); ok {
+			id, _ := strconv.Atoi(after)
 			respond(w, nativeUserRow(id))
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/api/v1/admin/accounts/") {
-			id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/accounts/"))
+		if after, ok := strings.CutPrefix(r.URL.Path, "/api/v1/admin/accounts/"); ok {
+			id, _ := strconv.Atoi(after)
 			row := fullManagedAccount(id, fmt.Sprintf("observed-resource-%d", id))
 			row["extra"] = map[string]any{"codex_usage_updated_at": time.Now().UTC().Format(time.RFC3339Nano), "codex_5h_used_percent": 0, "codex_5h_window_minutes": 180, "codex_5h_reset_at": reset.Format(time.RFC3339), "codex_7d_used_percent": 42, "private": "never expose"}
 			respond(w, row)
@@ -77,7 +77,7 @@ func TestObservationScopedHistoryExactTimeAndFrozenContract(t *testing.T) {
 	q := createParticipant(t, s, token, c, 22, "Hidden member")
 	contract := savePool(t, s, token, PoolUpdate{PoolInput: poolInput(c, []ManagedAccount{a}, []Participant{p, q}, []string{"33.333333", "50"})})
 	first := collectObservation(t, s, db, token, c, a)
-	for i := 0; i < 11; i++ {
+	for range 11 {
 		collectObservation(t, s, db, token, c, a)
 	}
 	hidden := collectObservation(t, s, db, token, c, b)
@@ -253,7 +253,7 @@ func TestObservationDecisionsPreserveFactsAndRequireNativePeriod(t *testing.T) {
 	if err != nil || len(events.Events) != 6 || events.Events[0].Action != "exclude" || events.Events[1].Action != "restore" || events.Events[2].Action != "start" || events.Events[5].Action != "revoke" || events.Events[0].Reason != "异常源读数，保留原始事实" {
 		t.Fatal("decision history was overwritten", events, err)
 	}
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		review.Revision, review.Excluded = strconv.Itoa(i+7), i%2 == 0
 		if _, err = s.ReviewObservation(ctx, token, review); err != nil {
 			t.Fatal(err)
@@ -338,13 +338,11 @@ func TestObservationConcurrentRevisionAndAuditRollback(t *testing.T) {
 	input := ObservationReviewInput{AccountID: a.ID, Revision: "1", ObservationID: item.ID, Excluded: true, Reason: "Concurrent review"}
 	results := make(chan error, 2)
 	var group sync.WaitGroup
-	for i := 0; i < 2; i++ {
-		group.Add(1)
-		go func() {
-			defer group.Done()
+	for range 2 {
+		group.Go(func() {
 			_, err := s.ReviewObservation(ctx, token, input)
 			results <- err
-		}()
+		})
 	}
 	group.Wait()
 	close(results)

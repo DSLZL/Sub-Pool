@@ -178,12 +178,10 @@ func TestConcurrentLoginLimitIsAtomicAcrossServiceInstances(t *testing.T) {
 	errs := make(chan error, 8)
 	var wg sync.WaitGroup
 	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_, _, err := New(pool).Login(ctx, "admin", "WrongPassword123", testIP)
 			errs <- err
-		}()
+		})
 	}
 	wg.Wait()
 	close(errs)

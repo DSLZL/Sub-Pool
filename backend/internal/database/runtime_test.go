@@ -36,16 +36,7 @@ func TestRuntimeLostLifetimeSessionDeniesPoolReconnect(t *testing.T) {
 	config := base.Config()
 	base.Close()
 	var owner atomic.Pointer[Runtime]
-	config.BeforeAcquire = func(ctx context.Context, conn *pgx.Conn) bool {
-		gate := owner.Load()
-		return gate == nil || gate.CheckConnection(ctx, conn)
-	}
-	config.BeforeConnect = func(context.Context, *pgx.ConnConfig) error {
-		if gate := owner.Load(); gate != nil && !gate.Available() {
-			return ErrRuntimeUnavailable
-		}
-		return nil
-	}
+	GuardPoolConfig(config, &owner)
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		t.Fatal(err)
@@ -85,8 +76,12 @@ func TestRuntimeLostLifetimeSessionDeniesPoolReconnect(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	if err = pool.Ping(ctx); err == nil || gate.Available() {
-		t.Fatal("pool reconnected without its lifetime exclusion", err)
+	opened := pool.Stat().NewConnsCount()
+	if err = pool.Ping(ctx); !errors.Is(err, ErrRuntimeUnavailable) || gate.Available() {
+		t.Fatal("pool did not report the lost lifetime exclusion", err)
+	}
+	if after := pool.Stat().NewConnsCount(); after != opened {
+		t.Fatalf("pool retried connection creation after losing its lifetime exclusion: %d -> %d", opened, after)
 	}
 	if _, err = gate.Enter(ctx); !errors.Is(err, ErrRuntimeUnavailable) {
 		t.Fatal("lost owner still admitted work", err)

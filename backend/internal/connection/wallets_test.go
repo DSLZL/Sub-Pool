@@ -173,7 +173,7 @@ func TestWalletNativeReadReceiptHistoryAndServiceReplacement(t *testing.T) {
 	}
 	f.frozen.Store("0")
 	input.LatestID = partial.ID
-	for i := 0; i < 9; i++ {
+	for range 9 {
 		r, e := f.s.RefreshWallet(ctx, f.token, input)
 		if e != nil {
 			t.Fatal(e)

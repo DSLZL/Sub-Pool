@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -394,10 +395,8 @@ func (s *Service) GetPlan(ctx context.Context, token, id string) (Plan, error) {
 func restoreBlockers(ctx context.Context, tx pgx.Tx, shape schema, includeCandidate bool) ([]string, error) {
 	out := []string{}
 	addReason := func(reason string) {
-		for _, existing := range out {
-			if existing == reason {
-				return
-			}
+		if slices.Contains(out, reason) {
+			return
 		}
 		out = append(out, reason)
 	}

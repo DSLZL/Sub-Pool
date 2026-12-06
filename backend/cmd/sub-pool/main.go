@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -115,22 +116,29 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 				return errors.New("SUB_POOL_DISABLE_UPSTREAM_WRITES must be a boolean")
 			}
 		}
-		readTimeout, err = durationSetting("SUB_POOL_UPSTREAM_READ_TIMEOUT", connection.DefaultUpstreamReadTimeout)
-		if err == nil {
-			connectTimeout, err = durationSetting("SUB_POOL_UPSTREAM_CONNECT_TIMEOUT", connection.DefaultUpstreamConnectTimeout)
-		}
-		if err == nil {
-			backupTimeout, err = durationSetting("SUB_POOL_BACKUP_TIMEOUT", 10*time.Minute)
-		}
-		if err == nil {
-			upstreamMaximum, err = positiveSetting("SUB_POOL_UPSTREAM_MAX_IN_FLIGHT", 4)
-		}
-		if err == nil {
-			upstreamRate, err = positiveSetting("SUB_POOL_UPSTREAM_REQUESTS_PER_SECOND", 10)
-		}
-		if err != nil {
+		logSettingError := func(err error) error {
 			telemetry.Log(ctx, slog.LevelError, err.Error())
 			return err
+		}
+		readTimeout, err = durationSetting("SUB_POOL_UPSTREAM_READ_TIMEOUT", connection.DefaultUpstreamReadTimeout)
+		if err != nil {
+			return logSettingError(err)
+		}
+		connectTimeout, err = durationSetting("SUB_POOL_UPSTREAM_CONNECT_TIMEOUT", connection.DefaultUpstreamConnectTimeout)
+		if err != nil {
+			return logSettingError(err)
+		}
+		backupTimeout, err = durationSetting("SUB_POOL_BACKUP_TIMEOUT", 10*time.Minute)
+		if err != nil {
+			return logSettingError(err)
+		}
+		upstreamMaximum, err = positiveSetting("SUB_POOL_UPSTREAM_MAX_IN_FLIGHT", 4)
+		if err != nil {
+			return logSettingError(err)
+		}
+		upstreamRate, err = positiveSetting("SUB_POOL_UPSTREAM_REQUESTS_PER_SECOND", 10)
+		if err != nil {
+			return logSettingError(err)
 		}
 		if value := os.Getenv("SUB_POOL_BACKUP_MAX_BYTES"); value != "" {
 			backupMaxBytes, err = strconv.ParseInt(value, 10, 64)
@@ -188,7 +196,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 		_, err = fmt.Fprintln(stdout, "Administrator password reset.")
 		return err
 	}
-	handler, err := auth.NewHandler(service, os.Getenv("SUB_POOL_PUBLIC_ORIGIN"), os.Getenv("SUB_POOL_ALLOW_LOOPBACK_HTTP") == "true")
+	allowLoopbackHTTP := os.Getenv("SUB_POOL_ALLOW_LOOPBACK_HTTP") == "true"
+	handler, err := auth.NewHandler(service, os.Getenv("SUB_POOL_PUBLIC_ORIGIN"), allowLoopbackHTTP)
 	if err != nil {
 		telemetry.Error(ctx, "public_origin", err)
 		return err
@@ -202,12 +211,12 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 		telemetry.Error(ctx, "secret_key_configuration", err)
 		return errors.New("secret storage key must be base64-encoded 32 bytes")
 	}
-	connections, err := connection.NewWithUpstreamTimeouts(pool, service, key, os.Getenv("SUB_POOL_ALLOW_LOOPBACK_HTTP") == "true", readTimeout, connectTimeout)
+	connections, err := connection.NewWithUpstreamTimeouts(pool, service, key, allowLoopbackHTTP, readTimeout, connectTimeout)
 	if err != nil {
 		telemetry.Error(ctx, "connection_service", err)
 		return err
 	}
-	mail, err := notifications.New(pool, service, key, os.Getenv("SUB_POOL_ALLOW_LOOPBACK_HTTP") == "true")
+	mail, err := notifications.New(pool, service, key, allowLoopbackHTTP)
 	if err != nil {
 		telemetry.Error(ctx, "notification_service", err)
 		return err
@@ -298,16 +307,15 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 		return err
 	}
 	stopped := make(chan error, 1)
-	collectorCtx, stopCollector := context.WithCancel(ctx)
-	collectorDone := make(chan struct{})
-	go func() { defer close(collectorDone); collector.RunCollector(collectorCtx) }()
-	defer func() { stopCollector(); <-collectorDone }()
-	mailDone := make(chan struct{})
-	go func() { defer close(mailDone); notificationWorker.Run(collectorCtx) }()
-	defer func() { stopCollector(); <-mailDone }()
-	sourceExpiryDone := make(chan struct{})
-	go func() { defer close(sourceExpiryDone); workerAuth.RunSourceExpiry(collectorCtx, runtimeGate) }()
-	defer func() { stopCollector(); <-sourceExpiryDone }()
+	workerCtx, stopWorkers := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	workers.Go(func() { collector.RunCollector(workerCtx) })
+	workers.Go(func() { notificationWorker.Run(workerCtx) })
+	workers.Go(func() { workerAuth.RunSourceExpiry(workerCtx, runtimeGate) })
+	defer func() {
+		stopWorkers()
+		workers.Wait()
+	}()
 	slog.Info("sub-pool starting")
 	go func() { stopped <- server.ListenAndServe() }()
 	select {

@@ -35,6 +35,23 @@ type Runtime struct {
 	startedAt  time.Time
 }
 
+// GuardPoolConfig checks runtime ownership when acquiring or opening a connection.
+func GuardPoolConfig(config *pgxpool.Config, owner *atomic.Pointer[Runtime]) {
+	config.PrepareConn = func(ctx context.Context, conn *pgx.Conn) (bool, error) {
+		gate := owner.Load()
+		if gate == nil || gate.CheckConnection(ctx, conn) {
+			return true, nil
+		}
+		return false, ErrRuntimeUnavailable
+	}
+	config.BeforeConnect = func(context.Context, *pgx.ConnConfig) error {
+		if gate := owner.Load(); gate != nil && !gate.Available() {
+			return ErrRuntimeUnavailable
+		}
+		return nil
+	}
+}
+
 func NewRuntime(ctx context.Context, pool *pgxpool.Pool) (*Runtime, error) {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {

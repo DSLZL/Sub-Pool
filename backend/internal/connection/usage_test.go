@@ -99,7 +99,7 @@ func TestUsageCapturePaginationBoundariesFiltersAndRetainedHistory(t *testing.T)
 		q := r.URL.Query()
 		if r.Method != "GET" || r.URL.Path != "/api/v1/admin/usage" || q.Get("account_id") != "1" || q.Get("timezone") != "UTC" || q.Get("sort_by") != "id" || q.Get("sort_order") != "asc" || q.Get("exact_total") != "true" || q.Get("start_date") != "2026-11-01" || q.Get("end_date") != "2026-11-02" || r.Header.Get("x-api-key") != "adm_sc_test_only_secret" || r.Header.Get("Cookie") != "" {
 			t.Error("unsafe/incorrect usage request")
-			http.Error(w, "denied", 403)
+			http.Error(w, "denied", http.StatusForbidden)
 			return
 		}
 		page, _ := strconv.Atoi(q.Get("page"))
@@ -134,7 +134,7 @@ func TestUsageCapturePaginationBoundariesFiltersAndRetainedHistory(t *testing.T)
 	if err != nil || filtered.Summary.RequestCount != "51" || *filtered.Summary.Metrics["actual_cost"] != "10.2" || filtered.Records[0].BillingCandidate != "subscription" || filtered.Records[0].DeductionState != "unknown" {
 		t.Fatal("filters were applied after aggregation/pagination or billing was inferred")
 	}
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		if _, err = s.CaptureUsage(ctx, token, input); err != nil {
 			t.Fatal(err)
 		}
@@ -181,7 +181,7 @@ func TestUsageCapturePartialPageFailuresAndScanLimit(t *testing.T) {
 				calls.Add(1)
 				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 				if page == 2 && failure == "denied" {
-					http.Error(w, "private-upstream-error", 403)
+					http.Error(w, "private-upstream-error", http.StatusForbidden)
 					return
 				}
 				total := 201
