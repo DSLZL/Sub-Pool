@@ -191,6 +191,7 @@ func TestNativeWalletNotificationReadsConfirmedCrossPoolIssuanceAndSendsOnce(t *
 		return page.Notifications
 	}
 
+	seedArchivedWalletApplication(t, db, member)
 	sample(20)
 	events(0)
 	denied.Store(true)

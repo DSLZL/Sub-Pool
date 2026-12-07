@@ -85,6 +85,29 @@ func seedArchivedEstimate(ctx context.Context, db *pgxpool.Pool, account Managed
 
 var archivedSimulation = SimulationProvenance{Protocol: simulationProtocol, Environment: "simulated", Epoch: "AgICAgICAgICAgICAgICAg"}
 
+func seedArchivedWalletApplication(t *testing.T, db *pgxpool.Pool, p Participant) string {
+	t.Helper()
+	request := simulationWalletWriteRequest{SimulationProvenance: archivedSimulation, OperationID: p.ID, UserID: p.Binding.UpstreamUserID}
+	details := &WalletApplicationDetails{
+		Input:           walletApplicationReceiptInput{WalletApplicationInput: WalletApplicationInput{RequestID: p.ID}, Simulation: &archivedSimulation},
+		SimulationWrite: &simulationWalletWriteIntent{Request: request},
+		SimulationProof: &simulationWalletWriteProof{SimulationProvenance: archivedSimulation, Request: request},
+	}
+	body, err := json.Marshal(WalletApplicationSnapshot{ParticipantName: p.Name, Unit: "simulated_wallet_usd",
+		State: "unknown", DispatchState: "unknown", Reason: "SIMULATED_WRITE_RESULT_UNKNOWN", Simulation: &archivedSimulation, Details: details})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	err = db.QueryRow(context.Background(), `INSERT INTO wallet_application_requests(actor_id,request_id,request_digest,participant_id,binding_id,attempted_at,snapshot)
+		SELECT id,$1,repeat('a',64),$1,$2,clock_timestamp(),$3 FROM auth_users WHERE role='admin' RETURNING id::text`,
+		p.ID, p.Binding.ID, body).Scan(&id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
 type archivedCostFixture struct {
 	s      *Service
 	db     *pgxpool.Pool

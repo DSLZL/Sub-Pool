@@ -96,7 +96,7 @@ func makeWeeklyIssuanceIntent(ctx context.Context, tx pgx.Tx, actor string, c st
 	out := WalletApplication{ParticipantID: member.ID, AttemptedAt: entry.RecordedAt, Visibility: "administrator", WalletApplicationSnapshot: WalletApplicationSnapshot{
 		ParticipantName: member.Name, State: "pending", DispatchState: "pending", Reason: "NATIVE_WALLET_ADJUST_PENDING",
 		Unit: "native_wallet", UpdatedAt: &entry.RecordedAt,
-		Details: &WalletApplicationDetails{ActorID: actor, Input: input, UpstreamUserID: member.Binding.UpstreamUserID,
+		Details: &WalletApplicationDetails{ActorID: actor, Input: walletApplicationReceiptInput{WalletApplicationInput: input}, UpstreamUserID: member.Binding.UpstreamUserID,
 			EvaluatedBasisHash: entry.basis, Reasons: []string{"NATIVE_WALLET_ADJUST_PENDING"},
 			NativeAdjustment: adjustment},
 	}}

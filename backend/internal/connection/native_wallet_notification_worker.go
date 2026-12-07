@@ -174,7 +174,7 @@ func (s *Service) saveNativeWalletFinancialSample(ctx context.Context, read Wall
 		if !nativeWalletFinancialChanged(kind, previous, &sample, staleAfter) {
 			continue
 		}
-		native := &notifications.NativeFinancialEvidence{PolicyRevision: revision, BindingID: read.BindingID}
+		native := notifications.NativeFinancialEvidence{PolicyRevision: revision, BindingID: read.BindingID}
 		var change string
 		if kind == "balance_low" {
 			native.CycleKey = snapshot.cycleKey()

@@ -54,7 +54,7 @@ func TestWeeklyIssuanceUsesConfirmedCreditAndCarriesExcessOnce(t *testing.T) {
 	baseline, oldTarget := "30", "50"
 	p := Participant{Binding: ParticipantBinding{SourceID: "source", UpstreamUserID: "21"}}
 	request := WalletApplicationSnapshot{Unit: "native_wallet", State: "pending", Details: &WalletApplicationDetails{
-		Input:          WalletApplicationInput{WalletExpected: WalletExpected{SourceID: p.Binding.SourceID}, NativeDelta: "20"},
+		Input:          walletApplicationReceiptInput{WalletApplicationInput: WalletApplicationInput{WalletExpected: WalletExpected{SourceID: p.Binding.SourceID}, NativeDelta: "20"}},
 		UpstreamUserID: p.Binding.UpstreamUserID, NativeAdjustment: &nativeWalletAdjustment{BalanceBefore: &baseline},
 	}}
 	original, _ := json.Marshal(request)

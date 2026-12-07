@@ -303,7 +303,7 @@ func (s *Service) Save(ctx context.Context, token string, input SaveInput) (Save
 	}
 	if changed && c.SourceID != nil {
 		var pending bool
-		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM wallet_application_requests r JOIN participant_bindings b ON b.id=r.binding_id WHERE b.source_id=$1 AND NOT (`+walletApplicationResolvedSQL+`))`, *c.SourceID).Scan(&pending); err != nil {
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM wallet_application_requests r JOIN participant_bindings b ON b.id=r.binding_id WHERE b.source_id=$1 AND `+walletApplicationObligationSQL+`)`, *c.SourceID).Scan(&pending); err != nil {
 			return SaveResult{}, err
 		}
 		if pending {

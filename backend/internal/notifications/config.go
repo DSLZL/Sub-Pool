@@ -3,6 +3,7 @@ package notifications
 import (
 	"context"
 	"crypto/cipher"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -40,6 +41,7 @@ type Service struct {
 	aead          cipher.AEAD
 	allowLoopback bool
 	client        *http.Client
+	smtpRootCAs   *x509.CertPool
 }
 
 func New(pool *pgxpool.Pool, identity *auth.Service, key []byte, allowLoopback bool) (*Service, error) {
@@ -67,6 +69,7 @@ func (s *Service) ForBackground(pool *pgxpool.Pool, identity *auth.Service, fina
 		aead:          s.aead,
 		allowLoopback: s.allowLoopback,
 		client:        s.client,
+		smtpRootCAs:   s.smtpRootCAs,
 	}
 }
 
@@ -280,7 +283,7 @@ func (s *Service) SaveConfiguration(ctx context.Context, token string, in SaveIn
 		return Configuration{}, auth.ErrConflict
 	}
 	if in.ActivateNative != nil && *in.ActivateNative != available.NativeSourceID ||
-		in.FinancialEnabled && !old.FinancialEnabled && !available.Simulation && in.ActivateNative == nil {
+		in.FinancialEnabled && !old.FinancialEnabled && in.ActivateNative == nil {
 		return Configuration{}, auth.ErrConflict
 	}
 	c := storedConfig{Configuration: Configuration{Enabled: in.Enabled, FinancialEnabled: in.FinancialEnabled, Channel: in.Channel, From: in.From, Recipient: in.Recipient, SMTP: in.SMTP, Preferences: in.Preferences, DedupeSeconds: in.DedupeSeconds}, secret: old.secret}

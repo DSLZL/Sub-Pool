@@ -2,6 +2,7 @@ package notifications
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"strings"
@@ -13,6 +14,26 @@ import (
 	"sub-pool/backend/internal/auth"
 )
 
+func insertArchivedFinancial(ctx context.Context, tx pgx.Tx, c Configuration, e FinancialEvidence, reason string) error {
+	evidence, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	subjectType := "participant"
+	participant := &e.SubjectID
+	if e.Kind == "estimate_changed" {
+		subjectType, participant = "account", nil
+	}
+	key := "financial:" + e.Kind + ":" + e.RecordID + ":" + e.PreviousID
+	_, err = tx.Exec(ctx, `INSERT INTO notifications(event_key,kind,subject_type,subject_id,participant_id,source_id,
+		connection_revision,subject_revision,config_revision,channel,from_address,recipient_address,subject,body,event_reason,
+		created_at,state,reason,financial_evidence)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'Legacy simulated evidence','Retained historical notification',
+		$13,clock_timestamp(),'queued','QUEUED',$14::jsonb-'native')`, key, e.Kind, subjectType, e.SubjectID, participant, e.SourceID,
+		e.ConnectionRevision, e.SubjectRevision, c.Revision, c.Channel, c.From, c.Recipient, reason, evidence)
+	return err
+}
+
 func TestFinancialDatabaseRejectsMissingCurrentIdentity(t *testing.T) {
 	s, _ := setup(t)
 	ctx := context.Background()
@@ -23,7 +44,11 @@ func TestFinancialDatabaseRejectsMissingCurrentIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := FinancialEvidence{Kind: "balance_low", SubjectID: id(102), SourceID: id(101), ConnectionRevision: "1", SubjectRevision: "1", RecordID: "1", PreviousID: "0", AccountIDs: []string{id(103)}, AsOf: time.Now().UTC().Truncate(time.Microsecond)}
-	if err = RecordFinancial(ctx, tx, e, "Conditional simulated evidence."); err == nil {
+	if err = RecordFinancial(ctx, tx, e, "Conditional simulated evidence."); !errors.Is(err, auth.ErrInput) {
+		t.Fatal("new financial event accepted without its native basis", err)
+	}
+	c := Configuration{Revision: "1", Channel: "smtp", From: "sender@owned.test", Recipient: "admin@owned.test"}
+	if err = insertArchivedFinancial(ctx, tx, c, e, "SIMULATED_BALANCE_BELOW_TARGET"); err == nil {
 		err = tx.Commit(ctx)
 	}
 	_ = tx.Rollback(ctx)
@@ -70,7 +95,7 @@ func TestFinancialActivationDedupeCurrentEvidenceAndScope(t *testing.T) {
 		t.Fatal("upgrade activated notifications", c)
 	}
 	exec(t, s.pool, `INSERT INTO connection_sources(id,base_url,created_at) VALUES ($1,'https://owned.invalid',clock_timestamp())`, id(101))
-	evidence := FinancialEvidence{Kind: "balance_low", SubjectID: id(102), SourceID: id(101), ConnectionRevision: "2", SubjectRevision: "3", RecordID: "2", PreviousID: "1", AccountIDs: []string{id(103), id(104)}, AsOf: time.Now().UTC().Truncate(time.Microsecond), Native: &NativeFinancialEvidence{BindingID: "1", CycleKey: strings.Repeat("a", 64)}}
+	evidence := FinancialEvidence{Kind: "balance_low", SubjectID: id(102), SourceID: id(101), ConnectionRevision: "2", SubjectRevision: "3", RecordID: "2", PreviousID: "1", AccountIDs: []string{id(103), id(104)}, AsOf: time.Now().UTC().Truncate(time.Microsecond), Native: NativeFinancialEvidence{BindingID: "1", CycleKey: strings.Repeat("a", 64)}}
 	record := func(e FinancialEvidence) {
 		t.Helper()
 		e.Native.PolicyRevision = c.Revision
@@ -103,7 +128,7 @@ func TestFinancialActivationDedupeCurrentEvidenceAndScope(t *testing.T) {
 	record(evidence)
 	duplicate := evidence
 	duplicate.RecordID = "3"
-	duplicate.Native = &NativeFinancialEvidence{BindingID: "1", CycleKey: strings.Repeat("b", 64)}
+	duplicate.Native = NativeFinancialEvidence{BindingID: "1", CycleKey: strings.Repeat("b", 64)}
 	record(duplicate)
 	page, err := s.List(ctx, token, Query{After: "0", Limit: 100})
 	if err != nil || len(page.Notifications) != 2 || page.Notifications[0].State != "queued" || page.Notifications[1].Reason != "DUPLICATE_WINDOW" {
@@ -161,9 +186,14 @@ func TestFinancialKindsKeepFactualSMTPUnknownWithoutReplay(t *testing.T) {
 	in.ActivateNative = &sourceID
 	exec(t, s.pool, `INSERT INTO connection_sources(id,base_url,created_at) VALUES ($1,'https://owned.invalid',clock_timestamp())`, id(101))
 	c = save(t, s, token, in)
-	for i, kind := range []string{"balance_low", "recommendation_changed", "estimate_changed"} {
+	for i, event := range []struct{ kind, legacyReason string }{
+		{"balance_low", "SIMULATED_BALANCE_BELOW_TARGET"},
+		{"recommendation_changed", "SIMULATED_RECOMMENDATION_CHANGED"},
+		{"estimate_changed", "SIMULATED_ESTIMATE_CAPACITY_CHANGED"},
+	} {
+		kind := event.kind
 		sink.mode.Store(int32(i))
-		native := &NativeFinancialEvidence{PolicyRevision: c.Revision}
+		native := NativeFinancialEvidence{PolicyRevision: c.Revision}
 		if kind != "estimate_changed" {
 			native.BindingID = "1"
 		}
@@ -174,7 +204,7 @@ func TestFinancialKindsKeepFactualSMTPUnknownWithoutReplay(t *testing.T) {
 		archived := e
 		archived.SubjectID = id(113 + i)
 		archived.AccountIDs = []string{archived.SubjectID}
-		archived.Native = nil
+		archived.Native = NativeFinancialEvidence{}
 		if kind == "balance_low" {
 			archived.PreviousID = "0"
 		}
@@ -182,7 +212,7 @@ func TestFinancialKindsKeepFactualSMTPUnknownWithoutReplay(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = RecordFinancial(ctx, tx, archived, "Legacy simulated evidence."); err == nil {
+		if err = insertArchivedFinancial(ctx, tx, c, archived, event.legacyReason); err == nil {
 			err = RecordFinancial(ctx, tx, e, "Native financial evidence.")
 		}
 		if err == nil {
@@ -216,8 +246,9 @@ func TestFinancialKindsKeepFactualSMTPUnknownWithoutReplay(t *testing.T) {
 		}
 	}
 	for i, state := range []string{"queued", "dispatching", "queued"} {
-		if page.Notifications[2*i].State != state {
-			t.Fatal("legacy notification state changed", page.Notifications[2*i])
+		row := page.Notifications[2*i]
+		if row.State != state || row.Details == nil || !strings.HasPrefix(row.Details.EventReason, "SIMULATED_") {
+			t.Fatal("legacy notification state or evidence changed", row)
 		}
 	}
 	if process(t, s) || sink.count.Load() != 3 {

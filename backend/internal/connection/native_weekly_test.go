@@ -342,7 +342,7 @@ func TestNativeWeeklyCollectorDurablePaginationAndManagedRefresh(t *testing.T) {
 	}
 	support, err := s.FinancialNotificationSupport(ctx, tx)
 	_ = tx.Rollback(ctx)
-	if err != nil || support.Simulation || support.NativeSourceID != "" {
+	if err != nil || support.NativeSourceID != "" {
 		t.Fatalf("an unverified native source qualified financial notifications: %+v %v", support, err)
 	}
 	frozen := current.Latest

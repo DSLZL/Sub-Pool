@@ -43,15 +43,16 @@ func financialApplicationsCurrent(ctx context.Context, tx pgx.Tx, read *WalletRe
 		return false, nil
 	}
 	var current bool
-	err := tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM wallet_application_requests r WHERE r.participant_id=$1 AND r.binding_id=$2 AND (NOT (`+walletApplicationResolvedSQL+`) OR r.attempted_at>$3 OR EXISTS(SELECT 1 FROM wallet_application_results x WHERE x.application_id=r.id AND x.recorded_at>$3)))`, read.ParticipantID, read.BindingID, *read.ReadAt).Scan(&current)
+	err := tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM wallet_application_requests r
+		WHERE r.participant_id=$1 AND r.binding_id=$2 AND NOT (`+retiredWalletSimulationSQL+`)
+		AND (NOT (`+walletApplicationResolvedSQL+`) OR r.attempted_at>$3
+			OR EXISTS(SELECT 1 FROM wallet_application_results x WHERE x.application_id=r.id AND x.recorded_at>$3)))`,
+		read.ParticipantID, read.BindingID, *read.ReadAt).Scan(&current)
 	return current, err
 }
 
 // ValidateFinancialNotification uses current local heads and frozen independent proofs; it never reads or writes an upstream.
 func (s *Service) ValidateFinancialNotification(ctx context.Context, tx pgx.Tx, e notifications.FinancialEvidence) (bool, error) {
-	if e.Native == nil {
-		return false, nil
-	}
 	if e.Kind == "estimate_changed" {
 		return s.validateNativeEstimateNotification(ctx, tx, e)
 	}

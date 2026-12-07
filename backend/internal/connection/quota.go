@@ -26,6 +26,15 @@ type QuotaSnapshot struct {
 	Windows            []QuotaWindow         `json:"windows"`
 }
 
+func quotaUsed(snapshot QuotaSnapshot, kind string) *string {
+	for _, w := range snapshot.Windows {
+		if w.Kind == kind {
+			return w.UsedPercent
+		}
+	}
+	return nil
+}
+
 // PostgreSQL receipt precision must not move an already received source time into the future.
 func ceilMicrosecond(at time.Time) time.Time {
 	rounded := at.Truncate(time.Microsecond)

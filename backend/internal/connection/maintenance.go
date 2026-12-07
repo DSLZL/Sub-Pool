@@ -127,7 +127,7 @@ func buildMaintenance(ctx context.Context, tx pgx.Tx, in MaintenanceInput, polic
 	var remotePending bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pricing_changes WHERE state IN ('applying','reverting','needs_review'))
 	 OR EXISTS(SELECT 1 FROM dispatch_pauses WHERE state IN ('pausing','restoring','needs_review'))
-	 OR EXISTS(SELECT 1 FROM wallet_application_requests r WHERE NOT (`+walletApplicationResolvedSQL+`))`).Scan(&remotePending); err != nil {
+	 OR EXISTS(SELECT 1 FROM wallet_application_requests r WHERE `+walletApplicationObligationSQL+`)`).Scan(&remotePending); err != nil {
 		return out, err
 	}
 	from, _ := maintenanceTime(in.From)

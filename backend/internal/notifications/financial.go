@@ -20,7 +20,6 @@ type FinancialSource interface {
 }
 
 type FinancialSupport struct {
-	Simulation     bool
 	NativeSourceID string
 }
 
@@ -31,16 +30,16 @@ type NativeFinancialEvidence struct {
 }
 
 type FinancialEvidence struct {
-	Kind               string                   `json:"kind"`
-	SubjectID          string                   `json:"subject_id"`
-	SourceID           string                   `json:"source_id"`
-	ConnectionRevision string                   `json:"connection_revision"`
-	SubjectRevision    string                   `json:"subject_revision"`
-	RecordID           string                   `json:"record_id"`
-	PreviousID         string                   `json:"previous_id"`
-	AccountIDs         []string                 `json:"account_ids"`
-	AsOf               time.Time                `json:"as_of"`
-	Native             *NativeFinancialEvidence `json:"native,omitempty"`
+	Kind               string                  `json:"kind"`
+	SubjectID          string                  `json:"subject_id"`
+	SourceID           string                  `json:"source_id"`
+	ConnectionRevision string                  `json:"connection_revision"`
+	SubjectRevision    string                  `json:"subject_revision"`
+	RecordID           string                  `json:"record_id"`
+	PreviousID         string                  `json:"previous_id"`
+	AccountIDs         []string                `json:"account_ids"`
+	AsOf               time.Time               `json:"as_of"`
+	Native             NativeFinancialEvidence `json:"native"`
 }
 
 func financialKind(kind string) bool {
@@ -86,14 +85,11 @@ func (s *Service) projectFinancialCapabilities(c *storedConfig, support Financia
 	for i := range c.Capabilities {
 		capability := &c.Capabilities[i]
 		if financialKind(capability.Kind) {
-			capability.Available = support.Simulation || c.NativeSourceID != nil
-			if support.Simulation {
-				capability.Reason = "SIMULATED_COMPLETE_BASIS_ONLY"
-			} else if c.NativeSourceID != nil {
+			capability.Available = c.NativeSourceID != nil
+			if capability.Available {
 				capability.Reason = "NATIVE_CONFIRMED_BASIS_ONLY"
 			}
-			activated := support.Simulation && c.FinancialEnabled || c.NativeFinancialEnabled
-			capability.Effective = activated && c.Enabled && ready(*c) && financialPreference(*c, capability.Kind)
+			capability.Effective = c.NativeFinancialEnabled && c.Enabled && ready(*c) && financialPreference(*c, capability.Kind)
 		}
 		if c.SecretSet && !c.SecretStorageAvailable {
 			capability.Effective = false
@@ -102,9 +98,6 @@ func (s *Service) projectFinancialCapabilities(c *storedConfig, support Financia
 }
 
 func financialEventKey(e FinancialEvidence) (string, bool) {
-	if e.Native == nil {
-		return "financial:" + e.Kind + ":" + e.RecordID + ":" + e.PreviousID, (e.PreviousID == "0") == (e.Kind == "balance_low")
-	}
 	n := e.Native
 	if !validRevision(n.PolicyRevision) || !validRevision(e.PreviousID) || e.PreviousID == e.RecordID {
 		return "", false
@@ -147,8 +140,7 @@ func RecordFinancial(ctx context.Context, tx pgx.Tx, evidence FinancialEvidence,
 		return err
 	}
 	c, err := readConfig(ctx, tx, configShareLock)
-	if err != nil || !c.FinancialEnabled || evidence.Native != nil &&
-		(!nativeFinancialEnabled(c, evidence.SourceID) || c.Revision != evidence.Native.PolicyRevision) {
+	if err != nil || !nativeFinancialEnabled(c, evidence.SourceID) || c.Revision != evidence.Native.PolicyRevision {
 		return err
 	}
 	var exists bool
@@ -159,12 +151,8 @@ func RecordFinancial(ctx context.Context, tx pgx.Tx, evidence FinancialEvidence,
 	if evidence.Kind == "estimate_changed" {
 		n.SubjectType, n.ParticipantID = "account", nil
 	}
-	subjects := map[string]string{"balance_low": "Sub-Pool simulated balance below advice", "recommendation_changed": "Sub-Pool simulated wallet advice changed", "estimate_changed": "Sub-Pool simulated estimate capacity changed"}
-	reasons := map[string]string{"balance_low": "SIMULATED_BALANCE_BELOW_TARGET", "recommendation_changed": "SIMULATED_RECOMMENDATION_CHANGED", "estimate_changed": "SIMULATED_ESTIMATE_CAPACITY_CHANGED"}
-	if evidence.Native != nil {
-		subjects = map[string]string{"balance_low": "Sub-Pool wallet balance below 20%", "recommendation_changed": "Sub-Pool weekly wallet advice changed", "estimate_changed": "Sub-Pool seven-day capacity changed"}
-		reasons = map[string]string{"balance_low": "NATIVE_BALANCE_BELOW_ISSUANCE", "recommendation_changed": "NATIVE_RECOMMENDATION_CHANGED", "estimate_changed": "NATIVE_ESTIMATE_CAPACITY_CHANGED"}
-	}
+	subjects := map[string]string{"balance_low": "Sub-Pool wallet balance below 20%", "recommendation_changed": "Sub-Pool weekly wallet advice changed", "estimate_changed": "Sub-Pool seven-day capacity changed"}
+	reasons := map[string]string{"balance_low": "NATIVE_BALANCE_BELOW_ISSUANCE", "recommendation_changed": "NATIVE_RECOMMENDATION_CHANGED", "estimate_changed": "NATIVE_ESTIMATE_CAPACITY_CHANGED"}
 	n.details = Details{EventKey: key, Subject: subjects[evidence.Kind], Body: body, EventReason: reasons[evidence.Kind]}
 	switch {
 	case !c.Enabled:

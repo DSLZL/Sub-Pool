@@ -41,16 +41,18 @@ func TestRetiredTemporaryRoundsPreserveReadOnlyHistory(t *testing.T) {
 		exec(t, db, `INSERT INTO temporary_rounds(id,actor_id,actor_revision,request_id,request_digest,started_at,deadline,snapshot)
 		 VALUES($1,$2,$3,$1,$4,$5,$6,$7)`, round, actor, revision, strings.Repeat("a", 64), start, start.Add(2*time.Hour), frozen)
 	}
-	for _, amount := range []string{"-0.00000002", "-0.00000001"} {
+	for _, change := range []struct{ before, after, delta string }{
+		{"0", "-0.00000002", "-0.00000002"}, {"-0.00000002", "-0.00000001", "0.00000001"},
+	} {
 		receipt := TemporaryRightsReceipt{TemporaryRightsChange: TemporaryRightsChange{
-			RoundID: id(40), AccountID: account.ID, ParticipantID: id(90), BindingID: "1", Period: period, After: amount,
-		}, RecordedAt: at}
+			RoundID: id(40), AccountID: account.ID, ParticipantID: id(90), BindingID: "1", Period: period, After: change.after,
+		}, Before: change.before, Delta: change.delta, RecordedAt: at}
 		raw, err := json.Marshal(receipt)
 		if err != nil {
 			t.Fatal(err)
 		}
 		exec(t, db, `INSERT INTO temporary_events(round_id, account_id, kind, request_key, recorded_at, snapshot)
-		 VALUES($1,$2,'rights',$3,$4,$5)`, id(40), account.ID, amount, at, raw)
+		 VALUES($1,$2,'rights',$3,$4,$5)`, id(40), account.ID, change.after, at, raw)
 	}
 	originalCalls := calls.Load()
 	after := ""
@@ -105,5 +107,48 @@ func TestRetiredTemporaryRoundsPreserveReadOnlyHistory(t *testing.T) {
 	latest, err := s.GetTemporaryRound(ctx, token, id(40))
 	if err != nil || !reflect.DeepEqual(before, latest) || calls.Load() != originalCalls {
 		t.Fatal("legacy data changed or reached upstream", latest, err)
+	}
+
+	// A saved exit takes precedence. An observed period change counts only with the round's provenance.
+	savedExit, deadline, changedAt := at.Add(5*time.Minute), at.Add(10*time.Minute), at.Add(15*time.Minute)
+	exec(t, db, `INSERT INTO temporary_exits(round_id,exited_at,reason,actor_id,recorded_at)
+		VALUES($1,$2,'terminated',$3,$2)`, id(41), savedExit, actor)
+	exec(t, db, `UPDATE temporary_rounds SET deadline=$2 WHERE id=$1`, id(42), deadline)
+	observation := collectObservation(t, s, db, token, config, account)
+	snapshot := observation.Snapshot
+	wrong := archivedSimulation
+	wrong.Epoch = id(99)
+	reset, duration, used := changedAt.Add(30*time.Minute), "3600", "15"
+	snapshot.SourceAt, snapshot.SourceMode, snapshot.Simulation = &changedAt, "active", &wrong
+	snapshot.Windows = []QuotaWindow{{Kind: "short", DurationSeconds: &duration, ResetAt: &reset, UsedPercent: &used}}
+	storeObservation := func() {
+		t.Helper()
+		raw, err := json.Marshal(snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec(t, db, `UPDATE quota_observations SET snapshot=$2 WHERE id=$1`, observation.ID, raw)
+	}
+	storeObservation()
+	if detail, err := s.GetTemporaryRound(ctx, token, id(40)); err != nil || detail.Round.Exit != nil {
+		t.Fatal("another simulator epoch changed this round", detail, err)
+	}
+	snapshot.Simulation = &archivedSimulation
+	storeObservation()
+	page, err := s.ListTemporaryHistory(ctx, token, "", 3)
+	if err != nil || len(page.Rounds) != 3 || page.NextAfter != nil {
+		t.Fatal("could not read historical exit modes", page, err)
+	}
+	for i, want := range []struct {
+		reason string
+		at     time.Time
+	}{{"deadline", deadline}, {"terminated", savedExit}, {"period_changed", changedAt}} {
+		row := page.Rounds[i]
+		if row.ID != id(byte(42-i)) || row.Exit == nil || row.Exit.Reason != want.reason || !row.Exit.ExitedAt.Equal(want.at) {
+			t.Fatal("wrong effective exit", row, want)
+		}
+	}
+	if saved, err := s.Save(ctx, token, SaveInput{Revision: config.Revision, BaseURL: config.BaseURL, CredentialAction: "keep"}); err != nil || saved.SourceChanged {
+		t.Fatal("verified early cycle change still held connection save", saved, err)
 	}
 }

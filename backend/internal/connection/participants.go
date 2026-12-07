@@ -406,9 +406,6 @@ func lockParticipantHistory(ctx context.Context, tx pgx.Tx, id string) error {
 
 func (s *Service) participantUpdateBasis(ctx context.Context, tx pgx.Tx, input ParticipantUpdate) (storedConfig, Participant, bool, error) {
 	creating := input.ID == ""
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, temporaryLock); err != nil {
-		return storedConfig{}, Participant{}, false, err
-	}
 	c, err := s.config(ctx, tx, false)
 	if err != nil {
 		return c, Participant{}, false, err

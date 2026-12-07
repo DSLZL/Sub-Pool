@@ -66,6 +66,7 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 	}
 	c := saved.Configuration
 	p := createParticipant(t, s, token, c, 21, "Native test user")
+	archived := seedArchivedWalletApplication(t, db, p)
 	read, err := s.RefreshWallet(ctx, token, walletExpected(p, c, "0"))
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +125,7 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 	// Seed a pre-upgrade uncertain request with its original idempotency digest.
 	legacy := out
 	details := *out.Details
-	details.Input = legacyInput
+	details.Input.WalletApplicationInput = legacyInput
 	legacyBefore := "0.250000001"
 	details.NativeAdjustment = &nativeWalletAdjustment{BalanceBefore: &legacyBefore}
 	legacy.Details = &details
@@ -160,6 +161,13 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 	mu.Unlock()
 	if count != 1 {
 		t.Fatal("native adjustment was dispatched more than once", count)
+	}
+	if receipt, err := s.ReconcileWalletApplication(ctx, token, archived); err != nil || receipt.State != "unknown" || receipt.Unit != "simulated_wallet_usd" {
+		t.Fatal("native adjustment changed the archived simulation", receipt, err)
+	}
+	var archivedResults int
+	if err = db.QueryRow(ctx, `SELECT count(*) FROM wallet_application_results WHERE application_id=$1`, archived).Scan(&archivedResults); err != nil || archivedResults != 0 {
+		t.Fatal("historical reconciliation wrote a new result", archivedResults, err)
 	}
 
 	tx, err := db.Begin(ctx)

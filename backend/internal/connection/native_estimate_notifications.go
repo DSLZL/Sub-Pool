@@ -67,7 +67,7 @@ func (s *Service) recordNativeEstimateNotification(ctx context.Context, tx pgx.T
 	return notifications.RecordFinancial(ctx, tx, notifications.FinancialEvidence{
 		Kind: "estimate_changed", SubjectID: r.AccountID, SourceID: source, ConnectionRevision: r.ConnectionRevision,
 		SubjectRevision: r.AccountRevision, RecordID: current.ID, PreviousID: previous.ID, AccountIDs: []string{r.AccountID}, AsOf: r.GeneratedAt,
-		Native: &notifications.NativeFinancialEvidence{PolicyRevision: revision},
+		Native: notifications.NativeFinancialEvidence{PolicyRevision: revision},
 	}, body)
 }
 

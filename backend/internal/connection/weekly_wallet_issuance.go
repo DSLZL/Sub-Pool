@@ -341,16 +341,6 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 		}
 		defer unlockWalletSession(conn, lock)
 	}
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_lock_shared($1)`, temporaryLock); err != nil {
-		return nil, err
-	}
-	defer func() {
-		cleanup, done := context.WithTimeout(context.Background(), 2*time.Second)
-		defer done()
-		if _, err := conn.Exec(cleanup, `SELECT pg_advisory_unlock_shared($1)`, temporaryLock); err != nil {
-			_ = conn.Conn().Close(cleanup)
-		}
-	}()
 	if err = tx.Commit(ctx); err != nil {
 		return nil, err
 	}

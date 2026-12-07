@@ -13,8 +13,6 @@ import (
 	"math/big"
 	"net"
 	"net/textproto"
-	"os"
-	osexec "os/exec"
 	"reflect"
 	"strconv"
 	"strings"
@@ -165,36 +163,11 @@ func smtpTLSSink(t *testing.T, mode string, certificate tls.Certificate) (int, <
 }
 
 func TestSMTPVerifiedTLS(t *testing.T) {
-	if os.Getenv("SUB_POOL_TEST_DATABASE_URL") == "" {
-		t.Skip("PostgreSQL integration requires SUB_POOL_TEST_DATABASE_URL")
-	}
-	if os.Getenv("SUB_POOL_SMTP_TLS_TEST_CHILD") != "1" {
-		// Fallback roots are process-global; isolate them instead of changing application or OS trust.
-		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-		defer cancel()
-		command := osexec.CommandContext(ctx, os.Args[0], "-test.run=^TestSMTPVerifiedTLS$", "-test.v")
-		command.Env = append(os.Environ(), "SUB_POOL_SMTP_TLS_TEST_CHILD=1")
-		output, err := command.CombinedOutput()
-		if err != nil {
-			t.Fatalf("TLS subprocess failed: %v\n%s", err, output)
-		}
-		for _, mode := range []string{"tls", "starttls"} {
-			for _, variant := range []string{"valid", "wrong_host", "unknown_ca", "expired"} {
-				if !bytes.Contains(output, []byte("--- PASS: TestSMTPVerifiedTLS/"+mode+"/"+variant+" ")) {
-					t.Fatalf("TLS subprocess did not verify %s/%s\n%s", mode, variant, output)
-				}
-			}
-		}
-		t.Log("8 verified TLS/authentication/receipt cases passed in the isolated subprocess")
-		return
-	}
 	ca, key := smtpTestCA(t)
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
-	t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",x509usefallbackroots=1")
-	x509.SetFallbackRoots(roots)
 	for _, mode := range []string{"tls", "starttls"} {
-		for _, variant := range []string{"valid", "wrong_host", "unknown_ca", "expired"} {
+		for _, variant := range []string{"valid", "wrong_host", "unknown_ca", "expired", "system_roots"} {
 			t.Run(mode+"/"+variant, func(t *testing.T) {
 				issuer, signer := ca, key
 				if variant == "unknown_ca" {
@@ -205,6 +178,9 @@ func TestSMTPVerifiedTLS(t *testing.T) {
 				s, err := New(base.pool, base.auth, bytes.Repeat([]byte{31}, 32), false)
 				if err != nil {
 					t.Fatal(err)
+				}
+				if variant != "system_roots" {
+					s.smtpRootCAs = roots
 				}
 				in := input(config(t, s, token))
 				in.Enabled, in.From, in.Recipient = true, "sender@owned.test", "admin@owned.test"

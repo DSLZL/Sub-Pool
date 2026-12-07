@@ -31,7 +31,7 @@ func newMailClient() *http.Client {
 }
 func (s *Service) send(ctx context.Context, c storedConfig, secret string, n storedNotification) delivery {
 	if c.Channel == "smtp" {
-		return sendSMTP(ctx, c, secret, n)
+		return s.sendSMTP(ctx, c, secret, n)
 	}
 	body, e := json.Marshal(struct {
 		From    string   `json:"from"`
@@ -80,7 +80,7 @@ func smtpError(e error, ambiguous bool) delivery {
 	}
 	return delivery{state: "failed", reason: "TRANSPORT_UNAVAILABLE"}
 }
-func sendSMTP(ctx context.Context, c storedConfig, secret string, n storedNotification) delivery {
+func (s *Service) sendSMTP(ctx context.Context, c storedConfig, secret string, n storedNotification) delivery {
 	address := net.JoinHostPort(c.SMTP.Host, strconv.Itoa(c.SMTP.Port))
 	conn, e := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", address)
 	if e != nil {
@@ -97,7 +97,7 @@ func sendSMTP(ctx context.Context, c storedConfig, secret string, n storedNotifi
 	raw := conn
 	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
 	defer stop()
-	config := &tls.Config{ServerName: c.SMTP.Host, MinVersion: tls.VersionTLS12}
+	config := &tls.Config{ServerName: c.SMTP.Host, MinVersion: tls.VersionTLS12, RootCAs: s.smtpRootCAs}
 	if c.SMTP.TLS == "tls" {
 		secured := tls.Client(conn, config)
 		if e = secured.HandshakeContext(ctx); e != nil {
