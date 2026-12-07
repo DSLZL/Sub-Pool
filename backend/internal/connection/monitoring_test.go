@@ -216,6 +216,10 @@ func TestMonitoringDurablePartialResultsAndCurrentAccountScope(t *testing.T) {
 	if duplicate.Counts.Conflict != "1" {
 		t.Fatal("overlapping run dispatched twice")
 	}
+	open, err := s.GetAccountObservation(ctx, token, a.ID)
+	if err != nil || open.LatestAttempt == nil || open.LatestAttempt.RunID != r.ID || open.LatestAttempt.State != "queued" || open.Snapshot != nil {
+		t.Fatal("newer conflict displaced the active job", open, err)
+	}
 	processQueued(t, s)
 	v, err := s.GetCollectionRun(ctx, token, r.ID, "0", 1)
 	if err != nil || v.Run.State != "completed" || v.Run.Counts.Succeeded != "1" || v.Run.Counts.Failed != "1" || v.Run.Counts.Skipped != "2" || v.NextAfter == nil {
@@ -239,7 +243,7 @@ func TestMonitoringDurablePartialResultsAndCurrentAccountScope(t *testing.T) {
 			t.Fatal("private data escaped")
 		}
 	}
-	member, err := s.auth.CreateUser(ctx, token, auth.UserCreate{Username: "monitor-reader", Password: "ReaderPassword123", Enabled: true, Grants: auth.Grants{Features: []string{"accounts"}, AccountIDs: []string{a.ID}, ParticipantIDs: []string{}}})
+	member, err := s.auth.CreateUser(ctx, token, auth.UserCreate{Username: "monitor-reader", Password: "ReaderPassword123", Enabled: true, Grants: auth.Grants{Features: []string{"overview", "accounts"}, AccountIDs: []string{a.ID}, ParticipantIDs: []string{}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,6 +257,16 @@ func TestMonitoringDurablePartialResultsAndCurrentAccountScope(t *testing.T) {
 	}
 	if _, err = s.GetAccountObservation(ctx, memberToken, b.ID); !errors.Is(err, auth.ErrNotFound) {
 		t.Fatal("hidden account exposed")
+	}
+	overview, err := s.GetOverview(ctx, memberToken, "")
+	if err != nil || len(overview.Accounts) != 1 || overview.Accounts[0].Account.ID != a.ID {
+		t.Fatal("overview history escaped the account grant", overview.Accounts, err)
+	}
+	summary := overview.Accounts[0].Observation
+	if summary.LatestAttempt == nil || view.LatestAttempt == nil || summary.LatestAttempt.ID != view.LatestAttempt.ID ||
+		summary.Snapshot == nil || summary.Snapshot.SourceID != view.Snapshot.SourceID ||
+		summary.Snapshot.ConnectionRevision != view.Snapshot.ConnectionRevision || !summary.Snapshot.ReceivedAt.Equal(view.Snapshot.ReceivedAt) {
+		t.Fatal("overview and single account histories disagreed", summary, view)
 	}
 	if _, err = s.GetCollectionRun(ctx, memberToken, r.ID, "0", 100); !errors.Is(err, auth.ErrForbidden) {
 		t.Fatal("member received global run results")
@@ -380,6 +394,17 @@ func TestMonitoringCooldownFailureRetentionAndRawSourceFreshness(t *testing.T) {
 	processQueued(t, s)
 	if again.Counts.Skipped != "1" || f.calls.Load() != before {
 		t.Fatal("manual dispatch bypassed cooldown")
+	}
+	exec(t, pool, `UPDATE collection_jobs SET retry_after=NULL WHERE run_id=$1`, again.ID)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := readCollectionHistory(ctx, tx, a.ID)
+	_ = tx.Rollback(ctx)
+	if err != nil || history.Job == nil || history.Job.RunID != again.ID ||
+		history.Cooldown == nil || !history.Cooldown.Equal(*v.Jobs[0].RetryAfter) {
+		t.Fatal("newer attempt erased the older cooldown", history, err)
 	}
 	failed, _ := s.GetAccountObservation(ctx, token, a.ID)
 	if failed.Snapshot == nil || !failed.Snapshot.ReceivedAt.Equal(first.Snapshot.ReceivedAt) {

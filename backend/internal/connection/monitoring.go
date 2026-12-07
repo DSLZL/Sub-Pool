@@ -120,7 +120,11 @@ type CollectionJob struct {
 	Read               *Check     `json:"read"`
 }
 
-const jobColumns = `id::text,run_id::text,account_id,source_id,connection_revision::text,account_revision::text,policy_revision::text,source_mode,state,reason,queued_at,started_at,finished_at,retry_after,read_check`
+const jobColumns = `id::text,run_id::text,account_id,source_id,connection_revision::text,account_revision::text,policy_revision::text,source_mode,state,reason,queued_at,started_at,finished_at,retry_after,read_check AS "read"`
+
+func (j *CollectionJob) normalizeTimes() {
+	j.QueuedAt, j.StartedAt, j.FinishedAt, j.RetryAfter = j.QueuedAt.UTC(), timeutil.UTC(j.StartedAt), timeutil.UTC(j.FinishedAt), timeutil.UTC(j.RetryAfter)
+}
 
 func scanJob(row pgx.Row) (CollectionJob, error) {
 	var j CollectionJob
@@ -129,7 +133,7 @@ func scanJob(row pgx.Row) (CollectionJob, error) {
 	if err == nil && body != nil {
 		err = json.Unmarshal(body, &j.Read)
 	}
-	j.QueuedAt, j.StartedAt, j.FinishedAt, j.RetryAfter = j.QueuedAt.UTC(), timeutil.UTC(j.StartedAt), timeutil.UTC(j.FinishedAt), timeutil.UTC(j.RetryAfter)
+	j.normalizeTimes()
 	return j, err
 }
 
@@ -269,27 +273,63 @@ type collectionHistory struct {
 	Cooldown *time.Time
 }
 
-func readCollectionHistory(ctx context.Context, tx pgx.Tx, account string) (collectionHistory, error) {
-	var h collectionHistory
-	j, err := scanJob(tx.QueryRow(ctx, `SELECT `+jobColumns+` FROM collection_jobs WHERE account_id=$1 ORDER BY (state IN ('queued','running')) DESC,collection_jobs.id DESC LIMIT 1`, account))
-	if err == nil {
-		h.Job = &j
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return h, err
+const collectionHistoriesSQL = `SELECT account.id, row_to_json(job),
+	(SELECT snapshot FROM quota_observations WHERE account_id=account.id ORDER BY id DESC LIMIT 1),
+	(SELECT max(retry_after) FROM collection_jobs WHERE account_id=account.id)
+	FROM unnest($1::text[]) AS account(id)
+	LEFT JOIN LATERAL (
+		SELECT ` + jobColumns + ` FROM collection_jobs
+		WHERE account_id=account.id
+		ORDER BY (state IN ('queued','running')) DESC,collection_jobs.id DESC LIMIT 1
+	) job ON true`
+
+func collectionAccountIDs(accounts []storedAccount) []string {
+	ids := make([]string, len(accounts))
+	for i, account := range accounts {
+		ids[i] = account.ID
 	}
-	var body []byte
-	err = tx.QueryRow(ctx, `SELECT snapshot FROM quota_observations WHERE account_id=$1 ORDER BY id DESC LIMIT 1`, account).Scan(&body)
-	if err == nil {
-		err = json.Unmarshal(body, &h.Snapshot)
-	} else if errors.Is(err, pgx.ErrNoRows) {
-		err = nil
+	return ids
+}
+
+func readCollectionHistories(ctx context.Context, tx pgx.Tx, accounts []string) (map[string]collectionHistory, error) {
+	histories := make(map[string]collectionHistory, len(accounts))
+	if len(accounts) == 0 {
+		return histories, nil
 	}
+	rows, err := tx.Query(ctx, collectionHistoriesSQL, accounts)
 	if err != nil {
-		return h, err
+		return nil, err
 	}
-	err = tx.QueryRow(ctx, `SELECT max(retry_after) FROM collection_jobs WHERE account_id=$1`, account).Scan(&h.Cooldown)
-	h.Cooldown = timeutil.UTC(h.Cooldown)
-	return h, err
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var job, snapshot []byte
+		var item collectionHistory
+		if err = rows.Scan(&id, &job, &snapshot, &item.Cooldown); err != nil {
+			return nil, err
+		}
+		if job != nil {
+			if err = json.Unmarshal(job, &item.Job); err != nil {
+				return nil, err
+			}
+			if item.Job != nil {
+				item.Job.normalizeTimes()
+			}
+		}
+		if snapshot != nil {
+			if err = json.Unmarshal(snapshot, &item.Snapshot); err != nil {
+				return nil, err
+			}
+		}
+		item.Cooldown = timeutil.UTC(item.Cooldown)
+		histories[id] = item
+	}
+	return histories, rows.Err()
+}
+
+func readCollectionHistory(ctx context.Context, tx pgx.Tx, account string) (collectionHistory, error) {
+	histories, err := readCollectionHistories(ctx, tx, []string{account})
+	return histories[account], err
 }
 
 func (s *Service) nextCollection(now time.Time, policy MonitoringConfig, a storedAccount, c storedConfig, h collectionHistory) *time.Time {
@@ -466,12 +506,12 @@ func (s *Service) readMonitoringStatus(ctx context.Context, tx pgx.Tx, policy Mo
 			return MonitoringStatus{}, err
 		}
 		now := time.Now().UTC()
+		history, err := readCollectionHistories(ctx, tx, collectionAccountIDs(accounts))
+		if err != nil {
+			return MonitoringStatus{}, err
+		}
 		for _, a := range accounts {
-			h, err := readCollectionHistory(ctx, tx, a.ID)
-			if err != nil {
-				return MonitoringStatus{}, err
-			}
-			next := s.nextCollection(now, policy, a, c, h)
+			next := s.nextCollection(now, policy, a, c, history[a.ID])
 			if next != nil && (result.NextScheduledAt == nil || next.Before(*result.NextScheduledAt)) {
 				result.NextScheduledAt = next
 			}

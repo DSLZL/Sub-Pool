@@ -40,11 +40,12 @@ func (s *Service) queueRun(ctx context.Context, tx pgx.Tx, reason string, actor 
 	if err != nil {
 		return CollectionRun{}, err
 	}
+	history, err := readCollectionHistories(ctx, tx, collectionAccountIDs(accounts))
+	if err != nil {
+		return CollectionRun{}, err
+	}
 	for _, a := range accounts {
-		h, err := readCollectionHistory(ctx, tx, a.ID)
-		if err != nil {
-			return CollectionRun{}, err
-		}
+		h := history[a.ID]
 		state, why := "queued", "QUEUED"
 		var retryAfter *time.Time
 		switch {

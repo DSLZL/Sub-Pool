@@ -169,56 +169,9 @@ func (s *Service) readOverviewAccounts(ctx context.Context, tx pgx.Tx, access au
 	if err != nil || len(accounts) > 10000 {
 		return nil, auth.ErrConflict
 	}
-	ids := make([]string, len(accounts))
-	for i, account := range accounts {
-		ids[i] = account.ID
-	}
-	history := make(map[string]collectionHistory, len(accounts))
-	if len(ids) > 0 {
-		jobs, err := tx.Query(ctx, `SELECT DISTINCT ON (account_id) `+jobColumns+`
-			FROM collection_jobs WHERE account_id=ANY($1::text[])
-			ORDER BY account_id,(state IN ('queued','running')) DESC,collection_jobs.id DESC`, ids)
-		if err != nil {
-			return nil, err
-		}
-		latest, err := pgx.CollectRows(jobs, func(row pgx.CollectableRow) (CollectionJob, error) { return scanJob(row) })
-		if err != nil {
-			return nil, err
-		}
-		for i := range latest {
-			job := &latest[i]
-			history[job.AccountID] = collectionHistory{Job: job}
-		}
-		observations, err := tx.Query(ctx, `SELECT account.id,
-			(SELECT snapshot FROM quota_observations WHERE account_id=account.id ORDER BY id DESC LIMIT 1),
-			(SELECT max(retry_after) FROM collection_jobs WHERE account_id=account.id)
-			FROM unnest($1::text[]) AS account(id)`, ids)
-		if err != nil {
-			return nil, err
-		}
-		for observations.Next() {
-			var id string
-			var body []byte
-			var cooldown *time.Time
-			if err = observations.Scan(&id, &body, &cooldown); err != nil {
-				break
-			}
-			item := history[id]
-			item.Cooldown = timeutil.UTC(cooldown)
-			if body != nil {
-				if err = json.Unmarshal(body, &item.Snapshot); err != nil {
-					break
-				}
-			}
-			history[id] = item
-		}
-		observations.Close()
-		if err != nil {
-			return nil, err
-		}
-		if err := observations.Err(); err != nil {
-			return nil, err
-		}
+	history, err := readCollectionHistories(ctx, tx, collectionAccountIDs(accounts))
+	if err != nil {
+		return nil, err
 	}
 	out := make([]OverviewAccount, 0, len(accounts))
 	for _, account := range accounts {

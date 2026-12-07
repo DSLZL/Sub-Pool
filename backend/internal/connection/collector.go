@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -293,15 +294,15 @@ func (s *Service) scheduleCollections(ctx context.Context, conn *pgxpool.Conn) e
 	}
 	due := []storedAccount{}
 	now := s.monitoringNow()
+	accounts = slices.DeleteFunc(accounts, func(a storedAccount) bool {
+		return !a.Monitoring || !a.SourceCurrent || a.SourceMode != "passive" || a.IdentityState != "verified"
+	})
+	history, err := readCollectionHistories(ctx, tx, collectionAccountIDs(accounts))
+	if err != nil {
+		return err
+	}
 	for _, a := range accounts {
-		if !a.Monitoring || !a.SourceCurrent || a.SourceMode != "passive" || a.IdentityState != "verified" {
-			continue
-		}
-		h, err := readCollectionHistory(ctx, tx, a.ID)
-		if err != nil {
-			return err
-		}
-		next := s.nextCollection(now, policy, a, c, h)
+		next := s.nextCollection(now, policy, a, c, history[a.ID])
 		if next != nil && !next.After(now) {
 			due = append(due, a)
 		}
