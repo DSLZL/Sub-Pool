@@ -27,10 +27,10 @@ func TestPoolChangesRejectUnresolvedRequestsForOldAndNewMembers(t *testing.T) {
 			}
 			exec(t, db, `INSERT INTO wallet_application_requests(actor_id,request_id,request_digest,participant_id,binding_id,attempted_at,snapshot)
 				SELECT id,'AAAAAAAAAAAAAAAAAAAAAA',$3,$1,$2,now(),'{}'::jsonb FROM auth_users WHERE role='admin'`, member.ID, member.Binding.ID, strings.Repeat("a", 64))
-			counts := func() [4]int {
-				var v [4]int
-				if err := db.QueryRow(ctx, `SELECT (SELECT count(*) FROM pool_contracts),(SELECT count(*) FROM pool_events),
-					(SELECT count(*) FROM management_events),(SELECT count(*) FROM participant_bindings)`).Scan(&v[0], &v[1], &v[2], &v[3]); err != nil {
+			counts := func() [3]int {
+				var v [3]int
+				if err := db.QueryRow(ctx, `SELECT (SELECT count(*) FROM pool_contracts),
+					(SELECT count(*) FROM management_events),(SELECT count(*) FROM participant_bindings)`).Scan(&v[0], &v[1], &v[2]); err != nil {
 					t.Fatal(err)
 				}
 				return v

@@ -13,10 +13,12 @@ import (
 )
 
 const (
-	streamFormat = "sub-pool-pg-v2"
-	streamHeader = "SUB-POOL-PG-BACKUP/2\n"
-	fullScope    = "full"
-	lightScope   = "light"
+	streamFormat   = "sub-pool-pg-v3"
+	streamHeader   = "SUB-POOL-PG-BACKUP/3\n"
+	streamV2Format = "sub-pool-pg-v2"
+	streamV2Header = "SUB-POOL-PG-BACKUP/2\n"
+	fullScope      = "full"
+	lightScope     = "light"
 
 	frameSize        = 1 << 20
 	framePrefixSize  = 1 + 8 + 4
@@ -44,7 +46,11 @@ func newFrames(key, header []byte) (frames, error) {
 	if len(key) != 32 {
 		return frames{}, ErrKey
 	}
-	derived, err := hkdf.Key(sha256.New, key, header[len(streamHeader)+1:], "sub-pool:archive:v2", 32)
+	info := "sub-pool:archive:v3"
+	if bytes.HasPrefix(header, []byte(streamV2Header)) {
+		info = "sub-pool:archive:v2"
+	}
+	derived, err := hkdf.Key(sha256.New, key, header[len(streamHeader)+1:], info, 32)
 	if err != nil {
 		return frames{}, err
 	}
@@ -70,9 +76,16 @@ type streamEncoder struct {
 	body []byte
 }
 
-func newStreamEncoder(dest io.Writer, key []byte, scope string) (*streamEncoder, error) {
+func newStreamEncoder(dest io.Writer, key []byte, scope, format string) (*streamEncoder, error) {
 	var header [streamHeaderSize]byte
-	copy(header[:], streamHeader)
+	switch format {
+	case streamFormat:
+		copy(header[:], streamHeader)
+	case streamV2Format:
+		copy(header[:], streamV2Header)
+	default:
+		return nil, ErrSchema
+	}
 	switch scope {
 	case fullScope:
 		header[len(streamHeader)] = 1
@@ -146,6 +159,7 @@ type streamDecoder struct {
 	frames
 	source io.Reader
 	scope  string
+	format string
 	body   []byte
 	end    []byte
 }
@@ -163,7 +177,13 @@ func newStreamDecoder(source io.Reader, key []byte) (*streamDecoder, error) {
 	if err := readArchivePart(source, header[:]); err != nil {
 		return nil, err
 	}
-	if string(header[:len(streamHeader)]) != streamHeader {
+	var format string
+	switch string(header[:len(streamHeader)]) {
+	case streamHeader:
+		format = streamFormat
+	case streamV2Header:
+		format = streamV2Format
+	default:
 		return nil, ErrInvalid
 	}
 	var scope string
@@ -179,7 +199,7 @@ func newStreamDecoder(source io.Reader, key []byte) (*streamDecoder, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &streamDecoder{frames: f, source: source, scope: scope}, nil
+	return &streamDecoder{frames: f, source: source, scope: scope, format: format}, nil
 }
 
 func (d *streamDecoder) Read(p []byte) (int, error) {

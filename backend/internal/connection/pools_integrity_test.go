@@ -38,7 +38,7 @@ func TestPoolJournalAndCaptureEvidenceFailureRollBackEntireState(t *testing.T) {
 		}
 	}
 	var intact bool
-	if err := db.QueryRow(ctx, `SELECT (SELECT count(*) FROM pools)=1 AND (SELECT count(*) FROM pool_contracts)=1 AND (SELECT count(*) FROM pool_events)=1 AND (SELECT count(*) FROM pool_contract_accounts WHERE current)=1 AND (SELECT revision=1 AND enabled FROM pools) AND (SELECT ended_at IS NULL FROM pool_contracts)`).Scan(&intact); err != nil || !intact {
+	if err := db.QueryRow(ctx, `SELECT (SELECT count(*) FROM pools)=1 AND (SELECT count(*) FROM pool_contracts)=1 AND (SELECT count(*) FROM management_events WHERE target_type='pool')=1 AND (SELECT count(*) FROM pool_contract_accounts WHERE current)=1 AND (SELECT revision=1 AND enabled FROM pools) AND (SELECT ended_at IS NULL FROM pool_contracts)`).Scan(&intact); err != nil || !intact {
 		t.Fatal("journal failure partially changed reservations/history", err)
 	}
 	exec(t, db, "DROP TRIGGER reject_pool_journal ON management_events")
@@ -51,7 +51,7 @@ func TestPoolJournalAndCaptureEvidenceFailureRollBackEntireState(t *testing.T) {
 	if err == nil || result.ID != "" {
 		t.Fatal("failed contract evidence returned capture success")
 	}
-	if err = db.QueryRow(ctx, `SELECT (SELECT count(*) FROM usage_captures)=0 AND (SELECT count(*) FROM usage_capture_facts)=0 AND (SELECT count(*) FROM usage_attributions)=0 AND (SELECT count(*) FROM usage_events)=0`).Scan(&intact); err != nil || !intact {
+	if err = db.QueryRow(ctx, `SELECT (SELECT count(*) FROM usage_captures)=0 AND (SELECT count(*) FROM usage_capture_facts)=0 AND (SELECT count(*) FROM usage_attributions)=0 AND (SELECT count(*) FROM management_events WHERE action='usage.capture')=0`).Scan(&intact); err != nil || !intact {
 		t.Fatal("evidence failure committed partial facts", err)
 	}
 	exec(t, db, "DROP TRIGGER reject_pool_evidence ON usage_attributions")

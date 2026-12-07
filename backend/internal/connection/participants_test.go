@@ -631,7 +631,7 @@ func TestParticipantAuditFailureRollsBackLifecycleAndCapturedAttribution(t *test
 	if _, err := s.CaptureUsage(ctx, token, UsageCaptureInput{AccountReadInput: readInput(a, c), StartAt: p.CreatedAt.Add(-time.Minute).Format(time.RFC3339Nano), EndAt: p.CreatedAt.Add(time.Hour).Format(time.RFC3339Nano)}); err == nil {
 		t.Fatal("attribution failure reported successful capture")
 	}
-	if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM usage_captures)+(SELECT count(*) FROM usage_capture_facts)+(SELECT count(*) FROM usage_attributions)+(SELECT count(*) FROM usage_events)`).Scan(&count); err != nil || count != 0 {
+	if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM usage_captures)+(SELECT count(*) FROM usage_capture_facts)+(SELECT count(*) FROM usage_attributions)+(SELECT count(*) FROM management_events WHERE action='usage.capture')`).Scan(&count); err != nil || count != 0 {
 		t.Fatal("attribution failure partially committed facts/events")
 	}
 }

@@ -1,6 +1,6 @@
 import { ORPCError } from "@orpc/client";
 import { authErrorData } from "@sub-pool/contracts/auth";
-import { backupFileFormat, backupStreamFormat, backupMaxFileBytes, legacyBackupContent, restorePlan, type BackupArchive, type RestorePlan, type RestoreChecks } from "@sub-pool/contracts/backups";
+import { backupFileFormat, backupStreamFormat, backupStreamV2Format, backupMaxFileBytes, legacyBackupContent, restorePlan, type BackupArchive, type RestorePlan, type RestoreChecks } from "@sub-pool/contracts/backups";
 import type { createBackupsClient } from "@sub-pool/contracts/client";
 import { usageNanos } from "@sub-pool/contracts/usage";
 import { connectionFailure } from "./connection-data";
@@ -24,7 +24,8 @@ export async function readBackupUpload(file: Pick<File, "name" | "size" | "array
 export async function inspectBackupUpload(file: File) {
   const marker = "SUB-POOL-PG-BACKUP/";
   const header = await file.slice(0, marker.length + 2).text();
-  if (header === marker + "2\n") return { file, format: backupStreamFormat };
+  if (header === marker + "3\n") return { file, format: backupStreamFormat };
+  if (header === marker + "2\n") return { file, format: backupStreamV2Format };
   if (header === marker + "1\n") {
     const { sha256 } = await readBackupUpload(file);
     return { file, format: backupFileFormat, sha256 };

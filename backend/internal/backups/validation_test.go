@@ -43,7 +43,7 @@ func TestBackupHTTPValidatesUploadedArchive(t *testing.T) {
 	encode := func(t *testing.T, body []byte, footer streamFooter, key []byte) []byte {
 		t.Helper()
 		var out bytes.Buffer
-		writer, err := newStreamEncoder(&out, key, fullScope)
+		writer, err := newStreamEncoder(&out, key, fullScope, streamFormat)
 		if err != nil {
 			t.Fatal(err)
 		}

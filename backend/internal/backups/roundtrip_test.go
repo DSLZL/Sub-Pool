@@ -30,14 +30,12 @@ func seedBusinessTables(t *testing.T, f fixture, c connection.Configuration) {
 		`INSERT INTO source_blocks(ip,revision,blocked,saved_at,actor_id) SELECT '198.51.100.44',1,true,clock_timestamp(),actor FROM f`,
 		`INSERT INTO auth_api_keys(id,user_id,name,mode,digest,created_at) SELECT account,actor,'owned archive key','management',decode(repeat('cd',32),'hex'),clock_timestamp() FROM f`,
 		`INSERT INTO managed_accounts(id,source_id,upstream_id,name,monitoring,source_mode,identity_state,resource_fingerprint,snapshot,read_check,last_attempt_at,observed_at,observed_connection_revision,created_at,saved_at) SELECT account,source,9007199254740993,'owned native account',true,'passive','verified',decode(repeat('ef',32),'hex'),fact,'{}',clock_timestamp(),clock_timestamp(),2,clock_timestamp(),clock_timestamp() FROM f`,
-		`INSERT INTO account_events(occurred_at,actor_id,account_id,revision,action) SELECT clock_timestamp(),actor,account,1,'account.adopt' FROM f`,
 		`INSERT INTO weekly_wallet_cycle_resolutions(source_id,account_id,account_identity,previous_start,previous_end,window_start,window_end,anchor_end,decision,basis,actor_id,decided_at,evidence)
 		 SELECT source,account,repeat('a',64),'2026-12-02 18:18Z','2026-12-09 18:18Z','2026-12-03 15:27Z','2026-12-10 15:27Z',
 		 '2026-12-09 18:18Z','same_cycle',repeat('b',64),actor,'2026-12-05 00:00Z',fact FROM f`,
 		`INSERT INTO dispatch_pauses(account_id,actor_id,request_id,request_digest,source_id,connection_revision,account_revision,state,reason,previous_schedulable,native_updated_at,restore_at,created_at,updated_at) SELECT account,actor,account,repeat('d',64),source,2,1,'reviewed','MANUALLY_REVIEWED',false,clock_timestamp(),clock_timestamp(),clock_timestamp(),clock_timestamp() FROM f`,
 		`INSERT INTO dispatch_events(pause_id,account_id,actor,action,occurred_at,snapshot) SELECT (SELECT min(id) FROM dispatch_pauses),account,'worker','interrupted',clock_timestamp(),fact FROM f`,
 		`INSERT INTO pricing_changes(actor_id,request_id,request_digest,source_id,connection_revision,group_id,group_name,changes,native_before,native_target,state,reason,created_at,updated_at) SELECT actor,account,repeat('e',64),source,2,9007199254740993,'owned group','[]',fact,fact,'reviewed','MANUALLY_REVIEWED_RESULT_UNKNOWN',clock_timestamp(),clock_timestamp() FROM f`,
-		`INSERT INTO pricing_events(change_id,occurred_at,snapshot) SELECT (SELECT min(id) FROM pricing_changes),clock_timestamp(),fact FROM f`,
 		`INSERT INTO collection_runs(reason,selected,created_at) SELECT 'scheduled',false,clock_timestamp() FROM f`,
 		`INSERT INTO collection_jobs(run_id,account_id,source_id,connection_revision,account_revision,policy_revision,source_mode,state,reason,queued_at,started_at,finished_at,read_check) SELECT (SELECT min(id) FROM collection_runs),account,source,2,1,1,'passive','succeeded','OBSERVED',clock_timestamp(),clock_timestamp(),clock_timestamp(),fact FROM f`,
 		`INSERT INTO quota_observations(job_id,account_id,received_at,snapshot) SELECT (SELECT min(id) FROM collection_jobs),account,clock_timestamp(),fact FROM f`,
@@ -45,7 +43,6 @@ func seedBusinessTables(t *testing.T, f fixture, c connection.Configuration) {
 		`INSERT INTO native_weekly_estimates(account_id,basis_key,retry_at,work) SELECT account,repeat('c',64),clock_timestamp(),fact FROM f`,
 		`INSERT INTO usage_captures(account_id,actor_id,captured_at,snapshot) SELECT account,actor,clock_timestamp(),fact FROM f`,
 		`INSERT INTO usage_capture_facts(capture_id,upstream_id,fact) SELECT (SELECT min(id) FROM usage_captures),9007199254740993,fact FROM f`,
-		`INSERT INTO usage_events(occurred_at,actor_id,capture_id,action) SELECT clock_timestamp(),actor,(SELECT min(id) FROM usage_captures),'usage.capture' FROM f`,
 		`INSERT INTO participants(id,name,contact,notes,enabled,created_at,saved_at) SELECT participant,'owned participant','owned@fixture.test','native recovery',true,clock_timestamp(),clock_timestamp() FROM f`,
 		`INSERT INTO participant_bindings(participant_id,source_id,upstream_user_id,snapshot,started_at) SELECT participant,source,9007199254740993,fact,clock_timestamp() FROM f`,
 		`INSERT INTO participant_events(occurred_at,actor_id,participant_id,revision,action) SELECT clock_timestamp(),actor,participant,1,'participant.create' FROM f`,
@@ -63,7 +60,6 @@ func seedBusinessTables(t *testing.T, f fixture, c connection.Configuration) {
 		`INSERT INTO weekly_wallet_recommendations(binding_id,period_key,participant_revision,connection_revision,policy_revision,generated_at,snapshot)
 		 SELECT b.id,'',1,2,1,clock_timestamp(),jsonb_build_object('result',jsonb_build_object('participant_id',b.participant_id,'state','not_due'),'last_issuance','1')
 		 FROM participant_bindings b`,
-		`INSERT INTO pool_events(occurred_at,actor_id,pool_id,contract_id,action) SELECT clock_timestamp(),actor,account,(SELECT min(id) FROM pool_contracts),'pool.create' FROM f`,
 		`INSERT INTO usage_attributions(capture_id,upstream_id,participant_id,binding_id,participant_name,basis,pool_contract_id,pool_basis) SELECT (SELECT min(id) FROM usage_captures),9007199254740993,participant,(SELECT min(id) FROM participant_bindings),'owned participant','local_binding_at_log_time',(SELECT min(id) FROM pool_contracts),'recorded_contract' FROM f`,
 		`INSERT INTO usage_captures(id,account_id,actor_id,captured_at,snapshot,collection_day,staging) OVERRIDING SYSTEM VALUE SELECT 1,account,NULL,clock_timestamp(),fact,DATE '2026-10-01',false FROM f UNION ALL SELECT 2,account,actor,clock_timestamp(),fact,DATE '2026-10-02',true FROM f`,
 		`UPDATE monitoring_config SET usage_enabled=true,usage_interval_seconds=420,usage_enabled_at=clock_timestamp()`,
@@ -77,7 +73,6 @@ func seedBusinessTables(t *testing.T, f fixture, c connection.Configuration) {
 		`INSERT INTO native_wallet_financial_samples(participant_id,binding_id,source_id,connection_revision,participant_revision,policy_revision,sampled_at,checked_at,snapshot)
 		 SELECT participant,(SELECT min(id) FROM participant_bindings),source,2,1,1,clock_timestamp(),clock_timestamp(),fact FROM f`,
 		`INSERT INTO wallet_recommendations(participant_id,binding_id,generated_at,snapshot) SELECT participant,(SELECT min(id) FROM participant_bindings),clock_timestamp(),fact FROM f`,
-		`UPDATE wallet_automation SET revision=3,enabled=true,actor_id=f.actor,actor_revision=1,source_id=f.source,connection_revision=2,simulation_epoch='AAAAAAAAAAAAAAAAAAAAAA',updated_at=clock_timestamp() FROM f`,
 		`INSERT INTO wallet_application_requests(actor_id,request_id,request_digest,participant_id,binding_id,attempted_at,snapshot) SELECT actor,account,repeat('a',64),participant,(SELECT min(id) FROM participant_bindings),clock_timestamp(),fact||'{"state":"rejected","dispatch_state":"not_dispatched"}'::jsonb FROM f`,
 		`INSERT INTO wallet_application_requests(actor_id,request_id,request_digest,participant_id,binding_id,attempted_at,snapshot) SELECT actor,participant,repeat('b',64),participant,(SELECT min(id) FROM participant_bindings),clock_timestamp(),fact||'{"state":"pending","dispatch_state":"pending","unit":"simulated_wallet_usd","simulation":{"protocol":"sub-pool-simulator-v1","environment":"simulated","epoch":"AAAAAAAAAAAAAAAAAAAAAA"}}'::jsonb FROM f`,
 		`INSERT INTO wallet_application_results(application_id,recorded_at,resolved,snapshot) SELECT (SELECT max(id) FROM wallet_application_requests),clock_timestamp(),true,fact||'{"state":"applied","dispatch_state":"confirmed","unit":"simulated_wallet_usd","simulation":{"protocol":"sub-pool-simulator-v1","environment":"simulated","epoch":"AAAAAAAAAAAAAAAAAAAAAA"}}'::jsonb FROM f`,
@@ -120,6 +115,9 @@ func TestEveryBusinessTableAndExactFactsRoundTrip(t *testing.T) {
 	seedEveryBusinessTable(t, f)
 	archive := export(t, f, true)
 	source := currentSnapshot(t, f)
+	if archive.Format != streamFormat || len(archive.Tables) != len(businessTables) {
+		t.Fatal("current export has the wrong catalog", archive.Format, len(archive.Tables))
+	}
 	for _, table := range archive.Tables {
 		if table.Rows == "0" {
 			t.Fatal("table has no native roundtrip witness", table.Name)
@@ -131,7 +129,7 @@ func TestEveryBusinessTableAndExactFactsRoundTrip(t *testing.T) {
 		t.Fatal("native all-table restore failed", out.State, out.Reason, err)
 	}
 	actual := currentSnapshot(t, f)
-	changed := map[string]bool{"auth_api_keys": true, "connection_config": true, "management_events": true, "monitoring_config": true, "notification_config": true, "maintenance_plans": true, "wallet_automation": true, "usage_day_jobs": true, "upstream_write_grants": true}
+	changed := map[string]bool{"auth_api_keys": true, "connection_config": true, "management_events": true, "monitoring_config": true, "notification_config": true, "maintenance_plans": true, "usage_day_jobs": true, "upstream_write_grants": true}
 	for i, want := range source.Tables {
 		if changed[want.Name] {
 			continue
@@ -155,10 +153,6 @@ func TestEveryBusinessTableAndExactFactsRoundTrip(t *testing.T) {
 		FROM monitoring_config WHERE singleton`).Scan(&usageRestored)
 	if err != nil || !usageRestored {
 		t.Fatal("restore changed usage history or retained automatic or session authority", err)
-	}
-	var automationRevision string
-	if err = f.pool.QueryRow(context.Background(), `SELECT enabled,revision::text FROM wallet_automation`).Scan(&enabled, &automationRevision); err != nil || enabled || automationRevision != "4" {
-		t.Fatal("restore retained automatic execution authority", enabled, automationRevision, err)
 	}
 	if err = f.pool.QueryRow(context.Background(), `SELECT fact::text FROM usage_capture_facts WHERE capture_id=9007199254740993 AND upstream_id=9007199254740993`).Scan(&raw); err != nil {
 		t.Fatal("large identity/fact was lost", err)
@@ -268,30 +262,19 @@ func TestWeeklyWalletRestorePreservesDebtAndDisablesExecution(t *testing.T) {
 
 func TestHistoricalProtectedMetadataStaysDownloadableAcrossBusinessSchemaGrowth(t *testing.T) {
 	f := setup(t)
-	old := currentSnapshot(t, f)
-	removedTables := []string{"announcement_reads", "dispatch_events", "dispatch_pauses", "native_weekly_estimates", "pricing_changes", "pricing_events",
-		"wallet_application_results", "wallet_automation", "temporary_rounds", "temporary_exits", "temporary_events", "weekly_wallet_allocations", "usage_day_jobs", "upstream_write_grants", "weekly_wallet_groups", nativeFinancialSamples, "weekly_wallet_issuances", "weekly_wallet_issuance_phases", "weekly_wallet_recommendations", weeklyWalletCycleResolutionTable}
-	old.Tables = slices.DeleteFunc(old.Tables, func(t tableData) bool { return slices.Contains(removedTables, t.Name) })
-	delete(old.Migrations, "migrations/019_help.sql")
-	delete(old.Migrations, "migrations/020_dispatch.sql")
-	delete(old.Migrations, "migrations/021_pricing_control.sql")
-	delete(old.Migrations, "migrations/023_wallet_application_results.sql")
-	delete(old.Migrations, "migrations/024_wallet_automation.sql")
-	delete(old.Migrations, "migrations/025_temporary_rounds.sql")
-	delete(old.Migrations, "migrations/026_financial_notifications.sql")
-	delete(old.Migrations, "migrations/027_temporary_settlement_audit.sql")
-	delete(old.Migrations, "migrations/028_retained_estimates.sql")
-	delete(old.Migrations, "migrations/029_native_wallet_adjustments.sql")
-	delete(old.Migrations, "migrations/030_native_weekly_estimates.sql")
-	delete(old.Migrations, "migrations/031_weekly_wallet_allocations.sql")
-	delete(old.Migrations, "migrations/033_usage_days.sql")
-	delete(old.Migrations, "migrations/034_upstream_write_grants.sql")
-	delete(old.Migrations, "migrations/035_weekly_wallet_groups.sql")
-	delete(old.Migrations, nativeFinancialMigration)
-	delete(old.Migrations, "migrations/039_weekly_wallet_issuance.sql")
-	delete(old.Migrations, scheduledWalletMigration)
-	delete(old.Migrations, weeklyWalletCycleResolutionMigration)
-	old.SchemaFingerprint = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+	ctx := t.Context()
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	old, err := captureLegacySnapshot(ctx, tx, historicalFixture(t, ctx, tx, 18))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
 	archived, raw := storeLegacyArchive(t, f, "export", old)
 	got, err := f.s.GetFile(context.Background(), f.token, archived)
 	if err != nil || len(got.Archive.Tables) != 39 || got.Archive.Format != fileFormat ||

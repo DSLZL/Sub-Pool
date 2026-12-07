@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"sub-pool/backend/internal/database"
 )
 
@@ -20,7 +21,7 @@ func prepareArchiveCandidate(ctx context.Context, tx pgx.Tx, target schema, fing
 		return load(target)
 	}
 	// The two projection migrations were supported together. v1 predates the streaming catalog.
-	if migrations[weeklyGroupsMigration] == "" || format == streamFormat && migrations[streamingMigration] == "" ||
+	if migrations[weeklyGroupsMigration] == "" || format != fileFormat && migrations[streamingMigration] == "" ||
 		migrations[usageProjectionMigration] != "" && migrations[weeklyProjectionMigration] == "" {
 		return receipt, ErrSchema
 	}
@@ -69,6 +70,10 @@ func prepareArchiveCandidate(ctx context.Context, tx pgx.Tx, target schema, fing
 		return receipt, err
 	}
 	if err = database.ReplayMigrations(ctx, tx, target.Migrations); err != nil {
+		var invalid *pgconn.PgError
+		if errors.As(err, &invalid) && (invalid.ConstraintName == "retiring_audit_evidence" || invalid.Code == "22P02" || invalid.Code == "22003") {
+			err = ErrInvalid
+		}
 		return receipt, err
 	}
 	upgraded, err := readSchema(ctx, tx)

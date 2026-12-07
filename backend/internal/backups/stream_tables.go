@@ -22,11 +22,11 @@ var lightTables = []string{
 	"auth_users", "auth_api_keys", "connection_config", "connection_sources", "estimate_config", "managed_accounts",
 	"monitoring_config", "notification_config", "observation_management", "participant_bindings", "participants",
 	"pool_contract_accounts", "pool_contract_participants", "pool_contracts", "pools", "security_config", "source_blocks",
-	"system_settings", "upstream_write_grants", "wallet_automation",
+	"system_settings", "upstream_write_grants",
 }
 
 func included(scope, table string) bool {
-	return scope == fullScope || slices.Contains(lightTables, table)
+	return scope == fullScope || table == "wallet_automation" || slices.Contains(lightTables, table)
 }
 
 func writeSize(out io.Writer, size uint32) error {
@@ -47,10 +47,17 @@ type streamSchema struct {
 	Migrations        map[string]string `json:"migrations"`
 }
 
+func streamFormatForSchema(shape schema) string {
+	if shape.Migrations[retireAuditMigration] == "" {
+		return streamV2Format
+	}
+	return streamFormat
+}
+
 func captureStream(ctx context.Context, tx pgx.Tx, shape schema, scope string, secrets bool, destination io.Writer) (streamFooter, error) {
 	footer := streamFooter{
 		Manifest: Manifest{
-			Format: streamFormat, Scope: scope, IncludeSecrets: secrets, SchemaFingerprint: shape.Fingerprint,
+			Format: streamFormatForSchema(shape), Scope: scope, IncludeSecrets: secrets, SchemaFingerprint: shape.Fingerprint,
 			Tables: []TableCount{}, Excluded: archiveExclusions(shape),
 		},
 		Migrations: shape.Migrations, Sequences: []sequenceNext{}, Pending: []string{},
@@ -209,7 +216,10 @@ func (s *Service) loadStreamCandidate(ctx context.Context, tx pgx.Tx, shape sche
 	if !bytes.Equal(canonical, header) {
 		return footer, ErrInvalid
 	}
-	return prepareArchiveCandidate(ctx, tx, shape, meta.SchemaFingerprint, streamFormat, meta.Migrations, func(source schema) (streamFooter, error) {
+	if decoder.format != streamFormatForSchema(schema{Migrations: meta.Migrations}) {
+		return footer, ErrSchema
+	}
+	return prepareArchiveCandidate(ctx, tx, shape, meta.SchemaFingerprint, decoder.format, meta.Migrations, func(source schema) (streamFooter, error) {
 		return loadStreamRows(ctx, tx, source, decoder, body, func() string { return hex.EncodeToString(digest.Sum(nil)) }, maxBytes)
 	})
 }
@@ -241,7 +251,7 @@ func loadStreamRows(ctx context.Context, tx pgx.Tx, shape schema, decoder *strea
 		return footer, err
 	}
 	m := footer.Manifest
-	if m.Format != streamFormat || m.Scope != decoder.scope || m.SchemaFingerprint != shape.Fingerprint ||
+	if m.Format != decoder.format || m.Scope != decoder.scope || m.SchemaFingerprint != shape.Fingerprint ||
 		!reflect.DeepEqual(footer.Migrations, shape.Migrations) || !reflect.DeepEqual(m.Excluded, archiveExclusions(shape)) ||
 		m.Rows != strconv.FormatInt(total, 10) || !reflect.DeepEqual(m.Tables, counts) ||
 		m.SourceCutoff.Location() != time.UTC || m.SourceCutoff.Year() < 1970 || m.SourceCutoff.Year() > 9998 ||

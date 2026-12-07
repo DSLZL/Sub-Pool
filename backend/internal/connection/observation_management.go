@@ -103,11 +103,14 @@ func observationStartReason(first, last ObservationRecord, period *ObservationPe
 
 func readObservationManagement(ctx context.Context, tx pgx.Tx, a storedAccount, c storedConfig, policy MonitoringConfig, admin bool) (ObservationManagement, error) {
 	state := ObservationManagement{AccountID: a.ID, Revision: "1"}
-	err := tx.QueryRow(ctx, `SELECT revision::text FROM observation_management WHERE account_id=$1`, a.ID).Scan(&state.Revision)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return state, err
-	}
-	err = tx.QueryRow(ctx, `SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM estimate_config WHERE account_id=$1 AND configuration IS NOT NULL) THEN 'not_configured' WHEN EXISTS(SELECT 1 FROM estimate_results WHERE account_id=$1 AND snapshot->>'management_revision'=$2) THEN 'recorded' ELSE 'required' END`, a.ID, state.Revision).Scan(&state.RecalculationState)
+	err := tx.QueryRow(ctx, `WITH state AS (
+		SELECT COALESCE((SELECT revision FROM observation_management WHERE account_id=$1),1)::text AS revision
+	)
+	SELECT state.revision, CASE
+		WHEN NOT EXISTS(SELECT 1 FROM estimate_config WHERE account_id=$1 AND configuration IS NOT NULL) THEN 'not_configured'
+		WHEN EXISTS(SELECT 1 FROM estimate_results WHERE account_id=$1 AND snapshot->>'management_revision'=state.revision) THEN 'recorded'
+		ELSE 'required'
+	END FROM state`, a.ID).Scan(&state.Revision, &state.RecalculationState)
 	if err != nil {
 		return state, err
 	}

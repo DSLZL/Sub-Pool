@@ -156,16 +156,13 @@ func (s *Service) CaptureUsage(ctx context.Context, token string, input UsageCap
 	if err = attributePoolUsage(ctx, tx, result.ID, facts); err != nil {
 		return UsageCapture{}, err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO usage_events(occurred_at,actor_id,capture_id,action) VALUES ($1,$2,$3,'usage.capture')`, result.CapturedAt, actor.ID, result.ID)
-	if err == nil {
-		outcome := "succeeded"
-		if result.State == "partial" {
-			outcome = "unknown"
-		} else if result.State == "failed" {
-			outcome = "failed"
-		}
-		_, err = audit.Record(ctx, tx, audit.Entry{OperationID: "usage:capture:" + result.ID, ActorID: &actor.ID, Action: "usage.capture", Outcome: outcome, TargetType: "usage_capture", TargetID: result.ID, Revision: &result.AccountRevision, SourceID: &result.SourceID})
+	outcome := "succeeded"
+	if result.State == "partial" {
+		outcome = "unknown"
+	} else if result.State == "failed" {
+		outcome = "failed"
 	}
+	_, err = audit.Record(ctx, tx, audit.Entry{OperationID: "usage:capture:" + result.ID, ActorID: &actor.ID, Action: "usage.capture", Outcome: outcome, TargetType: "usage_capture", TargetID: result.ID, Revision: &result.AccountRevision, SourceID: &result.SourceID})
 	if err == nil {
 		err = s.finish(ctx, tx, token, true)
 	}

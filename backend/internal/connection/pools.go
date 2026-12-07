@@ -371,9 +371,6 @@ func appendPoolContract(ctx context.Context, tx pgx.Tx, actor, pool, oldRevision
 		err = tx.SendBatch(ctx, batch).Close()
 	}
 	if err == nil {
-		_, err = tx.Exec(ctx, `INSERT INTO pool_events(occurred_at,actor_id,pool_id,contract_id,action) VALUES($1,$2,$3,$4,$5)`, now, actor, pool, id, action)
-	}
-	if err == nil {
 		_, err = audit.Record(ctx, tx, audit.Entry{ActorID: &actor, Action: action, Outcome: "succeeded", TargetType: "pool", TargetID: pool, SourceID: &source, Revision: &revision})
 	}
 	return id, err

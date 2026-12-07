@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { ORPCError } from "@orpc/client";
 import { backupTables, backupMaxFileBytes, type BackupArchive, type BackupFile, type RestorePlan, type RestoreChecks } from "@sub-pool/contracts/backups";
 import { createBackupsClient } from "@sub-pool/contracts/client";
-import { backupFailure, backupHash, checkRestoreChecks, checkRestoreReceipt, readBackupUpload, readBackups, restoreCanApply } from "./backup-data";
+import { backupFailure, backupHash, checkRestoreChecks, checkRestoreReceipt, inspectBackupUpload, readBackupUpload, readBackups, restoreCanApply } from "./backup-data";
 import { randomRequestID } from "./request-id";
 import { restorePlanID } from "./backup-return";
 import { proxyAPI } from "./api-proxy";
@@ -32,6 +32,11 @@ test("backup upload reads actual bounded UTF-8 content and hashes it", async () 
   let read = false;
   await assert.rejects(readBackupUpload({ name: "huge.spbak", size: backupMaxFileBytes + 1, arrayBuffer: async () => { read = true; return new ArrayBuffer(0); } })); assert.equal(read, false);
   await assert.rejects(readBackupUpload({ name: "partial.spbak", size: 1, arrayBuffer: async () => new ArrayBuffer(0) }));
+  for (const version of [2, 3]) {
+    const stream = new File(["SUB-POOL-PG-BACKUP/" + version + "\n", new Uint8Array([255])], "stream.spbak");
+    assert.deepEqual(await inspectBackupUpload(stream), { file: stream, format: "sub-pool-pg-v" + version });
+  }
+  await assert.rejects(inspectBackupUpload(new File(["SUB-POOL-PG-BACKUP/4\n"], "unknown.spbak")));
 });
 
 test("backup catalog reads every page or rejects the entire incomplete, changed or oversized catalog", async () => {

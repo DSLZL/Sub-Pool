@@ -243,8 +243,9 @@ func TestConfigurationConcurrencyAndAuditFailureAreAtomic(t *testing.T) {
 		t.Fatal("concurrent changes lost revision check")
 	}
 	before, _ := s.Get(ctx, token)
-	exec(t, pool, `CREATE FUNCTION reject_system_event() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$`)
-	exec(t, pool, `CREATE TRIGGER reject_system_event BEFORE INSERT ON system_events FOR EACH ROW EXECUTE FUNCTION reject_system_event()`)
+	exec(t, pool, `CREATE FUNCTION reject_connection_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$`)
+	exec(t, pool, `CREATE TRIGGER reject_connection_audit BEFORE INSERT ON management_events FOR EACH ROW
+		WHEN (NEW.action='connection.save') EXECUTE FUNCTION reject_connection_audit()`)
 	if _, err := s.Save(ctx, token, SaveInput{Revision: before.Revision, BaseURL: "https://rollback.example", CredentialAction: "replace", Credential: "other-secret", Confirmation: "更换地址"}); err == nil {
 		t.Fatal("audit failure reported success")
 	}

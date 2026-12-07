@@ -25,7 +25,7 @@ func (s *Service) saveStreamArchive(ctx context.Context, tx pgx.Tx, shape schema
 	if err != nil {
 		return Archive{}, "", err
 	}
-	encoder, err := newStreamEncoder(blob, s.key, scope)
+	encoder, err := newStreamEncoder(blob, s.key, scope, streamFormatForSchema(shape))
 	if err != nil {
 		return Archive{}, "", err
 	}
@@ -65,7 +65,7 @@ func (s *Service) loadArchiveCandidate(ctx context.Context, tx pgx.Tx, shape sch
 		return streamFooter{}, err
 	}
 	switch string(header) {
-	case streamHeader:
+	case streamHeader, streamV2Header:
 		return s.loadStreamCandidate(ctx, tx, shape, buffer, maxBytes)
 	case fileHeader:
 		file, err := io.ReadAll(io.LimitReader(buffer, maxFile+1))

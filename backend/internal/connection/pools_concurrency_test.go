@@ -70,7 +70,7 @@ func TestPoolContractCommitPreventsWaitingParticipantRebind(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer barrier.Rollback(ctx)
-	if _, err = barrier.Exec(ctx, "LOCK TABLE pool_events IN ACCESS EXCLUSIVE MODE"); err != nil {
+	if _, err = barrier.Exec(ctx, "LOCK TABLE management_events IN ACCESS EXCLUSIVE MODE"); err != nil {
 		t.Fatal(err)
 	}
 	contractDone := make(chan error, 1)
@@ -78,7 +78,7 @@ func TestPoolContractCommitPreventsWaitingParticipantRebind(t *testing.T) {
 		_, e := s.SavePool(ctx, token, PoolUpdate{PoolInput: poolInput(c, []ManagedAccount{a}, []Participant{p}, []string{"100"})})
 		contractDone <- e
 	}()
-	awaitLockWait(t, db, "INSERT INTO pool_events%")
+	awaitLockWait(t, db, "INSERT INTO management_events%")
 	calls := f.calls.Load()
 	rebind := participantEdit(p, c)
 	rebind.UpstreamID = "22"
@@ -111,7 +111,7 @@ func TestPoolActualLockExpiryReturnsNoProtectedResultOrPersistence(t *testing.T)
 			}
 			defer barrier.Rollback(ctx)
 			if operation == "commit" {
-				_, err = barrier.Exec(ctx, "LOCK TABLE pool_events IN ACCESS EXCLUSIVE MODE")
+				_, err = barrier.Exec(ctx, "LOCK TABLE management_events IN ACCESS EXCLUSIVE MODE")
 			} else {
 				_, err = barrier.Exec(ctx, `SELECT id FROM pools WHERE id=$1 FOR UPDATE`, first.PoolID)
 			}
@@ -141,7 +141,7 @@ func TestPoolActualLockExpiryReturnsNoProtectedResultOrPersistence(t *testing.T)
 				pattern = "SELECT id FROM pools WHERE id=$1 FOR SHARE"
 			}
 			if operation == "commit" {
-				pattern = "INSERT INTO pool_events%"
+				pattern = "INSERT INTO management_events%"
 			}
 			awaitLockWait(t, db, pattern)
 			time.Sleep(time.Until(deadline))

@@ -223,6 +223,17 @@ func TestObservationDecisionsPreserveFactsAndRequireNativePeriod(t *testing.T) {
 	if err != nil || state.ManualStart == nil || !state.ManualStart.Usable || state.ManualStart.Event.Revision != "4" {
 		t.Fatal("service reconstruction lost persisted range decisions", state, err)
 	}
+	exec(t, db, `INSERT INTO estimate_config(account_id,configuration,saved_at) VALUES ($1,'{}',clock_timestamp())`, a.ID)
+	exec(t, db, `INSERT INTO estimate_results(account_id,generated_at,snapshot) VALUES ($1,clock_timestamp(),'{"management_revision":"3"}')`, a.ID)
+	state, err = restarted.GetObservationManagement(ctx, token, a.ID)
+	if err != nil || state.Revision != "4" || state.RecalculationState != "required" {
+		t.Fatal("a result for an earlier revision satisfied recalculation", state, err)
+	}
+	exec(t, db, `INSERT INTO estimate_results(account_id,generated_at,snapshot) VALUES ($1,clock_timestamp(),'{"management_revision":"4"}')`, a.ID)
+	state, err = restarted.GetObservationManagement(ctx, token, a.ID)
+	if err != nil || state.Revision != "4" || state.RecalculationState != "recorded" {
+		t.Fatal("the retained result for the current revision was ignored", state, err)
+	}
 	start.Revision, start.WindowKind = "4", "seven_day"
 	if _, err = s.ChangeObservationStart(ctx, token, start, false); !errors.Is(err, ErrObservationRange) {
 		t.Fatal("missing native duration/reset invented a seven-day period", err)
@@ -232,7 +243,7 @@ func TestObservationDecisionsPreserveFactsAndRequireNativePeriod(t *testing.T) {
 		t.Fatal(err)
 	}
 	state, err = s.GetObservationManagement(ctx, token, a.ID)
-	if err != nil || state.ManualStart == nil || state.ManualStart.Usable || state.ManualStart.Reason != "ENDPOINT_EXCLUDED" {
+	if err != nil || state.ManualStart == nil || state.ManualStart.Usable || state.ManualStart.Reason != "ENDPOINT_EXCLUDED" || state.RecalculationState != "required" {
 		t.Fatal("excluded range was still usable or erased", state, err)
 	}
 	review.Revision, review.Excluded = "5", false

@@ -89,16 +89,26 @@ func historicalFixture(t *testing.T, ctx context.Context, tx pgx.Tx, version int
 	if err != nil {
 		t.Fatal(err)
 	}
+	order = slices.DeleteFunc(order, func(name string) bool {
+		_, exists := live.Tables[name]
+		return !exists
+	})
 	for _, name := range slices.Backward(order) {
 		if _, err = tx.Exec(ctx, `DELETE FROM `+source.table(name)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err = copyArchiveRows(ctx, tx, source, order, live.table, source.table); err != nil {
-		t.Fatal(err)
+	for _, name := range order {
+		liveColumns := names(live.Tables[name].Columns)
+		columns := columnSQL(slices.DeleteFunc(names(source.Tables[name].Columns), func(column string) bool {
+			return !slices.Contains(liveColumns, column)
+		}))
+		if _, err = tx.Exec(ctx, `INSERT INTO `+source.table(name)+` (`+columns+`) OVERRIDING SYSTEM VALUE SELECT `+columns+` FROM `+live.table(name)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	sequences := []sequenceNext{}
-	for _, name := range archiveBusinessTables(source) {
+	for _, name := range order {
 		sequences, err = readSequenceHeads(ctx, tx, live, name, sequences)
 		if err != nil {
 			t.Fatal(err)
@@ -113,7 +123,7 @@ func historicalFixture(t *testing.T, ctx context.Context, tx pgx.Tx, version int
 func encodeHistoricalStream(t *testing.T, ctx context.Context, tx pgx.Tx, shape schema, scope string, excluded []string) []byte {
 	t.Helper()
 	var raw bytes.Buffer
-	encoder, err := newStreamEncoder(&raw, fixtureKey, scope)
+	encoder, err := newStreamEncoder(&raw, fixtureKey, scope, streamFormatForSchema(shape))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,6 +335,59 @@ func TestMigrationReplayRejectsChangedAndNonPrefixEvidence(t *testing.T) {
 	var clean bool
 	if err = tx.QueryRow(ctx, `SELECT to_regclass('pg_temp.schema_migrations') IS NULL`).Scan(&clean); err != nil || !clean {
 		t.Fatal("untrusted evidence created replay state", err)
+	}
+}
+
+func TestRestoreV2ArchiveWithRetiredAuditFacts(t *testing.T) {
+	f := setup(t)
+	seedEveryBusinessTable(t, f)
+	ctx := t.Context()
+	targetBasis := basis(currentSnapshot(t, f))
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	source := historicalFixture(t, ctx, tx, 48)
+	if _, err = tx.Exec(ctx, `INSERT INTO system_events(occurred_at,actor_id,revision,action)
+		SELECT '2026-01-01T10:00:00Z',id,2,'settings.update' FROM auth_users WHERE role='admin';
+		INSERT INTO usage_events(occurred_at,actor_id,capture_id,action)
+		SELECT captured_at,actor_id,id,'usage.capture' FROM usage_captures WHERE id=9007199254740993;
+		UPDATE pricing_changes SET revision=2;
+		INSERT INTO pricing_events(change_id,occurred_at,snapshot)
+		SELECT id,updated_at,jsonb_build_object('id',id::text,'actor_id',actor_id,'source_id',source_id,'group_id',group_id::text,
+			'revision',revision::text,'state',state) FROM pricing_changes`); err != nil {
+		t.Fatal(err)
+	}
+	raw := encodeHistoricalStream(t, ctx, tx, source, fullScope, archiveExclusions(source))
+	if _, err = tx.Exec(ctx, `UPDATE pricing_events SET snapshot=jsonb_set(snapshot,'{group_id}','"99"')`); err != nil {
+		t.Fatal(err)
+	}
+	bad := encodeHistoricalStream(t, ctx, tx, source, fullScope, archiveExclusions(source))
+	if err = tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(bad)); !errors.Is(err, ErrInvalid) {
+		t.Fatal("preflight accepted unverified archival evidence", err)
+	}
+	if basis(currentSnapshot(t, f)) != targetBasis {
+		t.Fatal("failed archival replay changed live rows or sequence heads")
+	}
+	plan := preflight(t, f, raw)
+	if plan.Source.Format != streamV2Format || len(plan.Source.Tables) != len(historicalBusinessTables) {
+		t.Fatal("restore lost source archive metadata", plan.Source.Format, len(plan.Source.Tables))
+	}
+	plan, err = f.s.Apply(ctx, f.token, ApplyInput{plan.ID, plan.TargetBasis, true})
+	if err != nil || plan.State != "applied" {
+		t.Fatal("previous archive did not restore", plan.State, err)
+	}
+	var preserved bool
+	if err = f.pool.QueryRow(ctx, `SELECT
+		count(*) FILTER (WHERE operation_id LIKE 'legacy:system:%' AND action='settings.update' AND actor_id=$1 AND target_revision=2)=1
+		AND count(*) FILTER (WHERE action='usage.capture' AND target_id='9007199254740993' AND outcome='unknown' AND actor_id=$1)=1
+		AND count(*) FILTER (WHERE action='pricing.reviewed' AND target_id='9007199254740993' AND target_revision=2 AND outcome='unknown'
+			AND actor_id IS NULL AND task_id LIKE 'legacy:pricing:%')=1 FROM management_events`, f.admin.ID).Scan(&preserved); err != nil || !preserved {
+		t.Fatal("restore lost historical audit facts", err)
 	}
 }
 

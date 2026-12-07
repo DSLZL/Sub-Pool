@@ -3,7 +3,7 @@
 import { uiCopy } from "@/lib/glossary";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createBackupsClient } from "@sub-pool/contracts/client";
-import { backupStreamFormat, type BackupArchive, type BackupScope, type RestorePlan, type RestoreChecks } from "@sub-pool/contracts/backups";
+import { backupFileFormat, type BackupArchive, type BackupScope, type RestorePlan, type RestoreChecks } from "@sub-pool/contracts/backups";
 import { useApp, useFocusRefresh } from "./store";
 import { restorePlanID } from "./backup-return";
 import { randomRequestID } from "./request-id";
@@ -142,7 +142,7 @@ export function useBackupData() {
       dispatched = true;
       const archive = prior ? (await client.get({ id }, options)).archive : await client.export({ request_id: id, include_secrets: includeSecrets, scope }, options);
       if (archive.id !== id || archive.include_secrets !== includeSecrets || archive.kind !== "export"
-        || archive.format !== backupStreamFormat || archive.scope !== scope) throw new BackupReadError("导出回执不符。");
+        || archive.format === backupFileFormat || archive.scope !== scope) throw new BackupReadError("导出回执不符。");
       if (!current(ticket.generation, owner)) return;
       request.current.uncertain = null; saveAttachment(archive.id);
       setState(old => ({ ...old, blocked: false, notice: { text: "下载备份中。", unknown: false } }));

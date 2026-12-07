@@ -77,8 +77,7 @@ func TestConnectionImpactIsReadOnlySourceBoundAndRetainsHistoricalRequests(t *te
 			(SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM dispatch_pauses t),
 			(SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM pricing_changes t),
 			(SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM wallet_application_requests t),
-			(SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM management_events t),
-			(SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM system_events t))::text`).Scan(&value); err != nil {
+			(SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM management_events t))::text`).Scan(&value); err != nil {
 			t.Fatal(err)
 		}
 		return value

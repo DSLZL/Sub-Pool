@@ -213,13 +213,6 @@ func (s *Service) GetPricingControl(ctx context.Context, token string, in Pricin
 }
 
 func pricingEvent(ctx context.Context, tx pgx.Tx, p PricingOperation, actor string) error {
-	body, err := json.Marshal(p)
-	if err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `INSERT INTO pricing_events(change_id,occurred_at,snapshot) VALUES ($1,$2,$3)`, p.ID, p.UpdatedAt, body); err != nil {
-		return err
-	}
 	e := audit.Entry{OperationID: "pricing:change:" + p.ID, Action: "pricing." + p.State, TargetType: "pricing_group", TargetID: p.GroupID, SourceID: &p.SourceID, Revision: &p.Revision, Outcome: "succeeded"}
 	if actor == "" {
 		task := "pricing_recovery"
@@ -237,7 +230,7 @@ func pricingEvent(ctx context.Context, tx pgx.Tx, p PricingOperation, actor stri
 	case "conflict":
 		e.Outcome = "conflict"
 	}
-	_, err = audit.Record(ctx, tx, e)
+	_, err := audit.Record(ctx, tx, e)
 	return err
 }
 

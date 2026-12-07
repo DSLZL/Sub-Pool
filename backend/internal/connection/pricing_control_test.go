@@ -255,10 +255,13 @@ func TestPricingControlAppliesDeduplicatesRevertsAndKeepsImmutableHistory(t *tes
 	if !ok || !pricingValuesEqual(before, after) || writes != 2 || len(patches[0]) != 4 || len(patches[1]) != 4 {
 		t.Fatal("revert changed unrelated values or replayed a write", writes)
 	}
-	var events, audits int
+	var audited bool
 	var snapshot []byte
-	if err = f.db.QueryRow(ctx, `SELECT (SELECT count(*) FROM pricing_events),(SELECT count(*) FROM management_events WHERE action LIKE 'pricing.%'),(SELECT snapshot FROM pricing_events ORDER BY pricing_events.id LIMIT 1)`).Scan(&events, &audits, &snapshot); err != nil || events != 4 || audits != 4 || !bytes.Contains(snapshot, []byte(`"state": "applying"`)) {
-		t.Fatal("history/audit not immutable and atomic", events, audits, err)
+	if err = f.db.QueryRow(ctx, `SELECT array_agg(action||':'||outcome ORDER BY id)=ARRAY[
+			'pricing.applying:pending','pricing.applied:succeeded','pricing.reverting:pending','pricing.reverted:succeeded'],
+			jsonb_agg(to_jsonb(m) ORDER BY id)
+		FROM management_events m WHERE operation_id=$1`, "pricing:change:"+p.ID).Scan(&audited, &snapshot); err != nil || !audited {
+		t.Fatal("management audit lost or replayed a pricing transition", err)
 	}
 	if bytes.Contains(snapshot, []byte("PRIVATE_NATIVE_BODY")) || bytes.Contains(snapshot, []byte("controlled-pricing-jwt")) {
 		t.Fatal("native secret leaked into event")

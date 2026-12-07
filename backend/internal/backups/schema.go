@@ -23,14 +23,13 @@ var excludedTables = append(slices.Clone(beforeScheduledWalletExclusions), "week
 
 const (
 	weeklyGroupsMigration                = "migrations/035_weekly_wallet_groups.sql"
-	nativeFinancialMigration             = "migrations/036_native_financial_notifications.sql"
 	streamingMigration                   = "migrations/037_streaming_backups.sql"
 	backgroundWorkersMigration           = "migrations/042_background_workers.sql"
 	usageProjectionMigration             = "migrations/043_usage_fact_projection.sql"
 	weeklyProjectionMigration            = "migrations/044_weekly_observation_projection.sql"
 	scheduledWalletMigration             = "migrations/046_scheduled_wallets.sql"
 	weeklyWalletCycleResolutionMigration = "migrations/048_weekly_wallet_cycle_resolutions.sql"
-	nativeFinancialSamples               = "native_wallet_financial_samples"
+	retireAuditMigration                 = "migrations/049_retire_obsolete_audit_storage.sql"
 	weeklyWalletCycleResolutionTable     = "weekly_wallet_cycle_resolutions"
 )
 
@@ -51,7 +50,7 @@ func archiveExclusions(shape schema) []string {
 }
 
 var singletonTables = []string{"connection_config", "monitoring_config", "notification_config", "security_config", "system_settings", "wallet_automation"}
-var businessTables = []string{
+var historicalBusinessTables = []string{
 	"account_events", "announcement_reads", "auth_api_keys", "auth_events", "auth_login_limits", "auth_users",
 	"collection_jobs", "collection_runs", "connection_config", "connection_sources", "dispatch_events", "dispatch_pauses", "estimate_config", "estimate_results",
 	"maintenance_plans", "managed_accounts", "management_events", "monitoring_config", "native_wallet_financial_samples", "native_weekly_estimates", "notification_config", "notifications",
@@ -61,6 +60,17 @@ var businessTables = []string{
 	"usage_captures", "usage_day_jobs", "usage_events", "wallet_application_requests", "wallet_application_results", "wallet_automation", "wallet_reads", "wallet_recommendations", "weekly_wallet_allocations", "weekly_wallet_groups",
 	"weekly_wallet_issuance_phases", "weekly_wallet_issuances", "weekly_wallet_recommendations",
 	weeklyWalletCycleResolutionTable,
+}
+var retiredAuditTables = []string{"account_events", "pool_events", "pricing_events", "system_events", "usage_events", "wallet_automation"}
+var businessTables = slices.DeleteFunc(slices.Clone(historicalBusinessTables), func(name string) bool {
+	return slices.Contains(retiredAuditTables, name)
+})
+
+func businessCatalog(shape schema) []string {
+	if shape.Migrations[retireAuditMigration] == "" {
+		return historicalBusinessTables
+	}
+	return businessTables
 }
 
 type column struct {
@@ -102,7 +112,7 @@ func tempTable(name string) string        { return ident("pg_temp", "sp_restore_
 
 func archiveBusinessTables(shape schema) []string {
 	var tables []string
-	for _, name := range businessTables {
+	for _, name := range businessCatalog(shape) {
 		if _, exists := shape.Tables[name]; exists {
 			tables = append(tables, name)
 		}
@@ -164,7 +174,7 @@ func readSchemaWithManifest(ctx context.Context, tx pgx.Tx, expected map[string]
 	if err != nil {
 		return s, err
 	}
-	want := append(append(append([]string{}, businessTables...), archiveExclusions(s)...), "schema_migrations")
+	want := append(append(slices.Clone(businessCatalog(s)), archiveExclusions(s)...), "schema_migrations")
 	if _, current := s.Migrations[scheduledWalletMigration]; !current {
 		want = slices.DeleteFunc(want, func(name string) bool { return name == "weekly_wallet_recommendations" })
 	}
@@ -333,7 +343,8 @@ func insertCandidate(ctx context.Context, tx pgx.Tx, shape schema, name string, 
 
 func validateCandidate(ctx context.Context, tx pgx.Tx, shape schema, includeSecrets bool, sequences []sequenceNext) error {
 	// LIKE copies checks, indexes and uniqueness; foreign keys must refer to the candidate tables.
-	for _, name := range archiveBusinessTables(shape) {
+	tables := archiveBusinessTables(shape)
+	for _, name := range tables {
 		rows, err := tx.Query(ctx, `SELECT c.conname,pg_get_constraintdef(c.oid,true),c.confrelid::regclass::text,r.relname FROM pg_constraint c JOIN pg_class r ON r.oid=c.confrelid WHERE c.conrelid=$1::regclass AND c.contype='f' ORDER BY c.conname`, shape.table(name))
 		if err != nil {
 			return err
@@ -355,7 +366,7 @@ func validateCandidate(ctx context.Context, tx pgx.Tx, shape schema, includeSecr
 			return err
 		}
 		for _, c := range all {
-			if _, ok := shape.Tables[c.target]; !ok || !slices.Contains(businessTables, c.target) {
+			if !slices.Contains(tables, c.target) {
 				return ErrSchema
 			}
 			needle := "REFERENCES " + c.reference

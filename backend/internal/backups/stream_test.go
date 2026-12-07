@@ -24,7 +24,7 @@ import (
 func TestStreamRejectsWrongKeyReorderedTruncatedAndExtendedFiles(t *testing.T) {
 	var archive bytes.Buffer
 	plain := bytes.Repeat([]byte("sample"), frameSize/4)
-	encode, err := newStreamEncoder(&archive, fixtureKey, lightScope)
+	encode, err := newStreamEncoder(&archive, fixtureKey, lightScope, streamFormat)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestStreamPreIssuanceCatalogAndHistoryProtection(t *testing.T) {
 }
 
 func TestRestoreArchivesBeforeBackgroundAuthority(t *testing.T) {
-	for _, format := range []string{fileFormat, streamFormat} {
+	for _, format := range []string{fileFormat, streamV2Format} {
 		t.Run(format, func(t *testing.T) {
 			f := setup(t)
 			ctx := context.Background()

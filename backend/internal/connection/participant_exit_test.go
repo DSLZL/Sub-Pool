@@ -208,7 +208,7 @@ func TestParticipantExitSerializesNewPoolMembershipInBothOrders(t *testing.T) {
 			defer barrier.Rollback(ctx)
 			table, pattern := "participant_events", "INSERT INTO participant_events%"
 			if first == "pool" {
-				table, pattern = "pool_events", "INSERT INTO pool_events%"
+				table, pattern = "management_events", "INSERT INTO management_events%"
 			}
 			if _, err = barrier.Exec(ctx, "LOCK TABLE "+table+" IN ACCESS EXCLUSIVE MODE"); err != nil {
 				t.Fatal(err)

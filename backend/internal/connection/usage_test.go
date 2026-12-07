@@ -269,7 +269,7 @@ func TestUsageCaptureAuthorityAuditAndObservedNetworkExpiry(t *testing.T) {
 		t.Fatal("audit failure reported persisted facts")
 	}
 	var count int
-	if err = pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM usage_captures)+(SELECT count(*) FROM usage_capture_facts)+(SELECT count(*) FROM usage_events)`).Scan(&count); err != nil || count != 0 {
+	if err = pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM usage_captures)+(SELECT count(*) FROM usage_capture_facts)+(SELECT count(*) FROM management_events WHERE action='usage.capture')`).Scan(&count); err != nil || count != 0 {
 		t.Fatal("audit failure did not roll back all capture state")
 	}
 	exec(t, pool, `DROP TRIGGER reject_usage_audit ON management_events`)

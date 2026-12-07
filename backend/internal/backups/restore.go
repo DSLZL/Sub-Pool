@@ -228,7 +228,7 @@ func (s *Service) checkBeforeArchive(ctx context.Context, tx pgx.Tx, shape schem
 		err := tx.QueryRow(ctx, `SELECT blob_id,file_bytes,file_sha256,snapshot_basis,manifest->>'scope',manifest->>'format',include_secrets
 			FROM backup_archives WHERE id=$1 AND kind='pre_restore'`, *plan.BeforeArchiveID).
 			Scan(&blob.id, &blob.size, &blob.sum, &beforeBasis, &scope, &format, &secrets)
-		if err != nil || beforeBasis != plan.TargetBasis || scope != fullScope || format != streamFormat || !secrets {
+		if err != nil || beforeBasis != plan.TargetBasis || scope != fullScope || format != streamFormat && format != streamV2Format || !secrets {
 			return "", ErrInvalid
 		}
 		current, err := captureStream(ctx, tx, shape, fullScope, true, io.Discard)
@@ -353,9 +353,6 @@ func (s *Service) replace(ctx context.Context, conn *pgxpool.Conn, shape schema,
 		return err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE connection_config SET revision=revision+1,diagnostic=NULL,reverification_required=(secret IS NOT NULL),saved_at=clock_timestamp(); UPDATE monitoring_config SET enabled=false,usage_enabled=false,revision=revision+1,saved_at=clock_timestamp(); UPDATE usage_day_jobs SET state=CASE WHEN scheduled THEN 'queued' ELSE 'blocked' END,reason='RESTORE_INVALIDATED',revision=revision+1 WHERE state<>'complete'; UPDATE notification_config SET enabled=false,financial_enabled=false,native_source_id=NULL,revision=revision+1,saved_at=clock_timestamp(); UPDATE monitoring_worker SET heartbeat_at=NULL,setup_state='complete',background_results='{}'::jsonb; UPDATE auth_api_keys SET revoked_at=COALESCE(revoked_at,GREATEST(clock_timestamp(),created_at)),revision=revision+1; UPDATE maintenance_plans SET state='expired',reason='RESTORE_INVALIDATED',finished_at=clock_timestamp() WHERE state='ready'`); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `UPDATE wallet_automation SET enabled=false,revision=revision+1,updated_at=clock_timestamp()`); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE upstream_write_grants SET revoked_at=GREATEST(clock_timestamp(),granted_at),revoked_by=$1 WHERE revoked_at IS NULL`, session.User.ID); err != nil {

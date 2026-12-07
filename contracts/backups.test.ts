@@ -74,6 +74,23 @@ test("restore receipts distinguish before-image, completion and manual review fr
   assert.equal(restoreChecks.safeParse({ ...checks, remote_effects: "replayed" }).success, false);
 });
 
+test("v3 receipts require the catalog after audit storage retirement", () => {
+  const retired = new Set(["account_events", "pool_events", "pricing_events", "system_events", "usage_events", "wallet_automation"]);
+  const previous = archive();
+  const current = {
+    ...previous, format: "sub-pool-pg-v3", scope: "full",
+    tables: previous.tables.filter(table => !retired.has(table.name)),
+    excluded: ["auth_sessions", "background_work_claims", "backup_archives", "backup_blob_chunks", "backup_blobs",
+      "monitoring_worker", "restore_plans", "upstream_request_budgets", "usage_fact_projections", "usage_projection_progress",
+      "weekly_observation_checkpoints", "weekly_observation_projections", "weekly_wallet_recommendation_queue"],
+  };
+  assert.equal(backupsOutputs.export.parse(current).tables.length, 53);
+  assert.equal(backupArchive.safeParse({ ...current, tables: previous.tables }).success, false);
+  assert.equal(backupArchive.safeParse({ ...current, excluded: current.excluded.slice(0, -1) }).success, false);
+  assert.ok(backupArchive.safeParse({ ...current, format: "sub-pool-pg-v2", tables: previous.tables }).success);
+  assert.equal(backupArchive.safeParse({ ...current, format: "sub-pool-pg-v2" }).success, false);
+});
+
 test("light restore receipts retain the clear counts issued before weekly cycle reviews", () => {
   const light = new Set([
     "auth_api_keys", "auth_users", "connection_config", "connection_sources", "estimate_config", "managed_accounts",
@@ -93,6 +110,20 @@ test("light restore receipts retain the clear counts issued before weekly cycle 
   assert.equal(restorePlan.safeParse({
     ...receipt, cleared_tables: receipt.cleared_tables.filter(table => table.name !== "notifications"),
   }).success, false);
+  const currentCleared = receipt.cleared_tables.filter(table =>
+    !["account_events", "pool_events", "pricing_events", "system_events", "usage_events"].includes(table.name));
+  assert.ok(restorePlan.safeParse({ ...receipt, cleared_tables: currentCleared }).success);
+  const current = {
+    ...receipt, source: { ...receipt.source, format: "sub-pool-pg-v3",
+      tables: receipt.source.tables.filter(table => table.name !== "wallet_automation"),
+      excluded: ["auth_sessions", "background_work_claims", "backup_archives", "backup_blob_chunks", "backup_blobs",
+        "monitoring_worker", "restore_plans", "upstream_request_budgets", "usage_fact_projections", "usage_projection_progress",
+        "weekly_observation_checkpoints", "weekly_observation_projections", "weekly_wallet_recommendation_queue"],
+    },
+    cleared_tables: currentCleared,
+  };
+  assert.ok(restorePlan.safeParse(current).success);
+  assert.equal(restorePlan.safeParse({ ...current, cleared_tables: receipt.cleared_tables }).success, false);
 });
 
 test("backup commands reject inline or filename-only uploads and missing acknowledgement before dispatch", async () => {

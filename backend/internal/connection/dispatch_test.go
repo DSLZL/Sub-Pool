@@ -176,7 +176,7 @@ func TestDispatchNativeObservationRejectsChangedAndUnknownIdentityWithoutChangin
 	c := save(t, s, token, server.URL)
 	a := adoptManaged(t, s, token, c, 1, "Root")
 	var before string
-	const storage = `SELECT json_build_array((SELECT row_to_json(a) FROM managed_accounts a WHERE id=$1),(SELECT count(*) FROM account_events),(SELECT count(*) FROM management_events),(SELECT count(*) FROM wallet_reads),(SELECT count(*) FROM wallet_application_requests),(SELECT count(*) FROM notifications))::text`
+	const storage = `SELECT json_build_array((SELECT row_to_json(a) FROM managed_accounts a WHERE id=$1),(SELECT count(*) FROM management_events),(SELECT count(*) FROM wallet_reads),(SELECT count(*) FROM wallet_application_requests),(SELECT count(*) FROM notifications))::text`
 	if err := db.QueryRow(ctx, storage, a.ID).Scan(&before); err != nil {
 		t.Fatal(err)
 	}

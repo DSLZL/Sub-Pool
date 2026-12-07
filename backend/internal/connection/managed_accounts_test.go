@@ -386,8 +386,9 @@ func TestManagedOptimisticConcurrencyAndAuditRollback(t *testing.T) {
 		t.Fatal("concurrent local edit lost optimistic revision")
 	}
 	before, _ := s.GetManaged(ctx, token, a.ID)
-	exec(t, pool, `CREATE FUNCTION reject_account_event() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$`)
-	exec(t, pool, `CREATE TRIGGER reject_account_event BEFORE INSERT ON account_events FOR EACH ROW EXECUTE FUNCTION reject_account_event()`)
+	exec(t, pool, `CREATE FUNCTION reject_account_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$`)
+	exec(t, pool, `CREATE TRIGGER reject_account_audit BEFORE INSERT ON management_events FOR EACH ROW
+		WHEN (NEW.target_type='account') EXECUTE FUNCTION reject_account_audit()`)
 	if _, err := s.UpdateManaged(ctx, token, ManagedUpdate{ID: a.ID, Revision: before.Account.Revision, Name: "Rollback", SourceMode: "active"}); err == nil {
 		t.Fatal("audit failure reported successful edit")
 	}
@@ -448,7 +449,7 @@ func TestManagedRemoteWaitRechecksExpiryBeforePersistenceAndModelDispatch(t *tes
 	if err := pool.QueryRow(ctx, `SELECT revision::text FROM managed_accounts WHERE id=$1`, a.ID).Scan(&revision); err != nil || revision != a.Revision {
 		t.Fatal("expired model read changed account")
 	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM account_events WHERE action='account.models.read'`).Scan(&count); err != nil || count != 0 {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM management_events WHERE action='account.models.read'`).Scan(&count); err != nil || count != 0 {
 		t.Fatal("expired read committed an audit success")
 	}
 }

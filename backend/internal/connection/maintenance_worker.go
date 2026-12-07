@@ -2,7 +2,6 @@ package connection
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"time"
 
@@ -60,8 +59,7 @@ func (s *Service) ApplyMaintenancePlan(ctx context.Context, token, id, basis str
 	if _, err = s.auth.AuthorizeAdmin(ctx, tx, token); err != nil {
 		return p, err
 	}
-	digest := sha256.Sum256([]byte(token))
-	p, err = scanMaintenance(tx.QueryRow(ctx, `UPDATE maintenance_plans SET state='queued',reason='QUEUED',queued_actor_id=$2,queued_actor_revision=$3,queued_digest=$4,queued_at=$5 WHERE id=$1 RETURNING `+maintenanceColumns, id, actor.ID, actor.Revision, digest[:], time.Now().UTC()))
+	p, err = scanMaintenance(tx.QueryRow(ctx, `UPDATE maintenance_plans SET state='queued',reason='QUEUED',queued_actor_id=$2,queued_actor_revision=$3,queued_at=$4 WHERE id=$1 RETURNING `+maintenanceColumns, id, actor.ID, actor.Revision, time.Now().UTC()))
 	if err == nil {
 		err = maintenanceAudit(ctx, tx, p, &actor.ID, "queue", "pending")
 	}

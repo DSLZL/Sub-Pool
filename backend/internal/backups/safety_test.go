@@ -141,7 +141,7 @@ func TestActiveWorkAndUnconfirmedRemoteIntentBlockBothSides(t *testing.T) {
 		t.Fatal("active imported mail was not blocked", p.Blockers, err)
 	}
 	exec(t, f.pool, `UPDATE collection_jobs SET state='running',reason='RUNNING',finished_at=NULL`)
-	exec(t, f.pool, `UPDATE maintenance_plans SET state='queued',reason='QUEUED',queued_actor_id=actor_id,queued_actor_revision=1,queued_digest=(SELECT digest FROM auth_sessions LIMIT 1),queued_at=clock_timestamp()`)
+	exec(t, f.pool, `UPDATE maintenance_plans SET state='queued',reason='QUEUED',queued_actor_id=actor_id,queued_actor_revision=1,queued_at=clock_timestamp()`)
 	exec(t, f.pool, `UPDATE wallet_application_requests SET snapshot=snapshot||'{"dispatch_state":"unknown"}'::jsonb`)
 	p, err = f.s.preflightStream(ctx, f.token, id(t), nil, archive.ID)
 	if err != nil || p.State != "blocked" || !slices.Contains(p.Blockers, "COLLECTION_ACTIVE") || !slices.Contains(p.Blockers, "MAINTENANCE_ACTIVE") || !slices.Contains(p.Blockers, "REMOTE_WRITE_UNCONFIRMED") {
