@@ -13,17 +13,11 @@ import (
 
 func readAttributedUsageFacts(ctx context.Context, tx pgx.Tx, access auth.Access, input AttributedUsageQuery, ids []int64,
 	location *time.Location, result AttributedUsageView, windows map[string][]UsageSelection) (AttributedUsageView, error) {
-	var complete bool
-	err := tx.QueryRow(ctx, `SELECT count(*)=cardinality($1::bigint[]) FROM usage_projection_progress
-		WHERE capture_id=ANY($1::bigint[]) AND complete`, ids).Scan(&complete)
+	hasTemporary, err := projectUsageForRead(ctx, tx, ids)
 	if err != nil {
 		return AttributedUsageView{}, err
 	}
-	if !complete {
-		result, err = readAttributedUsageFactsLegacy(ctx, tx, access, input, ids, location, result, windows)
-	} else {
-		result, err = readProjectedUsage(ctx, tx, access, input, ids, location, result, windows)
-	}
+	result, err = readProjectedUsage(ctx, tx, access, input, ids, location, result, windows, hasTemporary)
 	if err == nil {
 		result.Summary.roundMoney()
 		result.Assigned.roundMoney()
@@ -53,7 +47,7 @@ type projectedUsageSummary struct {
 }
 
 func readProjectedUsage(ctx context.Context, tx pgx.Tx, access auth.Access, input AttributedUsageQuery, ids []int64,
-	location *time.Location, result AttributedUsageView, windows map[string][]UsageSelection) (AttributedUsageView, error) {
+	location *time.Location, result AttributedUsageView, windows map[string][]UsageSelection, hasTemporary bool) (AttributedUsageView, error) {
 	scope, args, err := access.ScopeSQL(pgx.Identifier{"c", "account_id"}, pgx.Identifier{"a", "participant_id"}, 2)
 	if err != nil {
 		return AttributedUsageView{}, err
@@ -62,6 +56,13 @@ func readProjectedUsage(ctx context.Context, tx pgx.Tx, access auth.Access, inpu
 	param := func(value any, cast string) string {
 		args = append(args, value)
 		return "$" + strconv.Itoa(len(args)) + "::" + cast
+	}
+	projection := usageProjectionTable
+	if hasTemporary {
+		temporary := pgx.Identifier{"pg_temp", usageReadProjectionTable}.Sanitize()
+		// Backfill may finish a batch while this request is preparing the same facts.
+		projection = "(SELECT * FROM " + usageProjectionTable + " UNION ALL SELECT r.* FROM " + temporary +
+			" r WHERE NOT EXISTS (SELECT FROM " + usageProjectionTable + " p WHERE p.capture_id=r.capture_id AND p.upstream_id=r.upstream_id))"
 	}
 	predicate := "p.capture_id=ANY($1::bigint[]) AND " + scope
 	participantFilter := ""
@@ -137,7 +138,7 @@ func readProjectedUsage(ctx context.Context, tx pgx.Tx, access auth.Access, inpu
 	if input.Grain != "hour" {
 		days, begins, ends, labels := usageBucketBounds(result.StartAt, result.EndAt, input.Grain, location)
 		bucketEnds = labels
-		if windows != nil && input.Model == "" && input.APIKeyID == "" {
+		if !hasTemporary && windows != nil && input.Model == "" && input.APIKeyID == "" {
 			ready, segments, err = readyUsageDaySummaries(ctx, tx, ids, windows, labels)
 			if err != nil {
 				return AttributedUsageView{}, err
@@ -240,7 +241,7 @@ func readProjectedUsage(ctx context.Context, tx pgx.Tx, access auth.Access, inpu
 	// One statement keeps totals, duplicates and page selection on the same snapshot.
 	query := `WITH matched AS NOT MATERIALIZED (
 		SELECT p.*,a.participant_id,a.binding_id,a.participant_name,a.basis,a.participant_id IS NOT NULL AS assigned
-		FROM usage_fact_projections p JOIN usage_captures c ON c.id=p.capture_id
+		FROM ` + projection + ` p JOIN usage_captures c ON c.id=p.capture_id
 		JOIN usage_attributions a USING(capture_id,upstream_id) WHERE ` + predicate + `
 	)` + duplicateCandidates + summaryCTEs + `, summaries AS (
 		SELECT CASE ` + bucketLabel + `WHEN GROUPING(` + bucket + `)=0 THEN 'bucket'` + keyLabel + `

@@ -267,13 +267,31 @@ func testUsageDayResumesAndPublishes(t *testing.T, count int, spacing time.Durat
 		t.Fatal(err)
 	}
 	during, err := s.GetRecordedUsage(ctx, token, query)
-	if err != nil || during.View == nil || during.View.Summary.RequestCount != expected || during.Basis != next.Basis {
+	if err != nil || !reflect.DeepEqual(during, next) {
 		t.Fatal("partially backfilled capture changed its visible result", err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if worked, err := backfillUsageProjection(ctx, tx); err != nil || !worked {
+		_ = tx.Rollback(ctx)
+		t.Fatal("interrupted projection batch did not advance", err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	progress()
+	if after != 1000 || complete {
+		t.Fatal("rolled-back projection advanced the durable cursor", after, complete)
 	}
 	runProjectionStep(backfillUsageProjection)
 	progress()
 	if after != 1100 || !complete {
 		t.Fatal("usage projections did not resume after service reconstruction", after, complete)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM usage_fact_projections WHERE capture_id=$1`, captureID).Scan(&facts); err != nil || facts != count {
+		t.Fatal("projection marked an incomplete capture complete", facts, count, err)
 	}
 	runProjectionStep(buildUsageDaySummary)
 	afterSummary, err := s.GetRecordedUsage(ctx, token, query)

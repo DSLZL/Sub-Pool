@@ -144,7 +144,7 @@ func (s *Service) CaptureUsage(ctx context.Context, token string, input UsageCap
 	if err != nil {
 		return UsageCapture{}, err
 	}
-	if err = copyUsageProjection(ctx, tx, captureID, a.ID, facts); err != nil {
+	if err = copyUsageProjection(ctx, tx, pgx.Identifier{usageProjectionTable}, captureID, a.ID, facts); err != nil {
 		return UsageCapture{}, err
 	}
 	if err = markUsageProjectionComplete(ctx, tx, result.ID); err != nil {

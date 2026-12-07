@@ -57,6 +57,7 @@ func TestUsageDayWideCheckpointResumeAndDowngrade(t *testing.T) {
 	if _, err = s.QueueUsageDays(ctx, token, input); err != nil {
 		t.Fatal(err)
 	}
+	exec(t, pool, `UPDATE usage_day_jobs SET checkpoint='{"version":1,"verify_paging":true}' WHERE account_id=$1`, a.ID)
 	leader, err := pool.Acquire(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -123,6 +124,17 @@ func TestUsageDayWideCheckpointResumeAndDowngrade(t *testing.T) {
 		(SELECT count(*) FROM management_events WHERE action='usage.days.complete')`, *small.published, a.ID).Scan(&facts, &captures, &events)
 	if err != nil || facts != 2400 || captures != 1 || events != 1 {
 		t.Fatal("fallback duplicated or dropped published facts or events", facts, captures, events, err)
+	}
+
+	small.ranges = []usageDayRange{usageCalendarDay(day)}
+	small.checkpoint.Scope = small.ranges
+	small.checkpoint.VerifyPaging = true
+	fault.Store(2)
+	recheck, err := s.scanUsageDayBatch(ctx, small, storedConfig{Configuration: c}, storedAccount{ManagedAccount: a},
+		"api_key", fakesub2api.ManagementKey, time.Minute, time.Now().UTC(), false)
+	if err != nil || !recheck.reset || recheck.reason != "RATE_LIMITED" || recheck.checkpoint.Seen != 0 ||
+		recheck.checkpoint.VerifyPaging || recheck.checkpoint.pageSize() != usagePageSize {
+		t.Fatal("migrated anchored progress bypassed the original pagination restart", recheck, err)
 	}
 }
 

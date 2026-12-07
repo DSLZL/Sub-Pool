@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/auth"
 	"sub-pool/backend/internal/fakesub2api"
 )
@@ -98,9 +99,14 @@ func TestUsageHistoryReusesCapturedFactsWithCalendarMonthsAndCurrentScopes(t *te
 		t.Fatal("numeric history cursor did not cross 9/10")
 	}
 	exec(t, pool, `DELETE FROM usage_projection_progress; DELETE FROM usage_fact_projections`)
-	legacyView, err := s.GetUsageHistory(ctx, admin, query)
-	if err != nil || !reflect.DeepEqual(view, legacyView) {
-		t.Fatalf("projected usage differs from legacy read: %v\nprojected=%+v\nlegacy=%+v", err, view, legacyView)
+	pendingView, err := s.GetUsageHistory(ctx, admin, query)
+	if err != nil || !reflect.DeepEqual(view, pendingView) {
+		t.Fatalf("history changed while durable projections were absent: %v\nprojected=%+v\npending=%+v", err, view, pendingView)
+	}
+	var unchanged bool
+	if err := pool.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM usage_projection_progress)
+		AND NOT EXISTS(SELECT FROM usage_fact_projections)`).Scan(&unchanged); err != nil || !unchanged {
+		t.Fatal("history read modified durable projections", err)
 	}
 	for range 8 {
 		worked, err := s.processReadProjections(ctx)
@@ -119,6 +125,38 @@ func TestUsageHistoryReusesCapturedFactsWithCalendarMonthsAndCurrentScopes(t *te
 	if err != nil || !reflect.DeepEqual(view, rebuilt) {
 		t.Fatal("backfilled usage changed the history result", err)
 	}
+	t.Run("a batch published during the read is counted once", func(t *testing.T) {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		row := view.Records[0]
+		if _, err = tx.Exec(ctx, `DELETE FROM usage_fact_projections WHERE capture_id=$1 AND upstream_id=$2`, row.CaptureID, row.Fact.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(ctx, `UPDATE usage_projection_progress SET after_id=0,complete=false WHERE capture_id=$1`, row.CaptureID); err != nil {
+			t.Fatal(err)
+		}
+		capture, err := strconv.ParseInt(row.CaptureID, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids := []int64{capture}
+		if temporary, err := projectUsageForRead(ctx, tx, ids); err != nil || !temporary {
+			t.Fatal("the missing projection was not prepared for the read", err)
+		}
+		if worked, err := backfillUsageProjection(ctx, tx); err != nil || !worked {
+			t.Fatal("could not publish the same projection before the query", err)
+		}
+		from, until := row.Fact.CreatedAt, row.Fact.CreatedAt.Add(time.Nanosecond)
+		result := AttributedUsageView{StartAt: from, EndAt: until, QueryStartAt: &from, QueryEndAt: &until}
+		answer, err := readProjectedUsage(ctx, tx, auth.Access{AllData: true}, AttributedUsageQuery{After: "0", Grain: "day"},
+			ids, time.UTC, result, nil, true)
+		if err != nil || answer.Summary.RequestCount != "1" {
+			t.Fatal("the temporary and durable versions counted the same fact twice", answer.Summary, err)
+		}
+	})
 	t.Run("only matching cross-capture duplicates conflict", func(t *testing.T) {
 		tx, err := pool.Begin(ctx)
 		if err != nil {
@@ -140,7 +178,7 @@ func TestUsageHistoryReusesCapturedFactsWithCalendarMonthsAndCurrentScopes(t *te
 		}
 		firstID, _ := strconv.ParseInt(ca.ID, 10, 64)
 		secondID, _ := strconv.ParseInt(cb.ID, 10, 64)
-		if err := copyUsageProjection(ctx, tx, secondID, a.ID, []UsageFact{fact}); err != nil {
+		if err := copyUsageProjection(ctx, tx, pgx.Identifier{usageProjectionTable}, secondID, a.ID, []UsageFact{fact}); err != nil {
 			t.Fatal(err)
 		}
 		from, until := fact.CreatedAt, fact.CreatedAt.Add(time.Nanosecond)

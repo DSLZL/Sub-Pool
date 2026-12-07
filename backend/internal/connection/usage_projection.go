@@ -10,18 +10,22 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const usageProjectionTable = "usage_fact_projections"
+const usageReadProjectionTable = "usage_read_projection"
+const usageProjectionBatchSize = 1000
+
 func markUsageProjectionComplete(ctx context.Context, tx pgx.Tx, captureID string) error {
 	_, err := tx.Exec(ctx, `INSERT INTO usage_projection_progress(capture_id,complete) VALUES ($1,true)`, captureID)
 	return err
 }
 
-func copyUsageProjection(ctx context.Context, tx pgx.Tx, captureID int64, accountID string, facts []UsageFact) error {
+func copyUsageProjection(ctx context.Context, tx pgx.Tx, table pgx.Identifier, captureID int64, accountID string, facts []UsageFact) error {
 	if len(facts) == 0 {
 		return nil
 	}
 	columns := append([]string{"capture_id", "upstream_id", "account_id", "user_id", "api_key_id", "model",
 		"created_seconds", "created_nanoseconds", "billing_type"}, usageMeasures...)
-	_, err := tx.CopyFrom(ctx, pgx.Identifier{"usage_fact_projections"}, columns, pgx.CopyFromSlice(len(facts), func(i int) ([]any, error) {
+	_, err := tx.CopyFrom(ctx, table, columns, pgx.CopyFromSlice(len(facts), func(i int) ([]any, error) {
 		fact := facts[i]
 		id, err := strconv.ParseInt(fact.ID, 10, 64)
 		if err != nil {
@@ -71,7 +75,6 @@ func usageProjectionInt(value *string) (*int64, error) {
 }
 
 func backfillUsageProjection(ctx context.Context, tx pgx.Tx) (bool, error) {
-	const batchSize = 1000
 	var captureID, after int64
 	var accountID string
 	err := tx.QueryRow(ctx, `SELECT c.id,c.account_id,COALESCE(p.after_id,0)
@@ -85,13 +88,22 @@ func backfillUsageProjection(ctx context.Context, tx pgx.Tx) (bool, error) {
 		return false, err
 	}
 
-	// New facts, including appends to a staging capture, are projected in their own write transaction.
+	after, complete, err := copyUsageProjectionBatch(ctx, tx, pgx.Identifier{usageProjectionTable}, captureID, accountID, after)
+	if err != nil {
+		return false, err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO usage_projection_progress(capture_id,after_id,complete) VALUES ($1,$2,$3)
+		ON CONFLICT (capture_id) DO UPDATE SET after_id=EXCLUDED.after_id,complete=EXCLUDED.complete`, captureID, after, complete)
+	return err == nil, err
+}
+
+func copyUsageProjectionBatch(ctx context.Context, tx pgx.Tx, table pgx.Identifier, captureID int64, accountID string, after int64) (int64, bool, error) {
 	rows, err := tx.Query(ctx, `SELECT f.upstream_id,f.fact FROM usage_capture_facts f
 		WHERE f.capture_id=$1 AND f.upstream_id>$2 AND NOT EXISTS (
 			SELECT 1 FROM usage_fact_projections p WHERE p.capture_id=f.capture_id AND p.upstream_id=f.upstream_id)
-		ORDER BY f.upstream_id LIMIT $3`, captureID, after, batchSize)
+		ORDER BY f.upstream_id LIMIT $3`, captureID, after, usageProjectionBatchSize)
 	if err != nil {
-		return false, err
+		return after, false, err
 	}
 	defer rows.Close()
 	var facts []UsageFact
@@ -99,24 +111,54 @@ func backfillUsageProjection(ctx context.Context, tx pgx.Tx) (bool, error) {
 		var body []byte
 		var fact UsageFact
 		if err := rows.Scan(&after, &body); err != nil {
-			return false, err
+			return after, false, err
 		}
 		if err := json.Unmarshal(body, &fact); err != nil {
-			return false, err
+			return after, false, err
 		}
 		if fact.ID != strconv.FormatInt(after, 10) {
-			return false, fmt.Errorf("usage fact identity does not match its stored key")
+			return after, false, fmt.Errorf("usage fact identity does not match its stored key")
 		}
 		facts = append(facts, fact)
 	}
 	if err := rows.Err(); err != nil {
+		return after, false, err
+	}
+	if err := copyUsageProjection(ctx, tx, table, captureID, accountID, facts); err != nil {
+		return after, false, err
+	}
+	return after, len(facts) < usageProjectionBatchSize, nil
+}
+
+func projectUsageForRead(ctx context.Context, tx pgx.Tx, ids []int64) (bool, error) {
+	type capture struct {
+		ID      int64
+		Account string
+	}
+	rows, err := tx.Query(ctx, `SELECT c.id,c.account_id FROM usage_captures c WHERE c.id=ANY($1::bigint[])
+		AND NOT EXISTS (SELECT FROM usage_projection_progress p WHERE p.capture_id=c.id AND p.complete)`, ids)
+	if err != nil {
 		return false, err
 	}
-	if err := copyUsageProjection(ctx, tx, captureID, accountID, facts); err != nil {
+	captures, err := pgx.CollectRows(rows, pgx.RowToStructByPos[capture])
+	if err != nil || len(captures) == 0 {
 		return false, err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO usage_projection_progress(capture_id,after_id,complete) VALUES ($1,$2,$3)
-		ON CONFLICT (capture_id) DO UPDATE SET after_id=EXCLUDED.after_id,complete=EXCLUDED.complete`,
-		captureID, after, len(facts) < batchSize)
-	return err == nil, err
+	// Restore can publish captures before the durable projections have been rebuilt.
+	temporary := pgx.Identifier{"pg_temp", usageReadProjectionTable}
+	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE IF NOT EXISTS `+usageReadProjectionTable+
+		` (LIKE `+usageProjectionTable+` INCLUDING INDEXES) ON COMMIT DROP; TRUNCATE `+temporary.Sanitize()); err != nil {
+		return false, err
+	}
+	for _, c := range captures {
+		var after int64
+		var complete bool
+		for !complete {
+			after, complete, err = copyUsageProjectionBatch(ctx, tx, temporary, c.ID, c.Account, after)
+			if err != nil {
+				return false, err
+			}
+		}
+	}
+	return true, nil
 }

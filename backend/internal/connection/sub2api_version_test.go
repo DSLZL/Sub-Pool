@@ -2,7 +2,6 @@ package connection
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -12,7 +11,7 @@ import (
 )
 
 func TestConnectionModeIsIndependentOfVersion(t *testing.T) {
-	s, pool, token := setup(t)
+	s, _, token := setup(t)
 	ctx := context.Background()
 	fixture := fakesub2api.New(fakesub2api.Options{Version: "0.2.24"})
 	var modeOnly atomic.Bool
@@ -76,30 +75,12 @@ func TestConnectionModeIsIndependentOfVersion(t *testing.T) {
 	assertMode(keyResult, err)
 	assertVersion(keyResult, true)
 
-	keyResult.capability("version.read").Reason = "VERSION_UNVERIFIED"
-	*keyResult.capability("run_mode") = unknown("run_mode", "MODE_REQUIRES_JWT")
-	keyResult.RunMode = nil
-	legacy, err := json.Marshal(keyResult)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = pool.Exec(ctx, "UPDATE connection_config SET diagnostic=$1 WHERE singleton", legacy); err != nil {
-		t.Fatal(err)
-	}
 	view, err := s.Get(ctx, token)
 	if err != nil || view.Diagnostic == nil {
 		t.Fatalf("missing retained diagnostic: %v", err)
 	}
 	assertVersion(*view.Diagnostic, true)
-	if mode := checkByID(t, *view.Diagnostic, "run_mode"); view.Diagnostic.RunMode != nil || mode.Reason != "MODE_PROBE_REQUIRED" {
-		t.Fatalf("legacy diagnostic assumed a new mode: %+v", mode)
-	}
-	var persisted Diagnostic
-	if err := pool.QueryRow(ctx, "SELECT diagnostic FROM connection_config WHERE singleton").Scan(&persisted); err != nil ||
-		checkByID(t, persisted, "version.read").Reason != "VERSION_UNVERIFIED" ||
-		checkByID(t, persisted, "run_mode").Reason != "MODE_REQUIRES_JWT" {
-		t.Fatalf("readback rewrote the historical diagnostic: %v", err)
-	}
+	assertMode(*view.Diagnostic, nil)
 	if keyReads.Load() != 1 {
 		t.Fatal("reading the saved diagnostic queried the upstream", keyReads.Load())
 	}

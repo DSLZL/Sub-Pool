@@ -464,6 +464,7 @@ func TestNativeWeeklyCollectorDurablePaginationAndManagedRefresh(t *testing.T) {
 			'{windows,1,used_percent}',to_jsonb((n::numeric/20)::text)),
 			'{windows,1,reset_at}',to_jsonb($4::timestamptz)) ELSE snapshot END
 	FROM numbered CROSS JOIN base ORDER BY numbered.id`, published.Observation.ID, nativeWeeklyObservationLimit-1, cycleStart, cycleStart.Add(nativeWeek))
+	exec(t, db, `DELETE FROM weekly_observation_checkpoints WHERE account_id=$1`, a.ID)
 	use = 26.5
 	collectObservation(t, s, db, token, c, a)
 	started := time.Now()

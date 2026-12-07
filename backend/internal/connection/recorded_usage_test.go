@@ -130,7 +130,7 @@ func TestRecordedUsageSegmentsMatchExactClippedFacts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := readProjectedUsage(ctx, tx, access, input, []int64{id}, location, base, windows)
+		out, err := readProjectedUsage(ctx, tx, access, input, []int64{id}, location, base, windows, false)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -18,24 +18,25 @@ const (
 )
 
 type usageDayCheckpoint struct {
-	Version    int              `json:"version,omitempty"`
-	PageSize   int              `json:"page_size,omitempty"`
-	Anchored   bool             `json:"anchored"`
-	Anchor     int64            `json:"anchor"`
-	Total      int64            `json:"total"`
-	Seen       int64            `json:"seen"`
-	Last       int64            `json:"last"`
-	Stored     int64            `json:"stored"`
-	FirstPage  string           `json:"first_page,omitempty"`
-	LastPage   string           `json:"last_page"`
-	PinnedAt   time.Time        `json:"pinned_at"`
-	Scope      []usageDayRange  `json:"scope,omitempty"`
-	Coverage   []usageDayRange  `json:"coverage,omitempty"`
-	Omitted    usageDayRange    `json:"omitted"`
-	Weekly     *usageDayDemand  `json:"weekly,omitempty"`
-	WeeklyOnly bool             `json:"weekly_only,omitempty"`
-	Repair     []usageDayRepair `json:"repair,omitempty"`
-	NextRepair int              `json:"next_repair,omitempty"`
+	Version      int              `json:"version,omitempty"`
+	PageSize     int              `json:"page_size,omitempty"`
+	VerifyPaging bool             `json:"verify_paging,omitempty"`
+	Anchored     bool             `json:"anchored"`
+	Anchor       int64            `json:"anchor"`
+	Total        int64            `json:"total"`
+	Seen         int64            `json:"seen"`
+	Last         int64            `json:"last"`
+	Stored       int64            `json:"stored"`
+	FirstPage    string           `json:"first_page,omitempty"`
+	LastPage     string           `json:"last_page"`
+	PinnedAt     time.Time        `json:"pinned_at"`
+	Scope        []usageDayRange  `json:"scope,omitempty"`
+	Coverage     []usageDayRange  `json:"coverage,omitempty"`
+	Omitted      usageDayRange    `json:"omitted"`
+	Weekly       *usageDayDemand  `json:"weekly,omitempty"`
+	WeeklyOnly   bool             `json:"weekly_only,omitempty"`
+	Repair       []usageDayRepair `json:"repair,omitempty"`
+	NextRepair   int              `json:"next_repair,omitempty"`
 
 	SettlementCutoff *time.Time `json:"settlement_cutoff,omitempty"`
 }
@@ -83,6 +84,7 @@ func (p usageDayCheckpoint) pageSize() int {
 
 func (p usageDayCheckpoint) withPageSize(size int) usageDayCheckpoint {
 	p.Version, p.PageSize = 1, 0
+	p.VerifyPaging = false
 	if size == 500 || size == 1000 {
 		p.Version, p.PageSize = 2, size
 	}
@@ -167,9 +169,9 @@ func (s *Service) scanUsageDayBatch(ctx context.Context, j usageDayJob, c stored
 	switch {
 	case rebind:
 		*p, b.reset = p.restart().withPageSize(c.usageDayPageSize()), true
-	case p.Anchored && (revisit || p.Version != 1 && p.pageSize() == usagePageSize):
+	case p.Anchored && (revisit || p.VerifyPaging || p.Version != 1 && p.pageSize() == usagePageSize):
 		*p, b.reset = p.restart(), true
-	case p.Version == 0 && !p.Anchored:
+	case !p.Anchored && (p.Version == 0 || p.VerifyPaging):
 		*p = p.withPageSize(c.usageDayPageSize())
 	}
 	size := p.pageSize()

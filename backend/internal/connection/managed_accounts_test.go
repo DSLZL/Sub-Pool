@@ -145,6 +145,11 @@ func TestManagedLifecyclePreservesHistoryAndIsolatesSourcesAndResources(t *testi
 	if a.IdentityState != "verified" || a.CollectionState != "awaiting_collector" || a.ID == a.UpstreamID {
 		t.Fatal("local identity or collection prerequisite was inferred incorrectly")
 	}
+	var initialized bool
+	if err := pool.QueryRow(ctx, `SELECT complete AND source_id=$2 AND after_id=0 AND checkpoint IS NULL
+		FROM weekly_observation_checkpoints WHERE account_id=$1`, a.ID, a.SourceID).Scan(&initialized); err != nil || !initialized {
+		t.Fatal("adoption did not initialize the empty weekly observation checkpoint", err)
+	}
 	for _, id := range []int{1, 3} {
 		if _, err := s.Adopt(ctx, token, AdoptInput{SourceID: *c.SourceID, ConnectionRevision: c.Revision, UpstreamID: strconv.Itoa(id), Name: "Duplicate", SourceMode: "active"}); !errors.Is(err, auth.ErrConflict) {
 			t.Fatal("duplicate upstream/resource identity was allowed")

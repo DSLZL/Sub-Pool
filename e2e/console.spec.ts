@@ -1586,14 +1586,11 @@ test("周额度原生链路从可信估算到次周预发", async ({ page }) => 
     }
   });
 
-  await test.step("C1 已暂停的旧设置由管理员保存原开关恢复", async () => {
-    await app.useLegacyWeeklyWalletControl(contract.pool_id);
-    expect(await status()).toMatchObject({ state: "paused", enabled: true, auto_allocate: false, entries: [] });
+  await test.step("首周容量校验最多两位小数", async () => {
     await page.goto(app.origin + "/console/pools");
     await tab(page, "额度池与份额").click();
     await button(page, "周额度发放").click();
     const dialog = page.getByRole("dialog");
-    await expect(dialog.getByText("待重新确认", { exact: true })).toBeVisible();
     const capacity = dialog.getByLabel(/首周容量/);
     await capacity.fill("30.833");
     await expect(dialog.getByRole("alert")).toHaveText("首周容量最多保留两位小数。");

@@ -220,7 +220,7 @@ func saveUsageDayCapture(ctx context.Context, tx pgx.Tx, job *usageDayJob, accou
 		if err != nil {
 			return err
 		}
-		if err := copyUsageProjection(ctx, tx, id, account.ID, batch.facts); err != nil {
+		if err := copyUsageProjection(ctx, tx, pgx.Identifier{usageProjectionTable}, id, account.ID, batch.facts); err != nil {
 			return err
 		}
 		if err := attributeUsage(ctx, tx, *job.workCapture, account.SourceID, batch.facts); err != nil {

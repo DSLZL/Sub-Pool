@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -750,9 +751,17 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 	}
 	s.UpstreamWritesDisabled = false
 	if !manual {
+		migration, err := os.ReadFile("../database/migrations/051_migrate_weekly_wallet_source_continuity.sql")
+		if err != nil {
+			t.Fatal(err)
+		}
 		legacy := `UPDATE pools SET weekly_wallet=weekly_wallet-'source_continuity' WHERE id=$1`
 		exec(t, db, legacy, pool.PoolID)
+		exec(t, db, string(migration))
 		before := status()
+		if before.State != "enabled" {
+			t.Fatal("eligible old weekly settings did not migrate", before)
+		}
 		saved, err := s.Save(ctx, token, SaveInput{Revision: c.Revision, BaseURL: server.URL + "/", CredentialAction: "keep"})
 		if err != nil || saved.SourceChanged || !equalStringPtr(c.SourceID, saved.Configuration.SourceID) || saved.Configuration.Revision == c.Revision {
 			t.Fatal("same-source save did not advance the configuration", saved, err)
@@ -764,6 +773,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 
 		// Reproduce settings already paused by a revision change before the upgrade.
 		exec(t, db, legacy, pool.PoolID)
+		exec(t, db, string(migration))
 		c = save(t, s, token, server.URL)
 		collectObservation(t, s, db, token, c, a)
 		step()

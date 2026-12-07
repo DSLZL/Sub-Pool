@@ -658,7 +658,7 @@ func (u *upstreamClient) readRunMode(ctx context.Context, base, kind, secret str
 		return u.readKeyRunMode(ctx, base, secret)
 	}
 	if kind != "bearer" {
-		return nil, unknown("run_mode", "MODE_REQUIRES_JWT")
+		return nil, unknown("run_mode", "MODE_PROBE_REQUIRED")
 	}
 	body, check := u.get(ctx, base, "/api/v1/auth/me", kind, secret, "run_mode", true)
 	if check.State != "available" {
@@ -670,15 +670,6 @@ func (u *upstreamClient) readRunMode(ctx context.Context, base, kind, secret str
 		return nil, invalid(check)
 	}
 	return &mode, check
-}
-
-func (d *Diagnostic) projectLegacyModeChecks() {
-	if check := d.capability("version.read"); check != nil && check.State == "available" && check.Reason == "VERSION_UNVERIFIED" {
-		check.Reason = "VERIFIED_READ"
-	}
-	if check := d.capability("run_mode"); check != nil && check.State == "unverified" && check.Reason == "MODE_REQUIRES_JWT" {
-		check.Reason = "MODE_PROBE_REQUIRED"
-	}
 }
 
 func (u *upstreamClient) readKeyRunMode(ctx context.Context, base, secret string) (*string, Check) {

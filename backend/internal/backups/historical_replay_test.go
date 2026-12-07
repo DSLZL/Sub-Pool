@@ -236,6 +236,20 @@ func TestCurrentRestoreAcceptsHistoricalMigrationCheckpoints(t *testing.T) {
 			if _, err = tx.Exec(ctx, `UPDATE `+historical.table("auth_users")+` SET revision=7`); err != nil {
 				t.Fatal(err)
 			}
+			legacyProjection := version == 42 || version == 44
+			if legacyProjection {
+				if _, err = tx.Exec(ctx, `UPDATE connection_config SET diagnostic='{"checks":[
+					{"id":"version.read","state":"available","reason":"VERSION_UNVERIFIED"}]}';
+					UPDATE usage_day_jobs SET checkpoint='{"anchored":true,"anchor":9007199254740993,
+						"total":12,"seen":7,"last":6,"stored":4,"last_page":"proof"}';
+					UPDATE managed_accounts SET snapshot=snapshot||'{"account":{"platform":"openai","type":"oauth"}}';
+					UPDATE pools p SET weekly_wallet=jsonb_build_object('revision','2','enabled',true,'account_id',a.account_id,
+						'source_id',c.source_id,'connection_revision',c.revision::text)
+					FROM pool_contracts pc JOIN pool_contract_accounts a ON a.contract_id=pc.id CROSS JOIN connection_config c
+					WHERE pc.pool_id=p.id AND pc.revision=p.revision AND c.singleton`); err != nil {
+					t.Fatal(err)
+				}
+			}
 			excluded := archiveExclusions(historical)
 			allowed := version != 43
 			if !allowed {
@@ -298,6 +312,16 @@ func TestCurrentRestoreAcceptsHistoricalMigrationCheckpoints(t *testing.T) {
 					}
 					if !reflect.DeepEqual(receipt.Sequences, want.sequences) {
 						t.Error("upgraded candidate sequence continuations differ")
+					}
+					if legacyProjection {
+						var normalized bool
+						if err := candidate.QueryRow(ctx, `SELECT (SELECT diagnostic #>> '{checks,0,reason}'='VERIFIED_READ' FROM `+
+							tempTable("connection_config")+`) AND (SELECT bool_and(weekly_wallet @> '{"source_continuity":true}'::jsonb) FROM `+
+							tempTable("pools")+`) AND ($1 OR EXISTS(SELECT FROM `+tempTable("usage_day_jobs")+`
+							WHERE checkpoint @> '{"version":1,"verify_paging":true,"anchor":9007199254740993,"seen":7}'))`,
+							format == lightScope).Scan(&normalized); err != nil || !normalized {
+							t.Fatal("legacy archive lost its verified diagnostics, checkpoint or source continuity", err)
+						}
 					}
 				})
 			}

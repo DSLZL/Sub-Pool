@@ -276,6 +276,10 @@ func (s *Service) Adopt(ctx context.Context, token string, input AdoptInput) (Ad
 		if _, err = tx.Exec(ctx, `INSERT INTO managed_accounts(id,source_id,upstream_id,name,monitoring,source_mode,identity_state,resource_fingerprint,snapshot,read_check,last_attempt_at,observed_at,observed_connection_revision,created_at,saved_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11,$12,$11,$11)`, localID, input.SourceID, input.UpstreamID, input.Name, input.Monitoring, input.SourceMode, observation.identity, observation.fingerprint, snapshot, read, now, c.Revision); err != nil {
 			return Adoption{}, accountFailure(err)
 		}
+		if _, err = tx.Exec(ctx, `INSERT INTO weekly_observation_checkpoints(account_id,source_id,complete) VALUES ($1,$2,true)`,
+			localID, input.SourceID); err != nil {
+			return Adoption{}, err
+		}
 		a, err := readManaged(ctx, tx, localID, c, false)
 		if err != nil {
 			return Adoption{}, err
