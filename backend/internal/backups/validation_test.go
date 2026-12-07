@@ -5,164 +5,144 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"slices"
 	"strings"
 	"testing"
 )
 
-func cloneSnapshot(t *testing.T, source snapshot) snapshot {
+func decodeStreamForTest(t *testing.T, raw []byte) ([]byte, streamFooter) {
 	t.Helper()
-	body, err := json.Marshal(source)
+	decoder, err := newStreamDecoder(bytes.NewReader(raw), fixtureKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out snapshot
-	if err = json.Unmarshal(body, &out); err != nil {
+	body, err := io.ReadAll(decoder)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return out
-}
-func changeRow(t *testing.T, data *snapshot, table, key string, value json.RawMessage) {
-	t.Helper()
-	for i := range data.Tables {
-		if data.Tables[i].Name == table {
-			var row map[string]json.RawMessage
-			if json.Unmarshal(data.Tables[i].Rows[0], &row) != nil {
-				t.Fatal("fixture row unavailable")
-			}
-			row[key] = value
-			data.Tables[i].Rows[0], _ = json.Marshal(row)
-			return
-		}
+	footer, err := decoder.finish()
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatal("fixture table unavailable", table)
+	return body, footer
 }
 
-func TestUploadedArchiveTrustBoundariesAndNativeConstraints(t *testing.T) {
+func TestBackupHTTPValidatesUploadedArchive(t *testing.T) {
 	f := setup(t)
+	h, cookie := browser(t, f)
+	ctx := context.Background()
 	savedConnection(t, f)
-	file := export(t, f, true)
-	source, err := f.s.unprotect(file.Content)
-	if err != nil {
-		t.Fatal(err)
+	exec(t, f.pool, `INSERT INTO auth_login_limits(bucket,window_start) VALUES($1,clock_timestamp())`, strings.Repeat("x", 100000))
+	archive := export(t, f, true)
+	raw := downloadBytes(t, f, archive.ID, "")
+	if len(raw) <= 65536 {
+		t.Fatal("fixture must be larger than metadata request limit")
 	}
-	cases := []struct {
-		name string
-		edit func(*snapshot)
-		want error
+	body, footer := decodeStreamForTest(t, raw)
+	encode := func(t *testing.T, body []byte, footer streamFooter, key []byte) []byte {
+		t.Helper()
+		var out bytes.Buffer
+		writer, err := newStreamEncoder(&out, key, fullScope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = writer.Write(body); err != nil {
+			t.Fatal(err)
+		}
+		footer.BodySHA256 = hash(body)
+		if err = writer.finish(footer); err != nil {
+			t.Fatal(err)
+		}
+		return out.Bytes()
+	}
+	replace := func(from, to string) []byte {
+		t.Helper()
+		if len(from) != len(to) || !bytes.Contains(body, []byte(from)) {
+			t.Fatal("fixture field missing or row length changed", from)
+		}
+		return bytes.Replace(body, []byte(from), []byte(to), 1)
+	}
+	uploadError := func(t *testing.T, h *Handler, input io.Reader, status int, code string) {
+		t.Helper()
+		response := serveBackupRequest(h, uploadRequest(id(t), input), cookie, "", testOrigin)
+		var failure struct{ Code string }
+		if response.Code != status || json.Unmarshal(response.Body.Bytes(), &failure) != nil || failure.Code != code {
+			t.Fatal("unexpected upload response", response.Code, response.Body.String())
+		}
+	}
+
+	for _, c := range []struct {
+		name, from, to string
 	}{
-		{"future format", func(d *snapshot) { d.Format = "future" }, ErrSchema},
-		{"migration mismatch", func(d *snapshot) {
-			for k := range d.Migrations {
-				d.Migrations[k] = strings.Repeat("a", 64)
-				break
-			}
-		}, ErrSchema},
-		{"runtime inclusion", func(d *snapshot) { d.Excluded = d.Excluded[1:] }, ErrSchema},
-		{"missing table", func(d *snapshot) { d.Tables = d.Tables[1:] }, ErrSchema},
-		{"duplicate table", func(d *snapshot) { d.Tables[1] = d.Tables[0] }, ErrSchema},
-		{"unknown column", func(d *snapshot) { d.Tables[0].Columns = append(d.Tables[0].Columns, "unexpected") }, ErrSchema},
-		{"missing singleton", func(d *snapshot) {
-			for i := range d.Tables {
-				if d.Tables[i].Name == "monitoring_config" {
-					d.Tables[i].Rows = []json.RawMessage{}
-				}
-			}
-		}, ErrInvalid},
-		{"missing row field", func(d *snapshot) {
-			for i := range d.Tables {
-				if d.Tables[i].Name == "auth_users" {
-					d.Tables[i].Rows[0] = json.RawMessage(`{"id":"missing"}`)
-				}
-			}
-		}, ErrInvalid},
-		{"duplicate row field", func(d *snapshot) {
-			for i := range d.Tables {
-				if d.Tables[i].Name == "auth_users" {
-					row := d.Tables[i].Rows[0]
-					d.Tables[i].Rows[0] = append(json.RawMessage(`{"id":"duplicate",`), row[1:]...)
-				}
-			}
-		}, ErrInvalid},
-		{"native unique", func(d *snapshot) {
-			for i := range d.Tables {
-				if d.Tables[i].Name == "auth_users" {
-					d.Tables[i].Rows = append(d.Tables[i].Rows, d.Tables[i].Rows[0])
-				}
-			}
-		}, ErrInvalid},
-		{"native check", func(d *snapshot) { changeRow(t, d, "auth_users", "role", json.RawMessage(`"owner"`)) }, ErrInvalid},
-		{"native foreign key", func(d *snapshot) { changeRow(t, d, "auth_events", "user_id", json.RawMessage(`"`+id(t)+`"`)) }, ErrInvalid},
-		{"no recoverable administrator", func(d *snapshot) { changeRow(t, d, "auth_users", "enabled", json.RawMessage(`false`)) }, ErrInvalid},
-		{"sequence below imported identity", func(d *snapshot) {
-			for i := range d.Sequences {
-				if d.Sequences[i].Table == "auth_events" {
-					d.Sequences[i].Next = "1"
-				}
-			}
-		}, ErrInvalid},
-		{"false secret policy", func(d *snapshot) { d.IncludeSecrets = false }, ErrInvalid},
-	}
-	for _, test := range cases {
-		t.Run(test.name, func(t *testing.T) {
-			data := cloneSnapshot(t, source)
-			test.edit(&data)
-			content, e := f.s.protect(data)
-			if e != nil {
-				t.Fatal(e)
-			}
-			if _, e = f.s.Preflight(context.Background(), f.token, id(t), content); !errors.Is(e, test.want) {
-				t.Fatal("unsafe archive was not rejected", e)
-			}
+		{"unknown column", `"role":`, `"r0le":`},
+		{"native check", `"role":"admin"`, `"role":"owner"`},
+		{"native foreign key", `"user_id":"` + f.admin.ID + `"`, `"user_id":"` + id(t) + `"`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			invalid := encode(t, replace(c.from, c.to), footer, fixtureKey)
+			uploadError(t, h, bytes.NewReader(invalid), 400, "BACKUP_INVALID")
 		})
 	}
-	t.Run("damaged or incomplete ciphertext", func(t *testing.T) {
-		changed := "A"
-		if file.Content[len(fileHeader)] == 'A' {
-			changed = "B"
-		}
-		bad := []string{"other\n" + file.Content, file.Content[:len(file.Content)-8], strings.Replace(file.Content, "\n", "\r\n", 1), file.Content + " ", file.Content[:len(fileHeader)] + changed + file.Content[len(fileHeader)+1:]}
-		for _, content := range bad {
-			if _, e := f.s.Preflight(context.Background(), f.token, id(t), content); !errors.Is(e, ErrInvalid) {
-				t.Fatal("corrupt material accepted", e)
+	for _, c := range []struct {
+		name string
+		edit func(*streamFooter)
+	}{
+		{"header footer mismatch", func(f *streamFooter) { f.Manifest.Scope = lightScope }},
+		{"excluded runtime table missing", func(f *streamFooter) { f.Manifest.Excluded = f.Manifest.Excluded[1:] }},
+		{"missing table", func(f *streamFooter) { f.Manifest.Tables = f.Manifest.Tables[1:] }},
+		{"duplicate table", func(f *streamFooter) { f.Manifest.Tables[1] = f.Manifest.Tables[0] }},
+		{"unsubstantiated row count", func(f *streamFooter) { f.Manifest.Rows = "1000000000" }},
+		{"invalid sequence restart", func(f *streamFooter) {
+			for i, seq := range f.Sequences {
+				if seq.Table == "auth_events" {
+					f.Sequences[i].Next = "1"
+				}
 			}
-		}
-	})
-	t.Run("wrong or missing key", func(t *testing.T) {
-		wrong := *f.s
-		wrong.aead, _ = newAEAD(bytes.Repeat([]byte{7}, 32))
-		if _, e := wrong.Preflight(context.Background(), f.token, id(t), file.Content); !errors.Is(e, ErrInvalid) {
-			t.Fatal("wrong key accepted", e)
-		}
-		wrong.aead = nil
-		if _, e := wrong.Export(context.Background(), f.token, id(t), true); !errors.Is(e, ErrKey) {
-			t.Fatal("unprotected export allowed", e)
-		}
-	})
-	t.Run("bounded file and plaintext", func(t *testing.T) {
-		if _, e := f.s.Preflight(context.Background(), f.token, id(t), strings.Repeat("x", maxFile+1)); !errors.Is(e, ErrLimit) {
-			t.Fatal("oversize file accepted", e)
-		}
-		data := cloneSnapshot(t, source)
-		data.Tables[0].Rows = []json.RawMessage{json.RawMessage(`{"oversize":"` + strings.Repeat("x", maxPlaintext) + `"}`)}
-		if _, e := f.s.protect(data); !errors.Is(e, ErrLimit) {
-			t.Fatal("snapshot was truncated or limit ignored", e)
-		}
-		data = cloneSnapshot(t, source)
-		data.Tables[0].Rows = make([]json.RawMessage, maxTableRows+1)
-		content, e := f.s.protect(data)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if _, e = f.s.Preflight(context.Background(), f.token, id(t), content); !errors.Is(e, ErrLimit) {
-			t.Fatal("row limit ignored", e)
-		}
-	})
-	var plans int
-	if err = f.pool.QueryRow(context.Background(), `SELECT count(*) FROM restore_plans`).Scan(&plans); err != nil || plans != 0 {
-		t.Fatal("invalid material created a restore intent", plans, err)
+		}},
+		{"secret removal claim", func(f *streamFooter) { f.Manifest.IncludeSecrets = false }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			wrong := footer
+			wrong.Manifest.Tables = slices.Clone(footer.Manifest.Tables)
+			wrong.Sequences = slices.Clone(footer.Sequences)
+			c.edit(&wrong)
+			uploadError(t, h, bytes.NewReader(encode(t, body, wrong, fixtureKey)), 400, "BACKUP_INVALID")
+		})
 	}
-	if _, err = f.identity.Current(context.Background(), f.token, false); err != nil {
-		t.Fatal("invalid material changed current identities", err)
+	hashMismatch := replace(footer.Migrations["migrations/001_auth.sql"], strings.Repeat("f", 64))
+	uploadError(t, h, bytes.NewReader(encode(t, hashMismatch, footer, fixtureKey)), 409, "BACKUP_SCHEMA_INCOMPATIBLE")
+	wrongKey := encode(t, body, footer, bytes.Repeat([]byte{7}, len(fixtureKey)))
+	uploadError(t, h, bytes.NewReader(wrongKey), 400, "BACKUP_INVALID")
+	badHeader := bytes.Clone(raw)
+	badHeader[0] = 'X'
+	uploadError(t, h, bytes.NewReader(badHeader), 400, "BACKUP_INVALID")
+	badVersion := bytes.Clone(raw)
+	badVersion[len(streamHeader)-2] = '9'
+	uploadError(t, h, bytes.NewReader(badVersion), 409, "BACKUP_SCHEMA_INCOMPATIBLE")
+	uploadError(t, h, bytes.NewReader(raw[:len(raw)-1]), 400, "BACKUP_INVALID")
+	uploadError(t, h, bytes.NewReader(append(bytes.Clone(raw), 0)), 400, "BACKUP_INVALID")
+
+	bounded := *f.s
+	bounded.MaxBytes = int64(len(raw) - 1)
+	boundedHTTP := &Handler{Service: &bounded, Boundary: h.Boundary}
+	uploadError(t, boundedHTTP, bytes.NewReader(raw), 413, "BACKUP_LIMIT_EXCEEDED")
+	uploadError(t, boundedHTTP, io.NopCloser(bytes.NewReader(raw)), 413, "BACKUP_LIMIT_EXCEEDED")
+	noKey := *f.s
+	noKey.key, noKey.aead = nil, nil
+	uploadError(t, &Handler{Service: &noKey, Boundary: h.Boundary}, bytes.NewReader(raw), 503, "SECRET_STORAGE_UNAVAILABLE")
+	if _, err := noKey.export(ctx, f.token, id(t), true, fullScope); !errors.Is(err, ErrKey) {
+		t.Fatal("export without a key was allowed", err)
+	}
+	var plans, blobs int
+	if err := f.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM restore_plans),(SELECT count(*) FROM backup_blobs)`).Scan(&plans, &blobs); err != nil || plans != 0 || blobs != 1 {
+		t.Fatal("rejected upload persisted payloads or plans", plans, blobs, err)
+	}
+	w := serveBackupRequest(h, uploadRequest(id(t), bytes.NewReader(raw)), cookie, "", testOrigin)
+	var p Plan
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.State != "ready" || p.BeforeArchiveID == nil ||
+		p.SourceBytes == nil || *p.SourceBytes != archive.Bytes || p.FileSHA256 != archive.FileSHA256 {
+		t.Fatal("complete streamed file was not accepted", w.Code, w.Body.String())
 	}
 }
 
@@ -170,38 +150,24 @@ func TestPhysicalSchemaAndSecretOmissionAreReal(t *testing.T) {
 	f := setup(t)
 	savedConnection(t, f)
 	exec(t, f.pool, `UPDATE notification_config SET secret=decode('010203','hex')`)
-	file := export(t, f, false)
-	data, err := f.s.unprotect(file.Content)
-	if err != nil {
-		t.Fatal(err)
+	archive := export(t, f, false)
+	raw := downloadBytes(t, f, archive.ID, "")
+	p := preflight(t, f, raw)
+	if p.Source.IncludeSecrets {
+		t.Fatal("export did not honor secret omission")
 	}
-	for _, table := range data.Tables {
-		if table.Name == "connection_config" || table.Name == "notification_config" {
-			var row map[string]json.RawMessage
-			if json.Unmarshal(table.Rows[0], &row) != nil || string(row["secret"]) != "null" {
-				t.Fatal("secret was included against policy")
-			}
-			if table.Name == "connection_config" && string(row["credential_kind"]) != "null" {
-				t.Fatal("incomplete secret omission")
-			}
-		}
+	_, before := decodeStreamForTest(t, downloadBytes(t, f, *p.BeforeArchiveID, ""))
+	if !before.Manifest.IncludeSecrets || streamBasis(before) != p.TargetBasis {
+		t.Fatal("before-image did not capture the target including secrets")
 	}
-	p := preflight(t, f, file)
-	before, err := f.s.GetFile(context.Background(), f.token, *p.BeforeArchiveID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	beforeData, err := f.s.unprotect(before.Content)
-	if err != nil || !beforeData.IncludeSecrets {
-		t.Fatal("before-image discarded current secrets", err)
-	}
+	ctx := context.Background()
 	exec(t, f.pool, `ALTER TABLE system_settings ADD COLUMN unexpected text`)
-	if _, err = f.s.Preflight(context.Background(), f.token, id(t), file.Content); !errors.Is(err, ErrSchema) {
+	if _, err := f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(raw)); !errors.Is(err, ErrSchema) {
 		t.Fatal("changed physical schema accepted", err)
 	}
 	exec(t, f.pool, `ALTER TABLE system_settings DROP COLUMN unexpected`)
 	exec(t, f.pool, `CREATE TABLE unknown_business(id bigint PRIMARY KEY)`)
-	if _, err = f.s.Export(context.Background(), f.token, id(t), false); !errors.Is(err, ErrSchema) {
+	if _, err := f.s.export(ctx, f.token, id(t), false, fullScope); !errors.Is(err, ErrSchema) {
 		t.Fatal("unknown business table silently omitted", err)
 	}
 }

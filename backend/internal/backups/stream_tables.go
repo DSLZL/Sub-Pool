@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -97,22 +96,9 @@ func captureStream(ctx context.Context, tx pgx.Tx, shape schema, scope string, s
 		}
 		total += count
 		footer.Manifest.Tables = append(footer.Manifest.Tables, TableCount{Name: name, Rows: strconv.FormatInt(count, 10)})
-		for _, c := range t.Columns {
-			if c.Sequence == nil {
-				continue
-			}
-			var last int64
-			var called bool
-			if err = tx.QueryRow(ctx, `SELECT last_value,is_called FROM `+ident(shape.Namespace, c.Sequence.Name)).Scan(&last, &called); err != nil {
-				return footer, err
-			}
-			if called {
-				if last == math.MaxInt64 {
-					return footer, ErrLimit
-				}
-				last++
-			}
-			footer.Sequences = append(footer.Sequences, sequenceNext{Table: name, Column: c.Name, Next: strconv.FormatInt(last, 10)})
+		footer.Sequences, err = readSequenceHeads(ctx, tx, shape, name, footer.Sequences)
+		if err != nil {
+			return footer, err
 		}
 	}
 	footer.Manifest.Rows = strconv.FormatInt(total, 10)

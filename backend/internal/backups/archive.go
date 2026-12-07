@@ -25,7 +25,6 @@ const fileFormat = "sub-pool-pg-v1"
 const fileHeader = "SUB-POOL-PG-BACKUP/1\n"
 const maxPlaintext = 8 << 20
 const maxFile = 12 << 20
-const maxJSON = 16 << 20
 const maxTableRows = 100000
 const maxTotalRows = 250000
 
@@ -86,27 +85,6 @@ func newAEAD(key []byte) (cipher.AEAD, error) {
 	}
 	return secretbox.New(key)
 }
-func (s *Service) protect(data snapshot) (string, error) {
-	if s.aead == nil {
-		return "", ErrKey
-	}
-	body, err := json.Marshal(data)
-	if err != nil {
-		return "", err
-	}
-	if len(body) > maxPlaintext {
-		return "", ErrLimit
-	}
-	encrypted, err := secretbox.Seal(s.aead, body, []byte(fileHeader))
-	if err != nil {
-		return "", err
-	}
-	file := fileHeader + base64.StdEncoding.EncodeToString(encrypted) + "\n"
-	if len(file) > maxFile {
-		return "", ErrLimit
-	}
-	return file, nil
-}
 func (s *Service) unprotect(file string) (snapshot, error) {
 	var data snapshot
 	if s.aead == nil {
@@ -154,8 +132,9 @@ func rowFields(body json.RawMessage, columns []string) bool {
 	return err == nil && len(fields) == len(columns)
 }
 
-func capture(ctx context.Context, tx pgx.Tx, shape schema, includeSecrets bool) (snapshot, error) {
-	data := snapshot{Format: fileFormat, IncludeSecrets: includeSecrets, SchemaFingerprint: shape.Fingerprint, Migrations: shape.Migrations, Excluded: append([]string{}, archiveExclusions(shape)...), Tables: []tableData{}, Sequences: []sequenceNext{}}
+// An existing v1 plan compares the original JSON digest.
+func captureLegacySnapshot(ctx context.Context, tx pgx.Tx, shape schema) (snapshot, error) {
+	data := snapshot{Format: fileFormat, IncludeSecrets: true, SchemaFingerprint: shape.Fingerprint, Migrations: shape.Migrations, Excluded: append([]string{}, archiveExclusions(shape)...), Tables: []tableData{}, Sequences: []sequenceNext{}}
 	if _, err := tx.Exec(ctx, `SET LOCAL TIME ZONE 'UTC'`); err != nil {
 		return data, err
 	}
@@ -177,20 +156,6 @@ func capture(ctx context.Context, tx pgx.Tx, shape schema, includeSecrets bool) 
 				break
 			}
 			row := json.RawMessage(raw)
-			if !includeSecrets && (name == "connection_config" || name == "notification_config") {
-				var fields map[string]json.RawMessage
-				if err = json.Unmarshal(row, &fields); err != nil {
-					break
-				}
-				fields["secret"] = json.RawMessage("null")
-				if name == "connection_config" {
-					fields["credential_kind"] = json.RawMessage("null")
-				}
-				row, err = json.Marshal(fields)
-				if err != nil {
-					break
-				}
-			}
 			bytesRead += len(row)
 			totalRows++
 			if bytesRead > maxPlaintext || totalRows > maxTotalRows || len(item.Rows) >= maxTableRows {
@@ -210,22 +175,9 @@ func capture(ctx context.Context, tx pgx.Tx, shape schema, includeSecrets bool) 
 		if slices.Contains(singletonTables, name) && len(item.Rows) != 1 {
 			return data, ErrInvalid
 		}
-		for _, c := range t.Columns {
-			if c.Sequence == nil {
-				continue
-			}
-			var last int64
-			var called bool
-			if err = tx.QueryRow(ctx, `SELECT last_value,is_called FROM `+ident(shape.Namespace, c.Sequence.Name)).Scan(&last, &called); err != nil {
-				return data, err
-			}
-			if called {
-				if last == math.MaxInt64 {
-					return data, ErrLimit
-				}
-				last++
-			}
-			data.Sequences = append(data.Sequences, sequenceNext{Table: name, Column: c.Name, Next: strconv.FormatInt(last, 10)})
+		data.Sequences, err = readSequenceHeads(ctx, tx, shape, name, data.Sequences)
+		if err != nil {
+			return data, err
 		}
 	}
 	body, err := json.Marshal(data)
@@ -236,6 +188,27 @@ func capture(ctx context.Context, tx pgx.Tx, shape schema, includeSecrets bool) 
 		return data, ErrLimit
 	}
 	return data, nil
+}
+
+func readSequenceHeads(ctx context.Context, tx pgx.Tx, shape schema, table string, sequences []sequenceNext) ([]sequenceNext, error) {
+	for _, c := range shape.Tables[table].Columns {
+		if c.Sequence == nil {
+			continue
+		}
+		var last int64
+		var called bool
+		if err := tx.QueryRow(ctx, `SELECT last_value,is_called FROM `+ident(shape.Namespace, c.Sequence.Name)).Scan(&last, &called); err != nil {
+			return nil, err
+		}
+		if called {
+			if last == math.MaxInt64 {
+				return nil, ErrLimit
+			}
+			last++
+		}
+		sequences = append(sequences, sequenceNext{Table: table, Column: c.Name, Next: strconv.FormatInt(last, 10)})
+	}
+	return sequences, nil
 }
 
 func manifest(data snapshot) Manifest {

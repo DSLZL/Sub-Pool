@@ -7,7 +7,6 @@ import (
 	"errors"
 	"regexp"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -15,7 +14,6 @@ import (
 	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/auth"
 	"sub-pool/backend/internal/database"
-	"sub-pool/backend/internal/identifier"
 )
 
 var objectID = regexp.MustCompile(`^[A-Za-z0-9_-]{21}[AQgw]$`)
@@ -55,7 +53,6 @@ type Archive struct {
 type File struct {
 	Archive  Archive `json:"archive"`
 	Filename string  `json:"filename"`
-	Content  string  `json:"content,omitempty"`
 }
 type Catalog struct {
 	Version      string    `json:"version"`
@@ -153,28 +150,8 @@ func journal(ctx context.Context, tx pgx.Tx, actor *string, task *string, action
 	return err
 }
 
-func (s *Service) saveArchive(ctx context.Context, tx pgx.Tx, actor auth.Identity, id, kind string, data snapshot) (Archive, error) {
-	file, err := s.protect(data)
-	if err != nil {
-		return Archive{}, err
-	}
-	body, err := json.Marshal(manifest(data))
-	if err != nil {
-		return Archive{}, err
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO backup_archives(id,kind,created_at,actor_id,actor_username,include_secrets,source_cutoff,file_sha256,file,manifest) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, id, kind, time.Now().UTC(), actor.ID, actor.Username, data.IncludeSecrets, data.CreatedAt, hash([]byte(file)), file, body)
-	if err != nil {
-		return Archive{}, err
-	}
-	return scanArchive(tx.QueryRow(ctx, `SELECT `+archiveColumns+` FROM backup_archives WHERE id=$1`, id))
-}
-
-func (s *Service) Export(ctx context.Context, token, id string, includeSecrets bool) (Archive, error) {
-	return s.export(ctx, token, id, includeSecrets, "")
-}
-
 func (s *Service) export(ctx context.Context, token, id string, includeSecrets bool, scope string) (Archive, error) {
-	if !objectID.MatchString(id) || scope != "" && scope != fullScope && scope != lightScope {
+	if !objectID.MatchString(id) || scope != fullScope && scope != lightScope {
 		return Archive{}, auth.ErrInput
 	}
 	tx, actor, err := s.begin(ctx, token)
@@ -206,16 +183,7 @@ func (s *Service) export(ctx context.Context, token, id string, includeSecrets b
 	if err != nil {
 		return Archive{}, err
 	}
-	var out Archive
-	if scope == "" {
-		data, e := capture(ctx, tx, shape, includeSecrets)
-		if e != nil {
-			return Archive{}, e
-		}
-		out, err = s.saveArchive(ctx, tx, actor, id, "export", data)
-	} else {
-		out, _, err = s.saveStreamArchive(ctx, tx, shape, actor, id, "export", scope, includeSecrets)
-	}
+	out, _, err := s.saveStreamArchive(ctx, tx, shape, actor, id, "export", scope, includeSecrets)
 	if err == nil {
 		err = journal(ctx, tx, &actor.ID, nil, "backup.export", "succeeded", id)
 	}
@@ -241,21 +209,10 @@ func (s *Service) GetFile(ctx context.Context, token, id string) (File, error) {
 	if err != nil {
 		return File{}, err
 	}
-	var content *string
-	if err = tx.QueryRow(ctx, `SELECT file FROM backup_archives WHERE id=$1`, id).Scan(&content); err != nil {
-		return File{}, err
-	}
-	if content != nil && hash([]byte(*content)) != out.FileSHA256 {
-		return File{}, ErrInvalid
-	}
 	if err = s.finish(ctx, tx, token); err != nil {
 		return File{}, err
 	}
-	result := File{Archive: out, Filename: "sub-pool-" + id + ".spbak"}
-	if content != nil {
-		result.Content = *content
-	}
-	return result, nil
+	return File{Archive: out, Filename: "sub-pool-" + id + ".spbak"}, nil
 }
 
 func (s *Service) List(ctx context.Context, token, after string, limit int) (Catalog, error) {
@@ -306,67 +263,6 @@ func (s *Service) List(ctx context.Context, token, after string, limit int) (Cat
 }
 
 const preflightLockSQL = `SELECT pg_advisory_xact_lock(hashtextextended($1,772))`
-
-func (s *Service) Preflight(ctx context.Context, token, id, file string) (Plan, error) {
-	if !objectID.MatchString(id) {
-		return Plan{}, auth.ErrInput
-	}
-	tx, actor, err := s.begin(ctx, token)
-	if err != nil {
-		return Plan{}, err
-	}
-	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, preflightLockSQL, id); err != nil {
-		return Plan{}, err
-	}
-	if out, found, err := s.retryPreflight(ctx, tx, token, actor.ID, id, "", strings.NewReader(file)); found || err != nil {
-		return projectExpiry(out), err
-	}
-	data, err := s.unprotect(file)
-	if err != nil {
-		return Plan{}, err
-	}
-	shape, err := readSchema(ctx, tx)
-	if err != nil {
-		return Plan{}, err
-	}
-	if _, err = validateLegacyCandidate(ctx, tx, shape, data); err != nil {
-		return Plan{}, err
-	}
-	decision, err := recordPreflight(ctx, tx, shape, actor.ID, id, nil)
-	if err != nil {
-		return Plan{}, err
-	}
-	current, err := capture(ctx, tx, shape, true)
-	if err != nil {
-		return Plan{}, err
-	}
-	var before *string
-	if decision.State == "ready" {
-		beforeID, e := identifier.New()
-		if e != nil {
-			return Plan{}, e
-		}
-		if _, e = s.saveArchive(ctx, tx, actor, beforeID, "pre_restore", current); e != nil {
-			return Plan{}, e
-		}
-		before = &beforeID
-	}
-	body, err := json.Marshal(manifest(data))
-	if err != nil {
-		return Plan{}, err
-	}
-	now := time.Now().UTC().Truncate(time.Microsecond)
-	_, err = tx.Exec(ctx, `INSERT INTO restore_plans(id,created_at,expires_at,actor_id,actor_username,file_sha256,file,manifest,target_basis,before_archive_id,state,reason,blockers) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`, id, now, now.Add(10*time.Minute), actor.ID, actor.Username, hash([]byte(file)), file, body, basis(current), before, decision.State, decision.Reason, decision.Blockers)
-	if err != nil {
-		return Plan{}, err
-	}
-	out, err := scanPlan(tx.QueryRow(ctx, `SELECT `+planColumns+` FROM restore_plans WHERE id=$1`, id))
-	if err == nil {
-		err = s.finish(ctx, tx, token)
-	}
-	return out, err
-}
 
 func projectExpiry(out Plan) Plan {
 	if out.State == "ready" && !time.Now().Before(out.ExpiresAt) {

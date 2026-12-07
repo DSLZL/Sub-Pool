@@ -117,6 +117,7 @@ func (s *Service) Apply(ctx context.Context, token string, input ApplyInput) (Pl
 			return expire("PLAN_EXPIRED")
 		}
 		var blob *storedUpload
+		// v1 plans bind the actor and target basis. Blob-backed plans also require the session's download receipt.
 		if blobID != nil {
 			if !planForSession(out, token).BeforeDownloaded {
 				return auth.ErrConflict
@@ -125,36 +126,28 @@ func (s *Service) Apply(ctx context.Context, token string, input ApplyInput) (Pl
 				return ErrInvalid
 			}
 			blob = &storedUpload{*blobID, *size, out.FileSHA256}
+		} else if file == nil || hash([]byte(*file)) != out.FileSHA256 {
+			return ErrInvalid
 		}
 		shape, err := readSchema(ctx, tx)
 		if err != nil {
 			return err
 		}
-		var data snapshot
-		var pending []string
-		if blob != nil {
-			footer, err := s.loadArchiveCandidate(ctx, tx, shape, blob.reader(ctx, tx), blob.size)
-			if err != nil {
-				return err
+		loadCandidate := func(tx pgx.Tx) (streamFooter, error) {
+			if blob != nil {
+				return s.loadArchiveCandidate(ctx, tx, shape, blob.reader(ctx, tx), blob.size)
 			}
-			pending = footer.Pending
-		} else {
-			if file == nil || hash([]byte(*file)) != out.FileSHA256 {
-				return ErrInvalid
-			}
-			data, err = s.unprotect(*file)
-			if err == nil {
-				data, err = validateLegacyCandidate(ctx, tx, shape, data)
-			}
-			if err != nil {
-				return err
-			}
+			return s.loadArchiveCandidate(ctx, tx, shape, strings.NewReader(*file), int64(len(*file)))
+		}
+		footer, err := loadCandidate(tx)
+		if err != nil {
+			return err
 		}
 		blockers, err := restoreBlockers(ctx, tx, shape, true)
 		if err != nil {
 			return err
 		}
-		if len(blockers) != 0 || len(pending) != 0 {
+		if len(blockers) != 0 || len(footer.Pending) != 0 {
 			return expire("BUSY_STATE_CHANGED")
 		}
 		if out.BeforeArchiveID == nil {
@@ -176,7 +169,7 @@ func (s *Service) Apply(ctx context.Context, token string, input ApplyInput) (Pl
 		if err = tx.Commit(ctx); err != nil {
 			return err
 		}
-		if err = s.replace(ctx, conn, shape, data, blob, token, input.ID, session); err != nil {
+		if err = s.replace(ctx, conn, shape, loadCandidate, token, input.ID, session); err != nil {
 			// The predicate preserves a committed applied record even if its commit reply was lost.
 			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -258,7 +251,7 @@ func (s *Service) checkBeforeArchive(ctx context.Context, tx pgx.Tx, shape schem
 	if err != nil || hash([]byte(file)) != digest || !before.IncludeSecrets || basis(before) != plan.TargetBasis {
 		return "", ErrInvalid
 	}
-	current, err := capture(ctx, tx, shape, true)
+	current, err := captureLegacySnapshot(ctx, tx, shape)
 	if err != nil {
 		return "", err
 	}
@@ -328,7 +321,7 @@ func importOrder(ctx context.Context, tx pgx.Tx, shape schema) ([]string, error)
 	return result, nil
 }
 
-func (s *Service) replace(ctx context.Context, conn *pgxpool.Conn, shape schema, data snapshot, blob *storedUpload, token, id string, session auth.Session) error {
+func (s *Service) replace(ctx context.Context, conn *pgxpool.Conn, shape schema, loadCandidate func(pgx.Tx) (streamFooter, error), token, id string, session auth.Session) error {
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return err
@@ -337,12 +330,9 @@ func (s *Service) replace(ctx context.Context, conn *pgxpool.Conn, shape schema,
 	if _, err = s.auth.AuthorizeAdminSession(ctx, tx, token); err != nil {
 		return err
 	}
-	if blob != nil {
-		footer, err := s.loadArchiveCandidate(ctx, tx, shape, blob.reader(ctx, tx), blob.size)
-		if err != nil {
-			return err
-		}
-		data.Sequences = footer.Sequences
+	footer, err := loadCandidate(tx)
+	if err != nil {
+		return err
 	}
 	order, err := importOrder(ctx, tx, shape)
 	if err != nil {
@@ -358,23 +348,13 @@ func (s *Service) replace(ctx context.Context, conn *pgxpool.Conn, shape schema,
 	if _, err = tx.Exec(ctx, `TRUNCATE TABLE `+strings.Join(all, ",")); err != nil {
 		return err
 	}
-	byName := map[string]tableData{}
-	for _, t := range data.Tables {
-		byName[t.Name] = t
-	}
 	for _, name := range order {
 		columns := columnSQL(names(shape.Tables[name].Columns))
-		source := tempTable(name)
-		var args []any
-		if blob == nil {
-			source = `json_populate_recordset(NULL::` + shape.table(name) + `,$1::json)`
-			args = append(args, rowsJSON(byName[name].Rows))
-		}
-		if _, err = tx.Exec(ctx, `INSERT INTO `+shape.table(name)+` (`+columns+`) OVERRIDING SYSTEM VALUE SELECT `+columns+` FROM `+source, args...); err != nil {
+		if _, err = tx.Exec(ctx, `INSERT INTO `+shape.table(name)+` (`+columns+`) OVERRIDING SYSTEM VALUE SELECT `+columns+` FROM `+tempTable(name)); err != nil {
 			return err
 		}
 	}
-	for _, seq := range data.Sequences {
+	for _, seq := range footer.Sequences {
 		var name string
 		for _, c := range shape.Tables[seq.Table].Columns {
 			if c.Name == seq.Column && c.Sequence != nil {
@@ -429,8 +409,6 @@ func (s *Service) replace(ctx context.Context, conn *pgxpool.Conn, shape schema,
 	}
 	return tx.Commit(ctx)
 }
-
-func rowsJSON(rows []json.RawMessage) string { body, _ := json.Marshal(rows); return string(body) }
 
 type Checks struct {
 	PlanID           string     `json:"plan_id"`

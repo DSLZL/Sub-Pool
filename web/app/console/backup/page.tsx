@@ -21,7 +21,7 @@ export default function BackupPage() {
   useEffect(() => { setConfirm(false); setCopySaved(false); }, [auth.epoch, view.allowed, plan?.id]);
   const cleared = plan?.cleared_tables ?? [];
   const clearSummary = cleared.map(table => table.name + " " + table.rows + " 行").join("、");
-  const beforeDownloaded = plan?.before_archive_id != null && view.downloaded === plan.before_archive_id;
+  const beforeDownloaded = view.beforeDownloaded;
   const work = plan?.blockers.filter(code => !code.includes("REMOTE_WRITE") && code !== "BACKUP_SOURCE_BLOCKED") ?? [];
   const remote = plan?.blockers.filter(code => code.includes("REMOTE_WRITE") || code === "BACKUP_SOURCE_BLOCKED") ?? [];
   const precheckItems = plan ? [
@@ -133,7 +133,7 @@ export default function BackupPage() {
             { key: "v", label: "结构标识", render: b => <span title={b.schema_fingerprint}><Mono>{b.schema_fingerprint.slice(0, 12)}</Mono></span> },
             { key: "sec", label: "秘密", render: b => <Badge tone={b.include_secrets ? "ok" : "muted"}>{b.include_secrets ? "已加密" : "已排除"}</Badge> },
             { key: "st", label: uiCopy.result, render: () => <Outcome k="success" /> },
-            { key: "d", label: "", render: b => <Button size="sm" variant="ghost" disabled={pending || !view.allowed} icon={<Download size={12} />} onClick={() => { void view.download(b); }}>下载</Button> },
+            { key: "d", label: "", render: b => <Button size="sm" variant="ghost" disabled={pending || !view.allowed} icon={<Download size={12} />} onClick={() => view.download(b)}>下载</Button> },
           ]}
         />
       </Card>

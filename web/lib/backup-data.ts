@@ -1,6 +1,6 @@
 import { ORPCError } from "@orpc/client";
 import { authErrorData } from "@sub-pool/contracts/auth";
-import { backupFile, backupFileFormat, backupStreamFormat, backupMaxFileBytes, legacyBackupContent, restorePlan, type BackupArchive, type BackupFile, type RestorePlan, type RestoreChecks } from "@sub-pool/contracts/backups";
+import { backupFileFormat, backupStreamFormat, backupMaxFileBytes, legacyBackupContent, restorePlan, type BackupArchive, type RestorePlan, type RestoreChecks } from "@sub-pool/contracts/backups";
 import type { createBackupsClient } from "@sub-pool/contracts/client";
 import { usageNanos } from "@sub-pool/contracts/usage";
 import { connectionFailure } from "./connection-data";
@@ -9,10 +9,6 @@ import { requestFailureText } from "./request-id";
 type Client = ReturnType<typeof createBackupsClient>;
 export class BackupReadError extends Error {}
 
-export function backupRequestID() {
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
 export async function backupHash(content: string) {
   return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(content))), v => v.toString(16).padStart(2, "0")).join("");
 }
@@ -25,13 +21,6 @@ export async function readBackupUpload(file: Pick<File, "name" | "size" | "array
   if (!legacyBackupContent.safeParse(content).success) throw new BackupReadError("备份格式有误。");
   return { name: file.name, content, sha256: await backupHash(content) };
 }
-export async function checkBackupFile(value: BackupFile, expected?: BackupArchive) {
-  const file = backupFile.parse(value);
-  if (expected && JSON.stringify(file.archive) !== JSON.stringify(expected)) throw new BackupReadError("文件不符。");
-  if (!file.content || await backupHash(file.content) !== file.archive.file_sha256) throw new BackupReadError("SHA-256 不符。");
-  return { ...file, content: file.content };
-}
-
 export async function inspectBackupUpload(file: File) {
   const marker = "SUB-POOL-PG-BACKUP/";
   const header = await file.slice(0, marker.length + 2).text();
@@ -84,10 +73,10 @@ export function checkRestoreReceipt(expected: RestorePlan, received: RestorePlan
 export function checkRestoreChecks(plan: RestorePlan, checks: RestoreChecks) {
   if (plan.state !== "applied" || checks.plan_id !== plan.id || checks.applied_at !== plan.finished_at || JSON.stringify(checks.source) !== JSON.stringify(plan.source)) throw new BackupReadError("结果不符。");
 }
-export function restoreCanApply(plan: RestorePlan | null, beforeDownloaded: string | null, now = Date.now()) {
+// The server records the pre-restore copy download (before_downloaded); only then may the plan be applied.
+export function restoreCanApply(plan: RestorePlan | null, now = Date.now()) {
   return plan !== null && plan.state === "ready" && plan.blockers.length === 0 && plan.before_archive_id !== null
-    && (plan.source_bytes ? plan.before_downloaded === true : beforeDownloaded === plan.before_archive_id)
-    && Date.parse(plan.expires_at) > now;
+    && plan.before_downloaded === true && Date.parse(plan.expires_at) > now;
 }
 export const backupBlockers: Record<RestorePlan["blockers"][number], string> = {
   COLLECTION_ACTIVE: "当前采集中", MAIL_ACTIVE: "有待发邮件", MAINTENANCE_ACTIVE: "有待办维护",

@@ -1,6 +1,7 @@
 package backups
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"reflect"
@@ -107,7 +108,7 @@ func currentSnapshot(t *testing.T, f fixture) snapshot {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := capture(ctx, tx, shape, true)
+	data, err := captureLegacySnapshot(ctx, tx, shape)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,17 +118,14 @@ func currentSnapshot(t *testing.T, f fixture) snapshot {
 func TestEveryBusinessTableAndExactFactsRoundTrip(t *testing.T) {
 	f := setup(t)
 	seedEveryBusinessTable(t, f)
-	file := export(t, f, true)
-	source, err := f.s.unprotect(file.Content)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, table := range source.Tables {
-		if len(table.Rows) == 0 {
+	archive := export(t, f, true)
+	source := currentSnapshot(t, f)
+	for _, table := range archive.Tables {
+		if table.Rows == "0" {
 			t.Fatal("table has no native roundtrip witness", table.Name)
 		}
 	}
-	p := preflight(t, f, file)
+	p := preflight(t, f, downloadBytes(t, f, archive.ID, ""))
 	out, err := f.s.Apply(context.Background(), f.token, ApplyInput{p.ID, p.TargetBasis, true})
 	if err != nil || out.State != "applied" {
 		t.Fatal("native all-table restore failed", out.State, out.Reason, err)
@@ -229,17 +227,18 @@ func TestWeeklyWalletRestorePreservesDebtAndDisablesExecution(t *testing.T) {
 	seedConfirmedWeeklyReclaim(t, f)
 	exec(t, f.pool, `UPDATE weekly_wallet_allocations SET phase='settlement',snapshot='{"debt":"5"}'`)
 	exec(t, f.pool, `UPDATE pools SET weekly_wallet='{"revision":"2","enabled":false,"auto_allocate":false,"calibrate_balance":true}'`)
-	blocked, err := f.s.Preflight(ctx, f.token, id(t), older.Content)
+	blocked, err := f.s.preflightStream(ctx, f.token, id(t), nil, older.ID)
 	if err != nil || blocked.State != "blocked" || !slices.Contains(blocked.Blockers, "WEEKLY_WALLET_HISTORY_CHANGED") {
 		t.Fatal("restore would discard recorded weekly debt", blocked.State, blocked.Blockers, err)
 	}
 	previous := export(t, f, true)
 	exec(t, f.pool, `UPDATE weekly_wallet_groups SET snapshot='{"offsets":[{"amount":"3"}],"target":"25"}'`)
-	blocked, err = f.s.Preflight(ctx, f.token, id(t), previous.Content)
+	blocked, err = f.s.preflightStream(ctx, f.token, id(t), nil, previous.ID)
 	if err != nil || blocked.State != "blocked" || !slices.Contains(blocked.Blockers, "WEEKLY_WALLET_HISTORY_CHANGED") {
 		t.Fatal("restore would alter confirmed wallet offsets", blocked.State, blocked.Blockers, err)
 	}
-	current := preflight(t, f, export(t, f, true))
+	archive := export(t, f, true)
+	current := preflight(t, f, downloadBytes(t, f, archive.ID, ""))
 	out, err := f.s.Apply(ctx, f.token, ApplyInput{current.ID, current.TargetBasis, true})
 	if err != nil || out.State != "applied" {
 		t.Fatal("restore of equivalent weekly history failed", out.State, out.Reason, err)
@@ -269,21 +268,10 @@ func TestWeeklyWalletRestorePreservesDebtAndDisablesExecution(t *testing.T) {
 
 func TestHistoricalProtectedMetadataStaysDownloadableAcrossBusinessSchemaGrowth(t *testing.T) {
 	f := setup(t)
-	file := export(t, f, true)
-	old, err := f.s.unprotect(file.Content)
-	if err != nil {
-		t.Fatal(err)
-	}
-	old.Tables = nil
-	current := currentSnapshot(t, f)
-	for _, table := range current.Tables {
-		switch table.Name {
-		case "announcement_reads", "dispatch_events", "dispatch_pauses", "native_weekly_estimates", "pricing_changes", "pricing_events",
-			"wallet_application_results", "wallet_automation", "temporary_rounds", "temporary_exits", "temporary_events", "weekly_wallet_allocations", "usage_day_jobs", "upstream_write_grants", "weekly_wallet_groups", nativeFinancialSamples, "weekly_wallet_issuances", "weekly_wallet_issuance_phases", "weekly_wallet_recommendations", weeklyWalletCycleResolutionTable:
-		default:
-			old.Tables = append(old.Tables, table)
-		}
-	}
+	old := currentSnapshot(t, f)
+	removedTables := []string{"announcement_reads", "dispatch_events", "dispatch_pauses", "native_weekly_estimates", "pricing_changes", "pricing_events",
+		"wallet_application_results", "wallet_automation", "temporary_rounds", "temporary_exits", "temporary_events", "weekly_wallet_allocations", "usage_day_jobs", "upstream_write_grants", "weekly_wallet_groups", nativeFinancialSamples, "weekly_wallet_issuances", "weekly_wallet_issuance_phases", "weekly_wallet_recommendations", weeklyWalletCycleResolutionTable}
+	old.Tables = slices.DeleteFunc(old.Tables, func(t tableData) bool { return slices.Contains(removedTables, t.Name) })
 	delete(old.Migrations, "migrations/019_help.sql")
 	delete(old.Migrations, "migrations/020_dispatch.sql")
 	delete(old.Migrations, "migrations/021_pricing_control.sql")
@@ -304,23 +292,45 @@ func TestHistoricalProtectedMetadataStaysDownloadableAcrossBusinessSchemaGrowth(
 	delete(old.Migrations, scheduledWalletMigration)
 	delete(old.Migrations, weeklyWalletCycleResolutionMigration)
 	old.SchemaFingerprint = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-	tx, err := f.pool.Begin(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(context.Background())
-	archived, err := f.s.saveArchive(context.Background(), tx, f.admin, id(t), "export", old)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = tx.Commit(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	got, err := f.s.GetFile(context.Background(), f.token, archived.ID)
-	if err != nil || len(got.Archive.Tables) != 39 || got.Content == "" {
+	archived, raw := storeLegacyArchive(t, f, "export", old)
+	got, err := f.s.GetFile(context.Background(), f.token, archived)
+	if err != nil || len(got.Archive.Tables) != 39 || got.Archive.Format != fileFormat ||
+		!bytes.Equal(downloadBytes(t, f, archived, ""), raw) {
 		t.Fatal("historical protected file became inaccessible", err)
 	}
-	if _, err = f.s.Preflight(context.Background(), f.token, id(t), got.Content); err != ErrSchema {
+	if _, err = f.s.preflightFile(context.Background(), f.token, id(t), bytes.NewReader(raw)); err != ErrSchema {
 		t.Fatal("historical schema silently accepted for current restore", err)
+	}
+}
+
+func TestParticipantExitReceiptSurvivesActualBackupRestore(t *testing.T) {
+	f := setup(t)
+	seedEveryBusinessTable(t, f)
+	// The generic archive fixture keeps opaque facts; this operation reads the typed binding projection.
+	exec(t, f.pool, `UPDATE participant_bindings SET snapshot=jsonb_set(snapshot,'{upstream_id}',to_jsonb(upstream_user_id::text))`)
+	exec(t, f.pool, `UPDATE managed_accounts SET read_check='{"state":"available"}'`)
+	ctx := context.Background()
+	var participantID string
+	if err := f.pool.QueryRow(ctx, `SELECT id FROM participants`).Scan(&participantID); err != nil {
+		t.Fatal(err)
+	}
+	p, err := f.connection.GetParticipant(ctx, f.token, participantID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := f.connection.ExitParticipant(ctx, f.token, p.ID, p.Revision, p.Name)
+	if err != nil || len(want.PoolContractIDs) != 1 {
+		t.Fatal("native exit not persisted", err)
+	}
+	archive := export(t, f, true)
+	plan := preflight(t, f, downloadBytes(t, f, archive.ID, ""))
+	result, err := f.s.Apply(ctx, f.token, ApplyInput{plan.ID, plan.TargetBasis, true})
+	if err != nil || result.State != "applied" {
+		t.Fatal("exit history restore failed", result.State, err)
+	}
+	token := login(t, f, f.admin.Username)
+	got, err := f.connection.GetParticipantExit(ctx, token, p.ID, p.Revision)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatal("restored exit receipt changed", got, err)
 	}
 }

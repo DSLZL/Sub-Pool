@@ -2,14 +2,13 @@
 
 import { glossary, uiCopy } from "@/lib/glossary";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { requestFailureText } from "./request-id";
+import { randomRequestID, requestFailureText } from "./request-id";
 import { createWalletApplicationsClient, createWalletsClient } from "@sub-pool/contracts/client";
 import type { WalletView } from "@sub-pool/contracts/wallets";
 import type { WalletApplication } from "@sub-pool/contracts/wallet-applications";
 import { useApp, useFocusRefresh } from "./store";
 import { connectionFailure } from "./connection-data";
 import { readWalletData, readWalletHistory, readWalletOperationPage, readWalletRequests, WalletReadError, walletOperation, walletRow, type WalletData, type WalletHistory, type WalletOperationFilter } from "./wallets-data";
-import { backupRequestID } from "./backup-data";
 import { canAdjustNativeWallet, nativeAdjustmentInput, checkNativeAdjustmentReceipt, canReconcileWallet, checkReconciliationReceipt, walletReadInput, checkWalletRefreshReceipt } from "./wallet-actions";
 
 const empty: WalletData = { wallets: [], catalog: [], nextAfter: null, operations: [] };
@@ -151,7 +150,7 @@ export function useWalletData(operationFilter: WalletOperationFilter | null = nu
         if (!view || blocked(view.participant_id)) throw new WalletReadError("核对原请求。");
         const requests = await readWalletRequests(client, view.participant_id, isAdmin, signal);
         if (!ownsView() || ticket.current !== selection) return false;
-        const requestID = backupRequestID();
+        const requestID = randomRequestID();
         const input = nativeAdjustmentInput(view, requests, requestID, nativeDelta ?? "");
         uncertain.current.push({ owner, participant: view.participant_id, request: input.request_id }); sent = true;
         result = await client.adjust(input, { signal });

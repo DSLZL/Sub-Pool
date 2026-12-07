@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -76,27 +75,24 @@ func id(t *testing.T) string {
 	}
 	return value
 }
-func export(t *testing.T, f fixture, secrets bool) File {
+func export(t *testing.T, f fixture, secrets bool) Archive {
 	t.Helper()
-	a, err := f.s.Export(context.Background(), f.token, id(t), secrets)
+	a, err := f.s.export(context.Background(), f.token, id(t), secrets, fullScope)
 	if err != nil {
 		t.Fatal(err)
 	}
-	file, err := f.s.GetFile(context.Background(), f.token, a.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return file
+	return a
 }
-func preflight(t *testing.T, f fixture, file File) Plan {
+func preflight(t *testing.T, f fixture, raw []byte) Plan {
 	t.Helper()
-	p, err := f.s.Preflight(context.Background(), f.token, id(t), file.Content)
+	p, err := f.s.preflightFile(context.Background(), f.token, id(t), bytes.NewReader(raw))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if p.State != "ready" || p.BeforeArchiveID == nil {
 		t.Fatal("restore not ready", p.State, p.Blockers)
 	}
+	downloadBytes(t, f, *p.BeforeArchiveID, p.ID)
 	return p
 }
 func login(t *testing.T, f fixture, username string) string {
@@ -152,15 +148,12 @@ func TestProtectedArchiveNativeReplacementAndFreshVerification(t *testing.T) {
 	exec(t, f.pool, `UPDATE monitoring_config SET enabled=true`)
 	exec(t, f.pool, `UPDATE notification_config SET enabled=true,secret=decode('010203','hex')`)
 	exec(t, f.pool, `UPDATE monitoring_worker SET heartbeat_at=clock_timestamp()`)
-	file := export(t, f, true)
-	if strings.Contains(file.Content, fixtureSecret) || !strings.HasSuffix(file.Filename, ".spbak") || file.Archive.Bytes != number(len(file.Content)) {
+	archive := export(t, f, true)
+	raw := downloadBytes(t, f, archive.ID, "")
+	if bytes.Contains(raw, []byte(fixtureSecret)) || archive.Bytes != number(len(raw)) {
 		t.Fatal("file protection/metadata invalid")
 	}
-	data, err := f.s.unprotect(file.Content)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(data.Tables) != len(businessTables) || !reflect.DeepEqual(data.Excluded, excludedTables) || data.SchemaFingerprint == "" {
+	if len(archive.Tables) != len(businessTables) || !reflect.DeepEqual(archive.Excluded, excludedTables) || archive.SchemaFingerprint == "" {
 		t.Fatal("incomplete business snapshot")
 	}
 	// The confirming administrator intentionally does not exist in the incoming archive.
@@ -168,14 +161,11 @@ func TestProtectedArchiveNativeReplacementAndFreshVerification(t *testing.T) {
 	exec(t, f.pool, `INSERT INTO auth_users(id,username,role,password_hash,created_at) SELECT $1,'restorer','admin',password_hash,clock_timestamp() FROM auth_users WHERE id=$2`, otherID, f.admin.ID)
 	f.token = login(t, f, "restorer")
 	exec(t, f.pool, `UPDATE system_settings SET timezone='Asia/Taipei'`)
-	p := preflight(t, f, file)
-	before, err := f.s.GetFile(ctx, f.token, *p.BeforeArchiveID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	beforeData, err := f.s.unprotect(before.Content)
-	if err != nil || !beforeData.IncludeSecrets || basis(beforeData) != p.TargetBasis {
-		t.Fatal("before-image does not bind the actual target", err)
+	p := preflight(t, f, raw)
+	before := downloadBytes(t, f, *p.BeforeArchiveID, "")
+	_, beforeFooter := decodeStreamForTest(t, before)
+	if !beforeFooter.Manifest.IncludeSecrets || streamBasis(beforeFooter) != p.TargetBasis {
+		t.Fatal("before-image does not bind the actual target")
 	}
 	second, err := database.NewRuntime(ctx, f.pool)
 	if err != nil {
@@ -246,10 +236,7 @@ func TestProtectedArchiveNativeReplacementAndFreshVerification(t *testing.T) {
 	if _, err = f.s.GetFile(ctx, f.token, *p.BeforeArchiveID); err != nil {
 		t.Fatal("rollback archive was lost", err)
 	}
-	rollback, err := f.s.Preflight(ctx, f.token, id(t), before.Content)
-	if err != nil || rollback.State != "ready" {
-		t.Fatal("protected before-image cannot be restored", rollback.State, err)
-	}
+	rollback := preflight(t, f, before)
 	rolledBack, err := f.s.Apply(ctx, f.token, ApplyInput{rollback.ID, rollback.TargetBasis, true})
 	if err != nil || rolledBack.State != "applied" {
 		t.Fatal("protected before-image replacement failed", rolledBack.State, err)
@@ -262,8 +249,8 @@ func TestProtectedArchiveNativeReplacementAndFreshVerification(t *testing.T) {
 
 func TestPreflightRejectsChangedTargetAndRetainsRollback(t *testing.T) {
 	f := setup(t)
-	file := export(t, f, false)
-	p := preflight(t, f, file)
+	archive := export(t, f, false)
+	p := preflight(t, f, downloadBytes(t, f, archive.ID, ""))
 	exec(t, f.pool, `UPDATE system_settings SET timezone='Asia/Taipei'`)
 	result, err := f.s.Apply(context.Background(), f.token, ApplyInput{p.ID, p.TargetBasis, true})
 	if err != nil || result.State != "expired" || result.Reason != "BASIS_CHANGED" {
@@ -275,30 +262,5 @@ func TestPreflightRejectsChangedTargetAndRetainsRollback(t *testing.T) {
 	}
 	if _, err = f.s.GetFile(context.Background(), f.token, *p.BeforeArchiveID); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestSequenceRestartRollsBackNatively(t *testing.T) {
-	f := setup(t)
-	ctx := context.Background()
-	tx, err := f.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var before int64
-	var called bool
-	if err = tx.QueryRow(ctx, `SELECT last_value,is_called FROM system_events_id_seq`).Scan(&before, &called); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = tx.Exec(ctx, `ALTER SEQUENCE system_events_id_seq RESTART WITH 9007199254740993`); err != nil {
-		t.Fatal(err)
-	}
-	if err = tx.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
-	var after int64
-	var afterCalled bool
-	if err = f.pool.QueryRow(ctx, `SELECT last_value,is_called FROM system_events_id_seq`).Scan(&after, &afterCalled); err != nil || before != after || called != afterCalled {
-		t.Fatal("native rollback consumed sequence", err)
 	}
 }

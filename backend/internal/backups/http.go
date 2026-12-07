@@ -43,20 +43,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var run auth.JSONHandler
 	switch r.URL.Path {
 	case "/api/v1/backups/export":
-		options = auth.JSONOptions{Required: []string{"request_id", "include_secrets"}, Optional: []string{"scope"}}
+		options.Required = []string{"request_id", "include_secrets", "scope"}
 		type input struct {
-			RequestID      string  `json:"request_id"`
-			IncludeSecrets bool    `json:"include_secrets"`
-			Scope          *string `json:"scope"`
+			RequestID      string `json:"request_id"`
+			IncludeSecrets bool   `json:"include_secrets"`
+			Scope          string `json:"scope"`
 		}
 		run = auth.DecodeJSON(func(ctx context.Context, token string, in input) (any, error) {
-			if in.Scope == nil {
-				return h.Service.Export(ctx, token, in.RequestID, in.IncludeSecrets)
-			}
-			if *in.Scope != fullScope && *in.Scope != lightScope {
-				return nil, auth.ErrInput
-			}
-			return h.Service.export(ctx, token, in.RequestID, in.IncludeSecrets, *in.Scope)
+			return h.Service.export(ctx, token, in.RequestID, in.IncludeSecrets, in.Scope)
 		})
 	case "/api/v1/backups/get":
 		options.Required = []string{"id"}
@@ -73,23 +67,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return h.Service.List(ctx, token, in.After, in.Limit)
 		})
 	case "/api/v1/backups/preflight":
-		options = auth.JSONOptions{Required: []string{"request_id"}, Optional: []string{"content", "archive_id"}, Limit: maxJSON}
+		options.Required = []string{"request_id", "archive_id"}
 		type input struct {
-			RequestID string  `json:"request_id"`
-			Content   *string `json:"content"`
-			ArchiveID *string `json:"archive_id"`
+			RequestID string `json:"request_id"`
+			ArchiveID string `json:"archive_id"`
 		}
 		run = auth.DecodeJSON(func(ctx context.Context, token string, in input) (any, error) {
-			if in.ArchiveID != nil {
-				if in.Content != nil || !objectID.MatchString(*in.ArchiveID) {
-					return nil, auth.ErrInput
-				}
-				return h.Service.preflightStream(ctx, token, in.RequestID, nil, *in.ArchiveID)
-			}
-			if in.Content == nil {
+			if !objectID.MatchString(in.ArchiveID) {
 				return nil, auth.ErrInput
 			}
-			return h.Service.Preflight(ctx, token, in.RequestID, *in.Content)
+			return h.Service.preflightStream(ctx, token, in.RequestID, nil, in.ArchiveID)
 		})
 	case "/api/v1/backups/plan":
 		options.Required = []string{"id"}

@@ -296,7 +296,7 @@ func (s *Service) download(ctx context.Context, w http.ResponseWriter, token, id
 	if planID != "" {
 		var usable bool
 		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM restore_plans WHERE id=$1 AND actor_id=$2 AND before_archive_id=$3
-			AND blob_id IS NOT NULL AND state='ready' AND expires_at>clock_timestamp())`, planID, actor.ID, id).Scan(&usable)
+			AND state='ready' AND expires_at>clock_timestamp())`, planID, actor.ID, id).Scan(&usable)
 		if err != nil {
 			return err
 		}

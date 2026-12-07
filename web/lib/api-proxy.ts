@@ -73,7 +73,7 @@ export const consoleRoutes: ReadonlyMap<string, Readonly<Route>> = routes;
 const exactResponseLimits = new Map<string, number>([
   ...["wallets/get", "wallets/history", "wallets/refresh", "estimates/current", "console/overview", "temporary/round", "temporary/rights",
     "participants/usage/view", "participants/usage/window", "participants/usage/history", "participants/usage/recorded"].map(path => ["/api/v1/" + path, 32 * MiB] as const),
-  ...["backups/get", "pools/create", "pools/update", "pools/disable", "pools/get", "pools/contract"].map(path => ["/api/v1/" + path, 16 * MiB] as const),
+  ...["pools/create", "pools/update", "pools/disable", "pools/get", "pools/contract"].map(path => ["/api/v1/" + path, 16 * MiB] as const),
   ["/api/v1/backups/list", MiB],
 ]);
 const domainResponseLimits: [prefix: string, bytes: number][] = [
@@ -83,7 +83,7 @@ const domainResponseLimits: [prefix: string, bytes: number][] = [
 ];
 const responseLimit = (path: string) => exactResponseLimits.get(path) ?? domainResponseLimits.find(([prefix]) => path.startsWith(prefix))?.[1] ?? 256 * 1024;
 const poolWrites = ["/api/v1/pools/create", "/api/v1/pools/update"];
-const requestLimit = (path: string) => path === "/api/v1/backups/preflight" ? 16 * MiB : poolWrites.includes(path) ? 2 * MiB
+const requestLimit = (path: string) => poolWrites.includes(path) ? 2 * MiB
   : path.startsWith("/api/v1/auth/") || path === "/api/v1/connection/write-grants/update" || path === backupDownload ? 4096 : 65536;
 
 export function trustedOrigin(value: string, allowLoopbackHTTP: boolean) {

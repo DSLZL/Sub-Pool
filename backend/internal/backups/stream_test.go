@@ -195,7 +195,7 @@ func TestRestoreArchivesBeforeBackgroundAuthority(t *testing.T) {
 	if err != nil || previous.Fingerprint != projected.Fingerprint {
 		t.Fatal("historical catalog projection diverged from the database", err)
 	}
-	legacy, err := capture(ctx, tx, previous, true)
+	legacy, err := captureLegacySnapshot(ctx, tx, previous)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +493,7 @@ func testRestorePreviousWorkerCatalog(t *testing.T, migration int) {
 	if err != nil || historical.Fingerprint != previous.Fingerprint {
 		t.Fatal("historical catalog projection diverged from the database", err)
 	}
-	legacy, err := capture(ctx, tx, previous, true)
+	legacy, err := captureLegacySnapshot(ctx, tx, previous)
 	if err != nil {
 		t.Fatal(err)
 	}

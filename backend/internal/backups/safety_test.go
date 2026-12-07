@@ -1,6 +1,7 @@
 package backups
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,32 +14,14 @@ import (
 )
 
 func TestFailedReplacementKeepsEveryCurrentRowAndSequence(t *testing.T) {
-	t.Run("legacy", func(t *testing.T) { failedReplacementKeepsEveryCurrentRowAndSequence(t, false) })
-	t.Run("streaming", func(t *testing.T) { failedReplacementKeepsEveryCurrentRowAndSequence(t, true) })
-}
-
-func failedReplacementKeepsEveryCurrentRowAndSequence(t *testing.T, streamed bool) {
 	f := setup(t)
 	seedEveryBusinessTable(t, f)
+	// Force the replacement to fail after restoring rows and restarting sequences.
 	exec(t, f.pool, `UPDATE auth_api_keys SET revision=9223372036854775807`)
-	ctx := context.Background()
-	var p Plan
-	if streamed {
-		archive, err := f.s.export(ctx, f.token, id(t), true, fullScope)
-		if err != nil {
-			t.Fatal(err)
-		}
-		exec(t, f.pool, `UPDATE system_settings SET timezone='Asia/Taipei'`)
-		p, err = f.s.preflightStream(ctx, f.token, id(t), nil, archive.ID)
-		if err != nil || p.State != "ready" || p.BeforeArchiveID == nil {
-			t.Fatal("streamed rollback fixture did not preflight", p.State, err)
-		}
-		downloadBytes(t, f, *p.BeforeArchiveID, p.ID)
-	} else {
-		file := export(t, f, true)
-		exec(t, f.pool, `UPDATE system_settings SET timezone='Asia/Taipei'`)
-		p = preflight(t, f, file)
-	}
+	archive := export(t, f, true)
+	exec(t, f.pool, `UPDATE system_settings SET timezone='Asia/Taipei';
+		ALTER SEQUENCE usage_captures_id_seq RESTART WITH 9007199254741000`)
+	p := preflight(t, f, downloadBytes(t, f, archive.ID, ""))
 	before := currentSnapshot(t, f)
 	out, err := f.s.Apply(context.Background(), f.token, ApplyInput{p.ID, p.TargetBasis, true})
 	if err != nil || out.State != "failed" || out.Reason != "RESTORE_FAILED" {
@@ -79,9 +62,9 @@ func TestFinalAuthorizationExpiryAfterNativeTruncateWaitRollsBack(t *testing.T) 
 	f := setup(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	file := export(t, f, false)
+	archive := export(t, f, false)
 	exec(t, f.pool, `UPDATE system_settings SET timezone='Asia/Taipei'`)
-	p := preflight(t, f, file)
+	p := preflight(t, f, downloadBytes(t, f, archive.ID, ""))
 	var expiresAt time.Time
 	if err := f.pool.QueryRow(ctx, `UPDATE auth_sessions SET idle_expires_at=clock_timestamp()+interval '2 seconds' RETURNING idle_expires_at`).Scan(&expiresAt); err != nil {
 		t.Fatal(err)
@@ -144,23 +127,23 @@ func TestFinalAuthorizationExpiryAfterNativeTruncateWaitRollsBack(t *testing.T) 
 func TestActiveWorkAndUnconfirmedRemoteIntentBlockBothSides(t *testing.T) {
 	f := setup(t)
 	seedEveryBusinessTable(t, f)
-	file := export(t, f, true)
+	archive := export(t, f, true)
 	ctx := context.Background()
 	exec(t, f.pool, `UPDATE notifications SET state='queued',reason='QUEUED',started_at=NULL,finished_at=NULL`)
-	p, err := f.s.Preflight(ctx, f.token, id(t), file.Content)
+	p, err := f.s.preflightStream(ctx, f.token, id(t), nil, archive.ID)
 	if err != nil || p.State != "blocked" || p.BeforeArchiveID != nil || !slices.Contains(p.Blockers, "MAIL_ACTIVE") {
 		t.Fatal("active target mail was not blocked", p.State, p.Blockers, err)
 	}
-	busyFile := export(t, f, true)
+	busyArchive := export(t, f, true)
 	exec(t, f.pool, `UPDATE notifications SET state='unknown',reason='WORKER_INTERRUPTED',started_at=clock_timestamp(),finished_at=clock_timestamp()`)
-	p, err = f.s.Preflight(ctx, f.token, id(t), busyFile.Content)
+	p, err = f.s.preflightStream(ctx, f.token, id(t), nil, busyArchive.ID)
 	if err != nil || p.State != "blocked" || !slices.Contains(p.Blockers, "BACKUP_MAIL_ACTIVE") || slices.Contains(p.Blockers, "MAIL_ACTIVE") {
 		t.Fatal("active imported mail was not blocked", p.Blockers, err)
 	}
 	exec(t, f.pool, `UPDATE collection_jobs SET state='running',reason='RUNNING',finished_at=NULL`)
 	exec(t, f.pool, `UPDATE maintenance_plans SET state='queued',reason='QUEUED',queued_actor_id=actor_id,queued_actor_revision=1,queued_digest=(SELECT digest FROM auth_sessions LIMIT 1),queued_at=clock_timestamp()`)
 	exec(t, f.pool, `UPDATE wallet_application_requests SET snapshot=snapshot||'{"dispatch_state":"unknown"}'::jsonb`)
-	p, err = f.s.Preflight(ctx, f.token, id(t), file.Content)
+	p, err = f.s.preflightStream(ctx, f.token, id(t), nil, archive.ID)
 	if err != nil || p.State != "blocked" || !slices.Contains(p.Blockers, "COLLECTION_ACTIVE") || !slices.Contains(p.Blockers, "MAINTENANCE_ACTIVE") || !slices.Contains(p.Blockers, "REMOTE_WRITE_UNCONFIRMED") {
 		t.Fatal("unsafe work/intent was not blocked", p.Blockers, err)
 	}
@@ -170,31 +153,31 @@ func TestKnownOperationIDsBindFileActorAndSingleBeforeImage(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
 	requestID := id(t)
-	first, err := f.s.Export(ctx, f.token, requestID, false)
+	first, err := f.s.export(ctx, f.token, requestID, false, fullScope)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := f.s.Export(ctx, f.token, requestID, false)
+	second, err := f.s.export(ctx, f.token, requestID, false, fullScope)
 	if err != nil || !reflect.DeepEqual(first, second) {
 		t.Fatal("export identity replay created different material", err)
 	}
-	if _, err = f.s.Export(ctx, f.token, requestID, true); !errors.Is(err, auth.ErrConflict) {
+	if _, err = f.s.export(ctx, f.token, requestID, true, fullScope); !errors.Is(err, auth.ErrConflict) {
 		t.Fatal("same export key accepted different policy", err)
 	}
-	file, err := f.s.GetFile(ctx, f.token, requestID)
-	if err != nil {
-		t.Fatal(err)
+	if _, err = f.s.export(ctx, f.token, requestID, false, lightScope); !errors.Is(err, auth.ErrConflict) {
+		t.Fatal("same export key accepted a different scope", err)
 	}
+	raw := downloadBytes(t, f, requestID, "")
 	planID := id(t)
-	p, err := f.s.Preflight(ctx, f.token, planID, file.Content)
+	p, err := f.s.preflightFile(ctx, f.token, planID, bytes.NewReader(raw))
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := f.s.Preflight(ctx, f.token, planID, file.Content)
+	again, err := f.s.preflightFile(ctx, f.token, planID, bytes.NewReader(raw))
 	if err != nil || !reflect.DeepEqual(p, again) {
 		t.Fatal("preflight identity created another before-image", err)
 	}
-	if _, err = f.s.Preflight(ctx, f.token, planID, file.Content+" "); !errors.Is(err, auth.ErrConflict) {
+	if _, err = f.s.preflightFile(ctx, f.token, planID, bytes.NewReader(append(bytes.Clone(raw), ' '))); !errors.Is(err, auth.ErrConflict) {
 		t.Fatal("same plan key accepted different file", err)
 	}
 	var beforeImages, audits int
@@ -205,11 +188,12 @@ func TestKnownOperationIDsBindFileActorAndSingleBeforeImage(t *testing.T) {
 
 func TestOwnedSchemaMigrationAndInterruptedIntentRecovery(t *testing.T) {
 	source := setup(t)
-	file := export(t, source, false)
+	archive := export(t, source, false)
+	raw := downloadBytes(t, source, archive.ID, "")
 	source.s.runtime.Close()
 	source.pool.Close()
 	target := setup(t)
-	p := preflight(t, target, file)
+	p := preflight(t, target, raw)
 	exec(t, target.pool, `UPDATE restore_plans SET state='applying',reason='APPLYING',started_at=clock_timestamp() WHERE id=$1`, p.ID)
 	if err := target.s.Recover(context.Background()); err != nil {
 		t.Fatal(err)
@@ -218,7 +202,7 @@ func TestOwnedSchemaMigrationAndInterruptedIntentRecovery(t *testing.T) {
 	if err != nil || got.State != "failed" || got.Reason != "WORKER_INTERRUPTED" {
 		t.Fatal("abandoned restore was not failed without replay", got.State, err)
 	}
-	p = preflight(t, target, file)
+	p = preflight(t, target, raw)
 	got, err = target.s.Apply(context.Background(), target.token, ApplyInput{p.ID, p.TargetBasis, true})
 	if err != nil || got.State != "applied" {
 		t.Fatal("compatible independently migrated schema failed", got.State, got.Reason, err)
@@ -240,8 +224,8 @@ func TestRestoreRechecksCurrentAuthorityAfterDraining(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := setup(t)
-			file := export(t, f, false)
-			p := preflight(t, f, file)
+			archive := export(t, f, false)
+			p := preflight(t, f, downloadBytes(t, f, archive.ID, ""))
 			release, err := f.s.runtime.Enter(context.Background())
 			if err != nil {
 				t.Fatal(err)
@@ -269,10 +253,11 @@ func TestRestoreRechecksCurrentAuthorityAfterDraining(t *testing.T) {
 
 func TestExpiredPlanAndDamagedBeforeImageNeverBeginReplacement(t *testing.T) {
 	f := setup(t)
-	file := export(t, f, false)
-	p := preflight(t, f, file)
+	archive := export(t, f, false)
+	p := preflight(t, f, downloadBytes(t, f, archive.ID, ""))
 	ctx := context.Background()
-	exec(t, f.pool, `UPDATE backup_archives SET file=file||' ' WHERE id=$1`, *p.BeforeArchiveID)
+	exec(t, f.pool, `UPDATE backup_blob_chunks SET body=set_byte(body,0,(get_byte(body,0)+1)%256)
+		WHERE blob_id=(SELECT blob_id FROM backup_archives WHERE id=$1)`, *p.BeforeArchiveID)
 	if _, err := f.s.Apply(ctx, f.token, ApplyInput{p.ID, p.TargetBasis, true}); !errors.Is(err, ErrInvalid) {
 		t.Fatal("restore began without valid before-image", err)
 	}

@@ -72,7 +72,7 @@ bun run --cwd web build
 
 公网访问由反向代理终止 TLS，浏览器请求转发到 Next。Go 和 Next 的 `SUB_POOL_PUBLIC_ORIGIN` 都使用浏览器的 HTTPS origin。Next 通过固定私有地址连接 Go。需要在同一个入口提供机器读取时，可用显式路径和方法的 Caddy 配置。 [机器访问示例](../README.md#通过-https-访问机器接口)
 
-控制台通过 `/api/v1/backups/preflight-file` 以 `application/octet-stream` 上传业务备份。反代的请求体上限至少应覆盖 Go 的 `SUB_POOL_BACKUP_MAX_BYTES`（默认 2,000,000,000 字节），并允许流式转发，为上传和恢复预检留出足够的超时。旧 JSON 入口 `/api/v1/backups/preflight` 的请求体上限为 16 MiB，其中档案字符串上限为 12 MiB。
+控制台通过 `/api/v1/backups/preflight-file` 以 `application/octet-stream` 上传业务备份。反代的请求体上限至少应覆盖 Go 的 `SUB_POOL_BACKUP_MAX_BYTES`（默认 2,000,000,000 字节），并允许流式转发，为上传和恢复预检留出足够的超时。JSON 入口 `/api/v1/backups/preflight` 使用已存档案的 `archive_id`，请求体上限为 64 KiB。导出时须指定 `scope`（`full` 或 `light`），`/api/v1/backups/get` 返回元数据，档案内容通过 `/api/v1/backups/download` 下载。
 
 默认情况下，Go 在控制台接口中看到的是 Next 的直接连接地址。登录审计和来源阻断需要终端 IP 时，同时配置以下两段转发。
 

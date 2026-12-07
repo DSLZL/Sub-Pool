@@ -1,7 +1,7 @@
 import { oc } from "@orpc/contract";
 import { z } from "zod";
-import { authErrorData, session } from "./auth";
-import { objectID, revision } from "./users";
+import { authErrorData, timestamp as utc } from "./auth";
+import { objectID, revision, count } from "./users";
 
 export const backupsVersion = "backup-v2";
 export const backupFileFormat = "sub-pool-pg-v1";
@@ -14,7 +14,7 @@ export const backupTables = [
   "participants", "pool_contract_accounts", "pool_contract_participants", "pool_contracts", "pool_events", "pools", "pricing_changes", "pricing_events", "quota_observations", "security_config",
   "source_blocks", "system_events", "system_settings", "temporary_events", "temporary_exits", "temporary_rounds", "upstream_write_grants",
   "usage_attributions", "usage_capture_facts", "usage_captures", "usage_day_jobs", "usage_events",
-	"wallet_application_requests", "wallet_application_results", "wallet_automation", "wallet_reads", "wallet_recommendations", "weekly_wallet_allocations", "weekly_wallet_groups",
+  "wallet_application_requests", "wallet_application_results", "wallet_automation", "wallet_reads", "wallet_recommendations", "weekly_wallet_allocations", "weekly_wallet_groups",
   "weekly_wallet_issuance_phases", "weekly_wallet_issuances", "weekly_wallet_recommendations", "weekly_wallet_cycle_resolutions",
 ] as const;
 const lightTableNames = new Set([
@@ -44,9 +44,8 @@ const beforeDispatch = beforePricing.filter(name => name !== "dispatch_events" &
 const legacyTables = [beforeNativeFinancial, beforeWeeklyWalletGroups, beforeWriteGrants, beforeUsageDays, beforeWeeklyWallet, beforeNativeWeekly, beforeTemporary, beforeWalletAutomation, beforeWalletResults, beforePricing, beforeDispatch, beforeDispatch.filter(name => name !== "announcement_reads")];
 const fullTableSets = [backupTables, beforeWeeklyCycleResolutions, beforeWeeklyRecommendations, beforeWeeklyIssuance];
 const clearedTableSets = [backupTables, beforeWeeklyCycleResolutions].map(tables => tables.filter(name => !lightTableNames.has(name)));
-const timestamp = session.shape.created_at.regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/);
+const timestamp = utc.regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/);
 const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
-const count = z.union([z.literal("0"), revision]);
 const exclusions = z.tuple([z.literal("auth_sessions"), z.literal("backup_archives"), z.literal("monitoring_worker"), z.literal("restore_plans")]);
 const streamExclusions = z.tuple([z.literal("auth_sessions"), z.literal("backup_archives"), z.literal("backup_blob_chunks"), z.literal("backup_blobs"), z.literal("monitoring_worker"), z.literal("restore_plans")]);
 const workerExclusionItems = [z.literal("auth_sessions"), z.literal("background_work_claims"), z.literal("backup_archives"), z.literal("backup_blob_chunks"), z.literal("backup_blobs"), z.literal("monitoring_worker"), z.literal("restore_plans"), z.literal("upstream_request_budgets")] as const;
@@ -54,13 +53,13 @@ const workerExclusions = z.tuple(workerExclusionItems);
 const projectionExclusionItems = [...workerExclusionItems, z.literal("usage_fact_projections"), z.literal("usage_projection_progress"), z.literal("weekly_observation_checkpoints"), z.literal("weekly_observation_projections")] as const;
 const projectionExclusions = z.tuple(projectionExclusionItems);
 const scheduledWalletExclusions = z.tuple([...projectionExclusionItems, z.literal("weekly_wallet_recommendation_queue")]);
-const tableCount = z.object({ name: z.enum(backupTables), rows: count }).strict();
+const tableCount = z.strictObject({ name: z.enum(backupTables), rows: count });
 const matchingTables = (values: { name: string }[], names: readonly string[]) => values.length === names.length && values.every((table, i) => table.name === names[i]);
-export const backupManifest = z.object({
+export const backupManifest = z.strictObject({
   format: z.enum([backupFileFormat, backupStreamFormat]), scope: scope.optional(),
   source_cutoff: timestamp, include_secrets: z.boolean(), schema_fingerprint: fingerprint,
   rows: count, tables: z.array(tableCount).max(backupTables.length), excluded: z.union([exclusions, streamExclusions, workerExclusions, projectionExclusions, scheduledWalletExclusions]),
-}).strict().refine(v => {
+}).refine(v => {
   if (v.tables.reduce((sum, table) => sum + BigInt(table.rows), 0n) !== BigInt(v.rows)) return false;
   if (v.format === backupStreamFormat) {
     return v.excluded.length !== 4 && v.scope !== undefined && (v.scope === "light" ? matchingTables(v.tables, lightTables)
@@ -76,18 +75,17 @@ export const backupArchive = backupManifest.safeExtend({
   && (v.kind !== "pre_restore" || v.scope !== "light" && v.include_secrets));
 export const legacyBackupContent = z.string().min(1).max(backupMaxFileBytes).regex(/^SUB-POOL-PG-BACKUP\/1\n[A-Za-z0-9+/]+={0,2}\n$/)
   .refine(v => (v.length - "SUB-POOL-PG-BACKUP/1\n".length - 1) % 4 === 0);
-export const backupFile = z.object({ archive: backupArchive, filename: z.string(), content: legacyBackupContent.optional() }).strict()
-  .refine(v => v.filename === `sub-pool-${v.archive.id}.spbak` && (v.archive.format === backupStreamFormat
-    ? v.content === undefined : v.content?.length === Number(v.archive.bytes)));
+export const backupFile = z.strictObject({ archive: backupArchive, filename: z.string() })
+  .refine(v => v.filename === `sub-pool-${v.archive.id}.spbak`);
 const blocker = z.enum(["COLLECTION_ACTIVE", "MAIL_ACTIVE", "MAINTENANCE_ACTIVE", "REMOTE_WRITE_UNCONFIRMED", "BACKUP_COLLECTION_ACTIVE", "BACKUP_MAIL_ACTIVE", "BACKUP_MAINTENANCE_ACTIVE", "BACKUP_REMOTE_WRITE_UNCONFIRMED", "BACKUP_SOURCE_BLOCKED", "WEEKLY_WALLET_HISTORY_CHANGED"]);
-export const restorePlan = z.object({
+export const restorePlan = z.strictObject({
   id: objectID, created_at: timestamp, expires_at: timestamp,
   state: z.enum(["ready", "blocked", "applying", "applied", "expired", "failed"]),
   reason: z.enum(["READY", "RESTORE_BLOCKED", "APPLYING", "APPLIED", "PLAN_EXPIRED", "BASIS_CHANGED", "BUSY_STATE_CHANGED", "WORKER_INTERRUPTED", "RESTORE_FAILED", "AUTHORIZATION_EXPIRED", "TARGET_REPLACED"]),
   file_sha256: fingerprint, target_basis: fingerprint, before_archive_id: objectID.nullable(), blockers: z.array(blocker).max(blocker.options.length),
   source_bytes: revision.optional(), cleared_tables: z.array(tableCount).max(backupTables.length).optional(), before_downloaded: z.boolean().optional(),
   started_at: timestamp.nullable(), finished_at: timestamp.nullable(), reviewed_at: timestamp.nullable(), reviewed_by: z.string().min(1).max(256).nullable(), source: backupManifest,
-}).strict().refine(v =>
+}).refine(v =>
   Date.parse(v.expires_at) > Date.parse(v.created_at)
   && (!["ready", "applying", "applied"].includes(v.state) || v.before_archive_id !== null)
   && (["applied", "expired", "failed"].includes(v.state) === (v.finished_at !== null))
@@ -97,16 +95,17 @@ export const restorePlan = z.object({
   && (v.state !== "blocked" || v.blockers.length > 0)
   && (v.source.format !== backupStreamFormat || v.source_bytes !== undefined)
   && (v.source.scope === "light" ? clearedTableSets.some(tables => matchingTables(v.cleared_tables ?? [], tables)) : !v.cleared_tables?.length)
-  && (!v.before_downloaded || v.state === "ready" && !!v.source_bytes && !!v.before_archive_id));
-export const restoreChecks = z.object({
+  && (!v.before_downloaded || v.state === "ready" && !!v.before_archive_id));
+export const restoreChecks = z.strictObject({
   plan_id: objectID, applied_at: timestamp, source: backupManifest, sessions: z.literal("prior_sessions_removed"), active_api_keys: count,
   monitoring_paused: z.boolean(), mail_paused: z.boolean(), connection_state: z.enum(["not_configured", "verification_required", "verified_after_restore"]),
   remote_effects: z.literal("not_replayed"), reviewed_at: timestamp.nullable(), reviewed_by: z.string().min(1).max(256).nullable(),
-}).strict().refine(v => (v.reviewed_at === null) === (v.reviewed_by === null));
+}).refine(v => (v.reviewed_at === null) === (v.reviewed_by === null));
 export const backupsOutputs = {
-  list: z.object({ version: z.enum([backupsVersion, "backup-v1"]), key_available: z.boolean(), archives: z.array(backupArchive).max(100), next_after: objectID.nullable() }).strict()
+  list: z.strictObject({ version: z.enum([backupsVersion, "backup-v1"]), key_available: z.boolean(), archives: z.array(backupArchive).max(100), next_after: objectID.nullable() })
     .refine(v => new Set(v.archives.map(a => a.id)).size === v.archives.length && (v.next_after === null || v.archives.at(-1)?.id === v.next_after)),
-  export: backupArchive, get: backupFile, preflight: restorePlan, plan: restorePlan, apply: restorePlan, checks: restoreChecks, review: restorePlan,
+  export: backupArchive.refine(v => v.format === backupStreamFormat && v.kind === "export"),
+  get: backupFile, preflight: restorePlan, plan: restorePlan, apply: restorePlan, checks: restoreChecks, review: restorePlan,
 };
 const base = oc.errors({
   BACKUP_INVALID: { status: 400, data: authErrorData }, BACKUP_SCHEMA_INCOMPATIBLE: { status: 409, data: authErrorData },
@@ -116,19 +115,16 @@ const base = oc.errors({
   NOT_FOUND: { status: 404, data: authErrorData }, CONFLICT: { status: 409, data: authErrorData }, PAYLOAD_TOO_LARGE: { status: 413, data: authErrorData },
   TOO_MANY_REQUESTS: { status: 429, data: authErrorData }, INTERNAL_SERVER_ERROR: { status: 500, data: authErrorData }, SERVICE_UNAVAILABLE: { status: 503, data: authErrorData },
 });
-const knownID = z.object({ id: objectID }).strict();
+const knownID = z.strictObject({ id: objectID });
 export const backupsContract = {
-  export: base.route({ method: "POST", path: "/api/v1/backups/export" }).input(z.object({ request_id: objectID, include_secrets: z.boolean(), scope: scope.optional() }).strict()).output(backupArchive),
+  export: base.route({ method: "POST", path: "/api/v1/backups/export" }).input(z.strictObject({ request_id: objectID, include_secrets: z.boolean(), scope })).output(backupsOutputs.export),
   get: base.route({ method: "POST", path: "/api/v1/backups/get" }).input(knownID).output(backupFile),
-  list: base.route({ method: "POST", path: "/api/v1/backups/list" }).input(z.object({ after: z.union([z.literal(""), objectID]), limit: z.number().int().min(1).max(100) }).strict()).output(backupsOutputs.list),
-  preflight: base.route({ method: "POST", path: "/api/v1/backups/preflight" }).input(z.union([
-    z.object({ request_id: objectID, content: legacyBackupContent }).strict(),
-    z.object({ request_id: objectID, archive_id: objectID }).strict(),
-  ])).output(restorePlan),
+  list: base.route({ method: "POST", path: "/api/v1/backups/list" }).input(z.strictObject({ after: z.union([z.literal(""), objectID]), limit: z.number().int().min(1).max(100) })).output(backupsOutputs.list),
+  preflight: base.route({ method: "POST", path: "/api/v1/backups/preflight" }).input(z.strictObject({ request_id: objectID, archive_id: objectID })).output(restorePlan),
   plan: base.route({ method: "POST", path: "/api/v1/backups/plan" }).input(knownID).output(restorePlan),
-  apply: base.route({ method: "POST", path: "/api/v1/backups/apply" }).input(z.object({ id: objectID, target_basis: fingerprint, acknowledged: z.literal(true) }).strict()).output(restorePlan),
+  apply: base.route({ method: "POST", path: "/api/v1/backups/apply" }).input(z.strictObject({ id: objectID, target_basis: fingerprint, acknowledged: z.literal(true) })).output(restorePlan),
   checks: base.route({ method: "POST", path: "/api/v1/backups/checks" }).input(knownID).output(restoreChecks),
-  review: base.route({ method: "POST", path: "/api/v1/backups/review" }).input(z.object({ id: objectID, acknowledged: z.literal(true) }).strict()).output(restorePlan),
+  review: base.route({ method: "POST", path: "/api/v1/backups/review" }).input(z.strictObject({ id: objectID, acknowledged: z.literal(true) })).output(restorePlan),
 };
 export type BackupArchive = z.infer<typeof backupArchive>;
 export type BackupFile = z.infer<typeof backupFile>;

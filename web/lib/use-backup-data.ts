@@ -6,16 +6,17 @@ import { createBackupsClient } from "@sub-pool/contracts/client";
 import { backupStreamFormat, type BackupArchive, type BackupScope, type RestorePlan, type RestoreChecks } from "@sub-pool/contracts/backups";
 import { useApp, useFocusRefresh } from "./store";
 import { restorePlanID } from "./backup-return";
-import { BackupReadError, backupFailure, backupRequestID, checkBackupFile, checkRestoreChecks, checkRestoreReceipt, inspectBackupUpload, readBackups, restoreCanApply, restoreReasons, uploadBackup } from "./backup-data";
+import { randomRequestID } from "./request-id";
+import { BackupReadError, backupFailure, checkRestoreChecks, checkRestoreReceipt, inspectBackupUpload, readBackups, restoreCanApply, restoreReasons, uploadBackup } from "./backup-data";
 
 type Upload = { name: string } & (Awaited<ReturnType<typeof inspectBackupUpload>> | { archive: BackupArchive });
 type Notice = { text: string; unknown: boolean };
-type Data = { owner: number; archives: BackupArchive[] | null; keyAvailable: boolean | null; file: Upload | null; plan: RestorePlan | null; checks: RestoreChecks | null; downloaded: string | null; notice: Notice | null; blocked: boolean };
+type Data = { owner: number; archives: BackupArchive[] | null; keyAvailable: boolean | null; file: Upload | null; plan: RestorePlan | null; checks: RestoreChecks | null; notice: Notice | null; blocked: boolean };
 type Uncertain = { kind: "export" | "preflight" | "apply" | "review"; id: string };
 export function useBackupData() {
   const { auth, refreshSession } = useApp(), owner = auth.epoch;
   const allowed = auth.status === "authenticated" && auth.access?.all_data === true;
-  const empty = (epoch: number): Data => ({ owner: epoch, archives: null, keyAvailable: null, file: null, plan: null, checks: null, downloaded: null, notice: null, blocked: true });
+  const empty = (epoch: number): Data => ({ owner: epoch, archives: null, keyAvailable: null, file: null, plan: null, checks: null, notice: null, blocked: true });
   const [state, setState] = useState<Data>(() => empty(owner));
   const [pending, setPending] = useState<string | null>(null), [now, setNow] = useState(Date.now);
   const live = useRef({ owner, allowed }); live.current = { owner, allowed };
@@ -39,16 +40,10 @@ export function useBackupData() {
     if (id) url.searchParams.set("restore", id); else url.searchParams.delete("restore");
     window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
   }
-  function saveFile(file: { filename: string; content: string }) {
-    const url = URL.createObjectURL(new Blob([file.content], { type: "application/octet-stream" }));
-    const anchor = document.createElement("a"); anchor.href = url; anchor.download = file.filename;
-    document.body.append(anchor); anchor.click(); anchor.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
   function saveAttachment(id: string, planID?: string) {
     const frame = document.createElement("iframe");
     frame.hidden = true;
-    frame.name = "backup-" + backupRequestID();
+    frame.name = "backup-" + randomRequestID();
     frame.title = "备份下载";
     const form = document.createElement("form");
     form.hidden = true;
@@ -81,13 +76,12 @@ export function useBackupData() {
       const uncertain = request.current.uncertain;
       if (plan && uncertain?.id === plan.id && (uncertain.kind === "preflight" || uncertain.kind === "apply" && ["applied", "expired", "failed", "blocked"].includes(plan.state) || uncertain.kind === "review" && plan.reviewed_at !== null)) request.current.uncertain = null;
       const unknown = request.current.uncertain !== null || plan?.state === "applying";
-      setState(old => ({ ...old, owner, archives: catalog?.archives ?? old.archives, keyAvailable: catalog?.keyAvailable ?? old.keyAvailable, plan, checks,
-        downloaded: old.downloaded === plan?.before_archive_id ? old.downloaded : null, blocked: unknown,
+      setState(old => ({ ...old, owner, archives: catalog?.archives ?? old.archives, keyAvailable: catalog?.keyAvailable ?? old.keyAvailable, plan, checks, blocked: unknown,
         notice: unknown ? { text: uiCopy.pendingResult, unknown: true } : plan ? { text: restoreReasons[plan.reason], unknown: false } : null }));
     } catch (error) {
       if (current(ticket.generation, owner)) {
         const notice = { text: failure(error).text, unknown: request.current.uncertain !== null };
-        setState(old => planOnly ? { ...old, notice } : { ...old, owner, archives: null, keyAvailable: null, plan: null, checks: null, downloaded: null, blocked: true, notice });
+        setState(old => planOnly ? { ...old, notice } : { ...old, owner, archives: null, keyAvailable: null, plan: null, checks: null, blocked: true, notice });
       }
     } finally { finish(ticket.generation, owner); }
   }, [allowed, owner, begin, current, failure, finish]);
@@ -116,7 +110,7 @@ export function useBackupData() {
   async function choose(file: File) {
     if (!visible || request.current.busy || request.current.uncertain) return;
     const ticket = begin("file"); remember(null); request.current.plan = null;
-    setState(old => ({ ...old, file: null, plan: null, checks: null, downloaded: null, notice: null, blocked: true }));
+    setState(old => ({ ...old, file: null, plan: null, checks: null, notice: null, blocked: true }));
     try {
       const upload = await inspectBackupUpload(file);
       if (current(ticket.generation, owner)) setState(old => ({ ...old, file: { name: file.name, ...upload }, blocked: false }));
@@ -128,32 +122,20 @@ export function useBackupData() {
     if (request.current.known || request.current.uncertain || !data.archives) { await load(); return; }
     const archive = data.archives[0]; if (!archive) return;
     remember(null); request.current.plan = null;
-    setState(old => ({ ...old, file: { name: `sub-pool-${archive.id}.spbak`, archive }, plan: null, checks: null, downloaded: null, notice: null, blocked: false }));
+    setState(old => ({ ...old, file: { name: `sub-pool-${archive.id}.spbak`, archive }, plan: null, checks: null, notice: null, blocked: false }));
   }
-  async function download(archive: BackupArchive) {
+  // Every archive format streams through /download; the server records the pre-restore copy download itself.
+  function download(archive: BackupArchive) {
     if (!visible || request.current.busy) return;
-    const ticket = begin("download");
-    try {
-      if (archive.format === backupStreamFormat) {
-        const plan = request.current.plan;
-        const before = plan?.state === "ready" && plan.before_archive_id === archive.id ? plan.id : undefined;
-        saveAttachment(archive.id, before);
-        if (before) request.current.beforeRequested = before;
-        setState(old => ({ ...old, notice: { text: "已发起下载。", unknown: request.current.uncertain !== null } }));
-        return;
-      }
-      const value = await createBackupsClient(window.location.origin).get({ id: archive.id }, { signal: ticket.signal });
-      const file = await checkBackupFile(value, archive);
-      if (!current(ticket.generation, owner)) return;
-      saveFile(file);
-      setState(old => ({ ...old, downloaded: archive.id === request.current.plan?.before_archive_id ? archive.id : old.downloaded,
-        notice: { text: "单独保存密钥。", unknown: request.current.uncertain !== null } }));
-    } catch (error) { if (current(ticket.generation, owner)) setState(old => ({ ...old, notice: { text: failure(error).text, unknown: false } })); }
-    finally { finish(ticket.generation, owner); }
+    const plan = request.current.plan;
+    const before = plan?.state === "ready" && plan.before_archive_id === archive.id ? plan.id : undefined;
+    saveAttachment(archive.id, before);
+    if (before) request.current.beforeRequested = before;
+    setState(old => ({ ...old, notice: { text: "已发起下载。", unknown: request.current.uncertain !== null } }));
   }
   async function createExport(includeSecrets: boolean, scope: BackupScope) {
     if (!visible || request.current.busy || request.current.uncertain && request.current.uncertain.kind !== "export" || (!data.archives || data.keyAvailable !== true) && request.current.uncertain?.kind !== "export") return;
-    const ticket = begin("export"), prior = request.current.uncertain, id = prior?.id ?? backupRequestID();
+    const ticket = begin("export"), prior = request.current.uncertain, id = prior?.id ?? randomRequestID();
     let dispatched = prior !== null;
     try {
       const client = createBackupsClient(window.location.origin), options = { signal: ticket.signal };
@@ -177,9 +159,9 @@ export function useBackupData() {
     if (!visible || request.current.busy) return;
     if (request.current.uncertain || !data.file) { await load(); return; }
     if (!data.archives || data.keyAvailable !== true) return;
-    const file = data.file, id = backupRequestID(), ticket = begin("preflight");
+    const file = data.file, id = randomRequestID(), ticket = begin("preflight");
     remember(id); request.current.plan = null;
-    setState(old => ({ ...old, plan: null, checks: null, downloaded: null, notice: null, blocked: true }));
+    setState(old => ({ ...old, plan: null, checks: null, notice: null, blocked: true }));
     try {
       const plan = "archive" in file
         ? await createBackupsClient(window.location.origin).preflight({ request_id: id, archive_id: file.archive.id }, { signal: ticket.signal })
@@ -205,7 +187,7 @@ export function useBackupData() {
   }
   async function apply() {
     const expected = request.current.plan;
-    if (!expected || !visible || request.current.busy || request.current.uncertain || data.blocked || !restoreCanApply(expected, data.downloaded)) return false;
+    if (!expected || !visible || request.current.busy || request.current.uncertain || data.blocked || !restoreCanApply(expected)) return false;
     const ticket = begin("apply");
     let dispatched = false;
     try {
@@ -213,7 +195,7 @@ export function useBackupData() {
       const plan = await client.plan({ id: expected.id }, options); checkRestoreReceipt(expected, plan);
       if (!current(ticket.generation, owner)) return false;
       request.current.plan = plan; setState(old => ({ ...old, plan }));
-      if (!restoreCanApply(plan, data.downloaded)) { setState(old => ({ ...old, blocked: true, notice: { text: restoreReasons[plan.reason], unknown: false } })); return false; }
+      if (!restoreCanApply(plan)) { setState(old => ({ ...old, blocked: true, notice: { text: restoreReasons[plan.reason], unknown: false } })); return false; }
       dispatched = true;
       const receipt = await client.apply({ id: plan.id, target_basis: plan.target_basis, acknowledged: true }, options);
       checkRestoreReceipt(plan, receipt);
@@ -250,8 +232,8 @@ export function useBackupData() {
       }
     } finally { finish(ticket.generation, owner); }
   }
-  return { ...data, downloaded: data.plan?.before_downloaded ? data.plan.before_archive_id : data.downloaded,
-    allowed, pending: visible ? pending : null, canApply: visible && !pending && !data.blocked && !request.current.uncertain && restoreCanApply(data.plan, data.downloaded, now),
+  return { ...data, beforeDownloaded: data.plan?.before_downloaded === true,
+    allowed, pending: visible ? pending : null, canApply: visible && !pending && !data.blocked && !request.current.uncertain && restoreCanApply(data.plan, now),
     knownID: visible ? request.current.known : null,
     uncertainExport: visible && request.current.uncertain?.kind === "export", uncertain: visible && request.current.uncertain !== null,
     load, choose, latest, download, createExport, preflight, apply, review };

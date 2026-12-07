@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { createBackupsClient } from "./client";
-import { backupArchive, backupFile, backupManifest, backupMaxFileBytes, backupTables, backupsOutputs, backupsVersion, restoreChecks, restorePlan } from "./backups";
+import { backupArchive, backupFile, backupManifest, backupTables, backupsOutputs, backupsVersion, legacyBackupContent, restoreChecks, restorePlan } from "./backups";
 
 const id = "AAAAAAAAAAAAAAAAAAAAAA";
 const content = "SUB-POOL-PG-BACKUP/1\n" + "a".repeat(64) + "\n";
@@ -16,7 +16,7 @@ const plan = () => ({
   started_at: null as string | null, finished_at: null as string | null, reviewed_at: null as string | null, reviewed_by: null as string | null, source: manifest(),
 });
 
-test("backups require complete current table counts, protected material and explicit runtime exclusions", () => {
+test("backup metadata requires complete table counts and explicit runtime exclusions", () => {
   assert.equal(backupsVersion, "backup-v2"); assert.equal(backupManifest.parse(manifest()).tables.length, 59);
   const beforeCycleResolutions = ["weekly_wallet_cycle_resolutions"];
   const beforeRecommendations = [...beforeCycleResolutions, "weekly_wallet_recommendations"];
@@ -31,19 +31,22 @@ test("backups require complete current table counts, protected material and expl
   for (const removed of [beforeCycleResolutions, beforeRecommendations, beforeIssuance, beforeNativeFinancial, beforeGroups, beforeGrants, beforeUsage, beforeWallet, beforeWeekly, ...[[], ["wallet_automation"], ["wallet_automation", "wallet_application_results"], ["wallet_automation", "wallet_application_results", "pricing_changes", "pricing_events"], ["wallet_automation", "wallet_application_results", "pricing_changes", "pricing_events", "dispatch_events", "dispatch_pauses"], ["wallet_automation", "wallet_application_results", "pricing_changes", "pricing_events", "dispatch_events", "dispatch_pauses", "announcement_reads"]].map(older => [...temporary, ...older])]) {
     const legacy = { ...manifest(), tables: manifest().tables.filter(table => !removed.includes(table.name)) };
     assert.ok(backupManifest.safeParse(legacy).success);
-    assert.ok(backupFile.safeParse({ archive: { ...archive(), ...legacy }, filename: `sub-pool-${id}.spbak`, content }).success);
+    assert.ok(backupFile.safeParse({ archive: { ...archive(), ...legacy }, filename: `sub-pool-${id}.spbak` }).success);
   }
   for (const removed of [["usage_day_jobs"], ["temporary_events"], ["temporary_exits"], ["temporary_rounds"], ["temporary_events", "temporary_exits"], ["announcement_reads"], ["pricing_events"], ["dispatch_events", "dispatch_pauses"]]) assert.equal(backupManifest.safeParse({ ...manifest(), tables: manifest().tables.filter(table => !removed.includes(table.name)) }).success, false);
   assert.equal(backupManifest.safeParse({ ...manifest(), tables: manifest().tables.filter(table => table.name !== "notifications") }).success, false);
-  assert.ok(backupFile.safeParse({ archive: archive(), filename: `sub-pool-${id}.spbak`, content }).success);
+  assert.ok(backupFile.safeParse({ archive: archive(), filename: `sub-pool-${id}.spbak` }).success);
   for (const value of [{ ...manifest(), tables: manifest().tables.slice(1) }, { ...manifest(), rows: "2" }, { ...manifest(), excluded: [] }, { ...manifest(), format: "sqlite" }]) assert.equal(backupManifest.safeParse(value).success, false);
-  for (const value of [{ archive: archive(), filename: "name-only.spbak", content }, { archive: archive(), filename: `sub-pool-${id}.spbak`, content: "" }, { archive: { ...archive(), bytes: "1" }, filename: `sub-pool-${id}.spbak`, content }]) assert.equal(backupFile.safeParse(value).success, false);
+  for (const value of [{ archive: archive(), filename: "name-only.spbak" }, { archive: archive(), filename: `sub-pool-${id}.spbak`, content }]) assert.equal(backupFile.safeParse(value).success, false);
   assert.equal(backupArchive.safeParse({ ...archive(), secret_key: "must never cross this boundary" }).success, false);
   assert.equal(backupsOutputs.list.safeParse({ version: backupsVersion, key_available: true, archives: [archive(), archive()], next_after: null }).success, false);
   const streamed = { ...archive(), format: "sub-pool-pg-v2", scope: "full", bytes: "500000000",
     excluded: ["auth_sessions", "backup_archives", "backup_blob_chunks", "backup_blobs", "monitoring_worker", "restore_plans"] };
   assert.equal(streamed.tables.at(-1)?.name, "weekly_wallet_cycle_resolutions");
   assert.ok(backupFile.safeParse({ archive: streamed, filename: `sub-pool-${id}.spbak` }).success);
+  assert.ok(backupsOutputs.export.safeParse(streamed).success);
+  assert.equal(backupsOutputs.export.safeParse(archive()).success, false);
+  assert.equal(backupsOutputs.export.safeParse({ ...streamed, scope: undefined }).success, false);
   const upgradeExcluded = ["auth_sessions", "background_work_claims", "backup_archives", "backup_blob_chunks", "backup_blobs", "monitoring_worker",
     "restore_plans", "upstream_request_budgets", "usage_fact_projections", "usage_projection_progress", "weekly_observation_checkpoints", "weekly_observation_projections"];
   assert.ok(backupArchive.safeParse({ ...streamed, excluded: upgradeExcluded }).success);
@@ -61,6 +64,7 @@ test("backups require complete current table counts, protected material and expl
 
 test("restore receipts distinguish before-image, completion and manual review from connection verification", () => {
   assert.ok(restorePlan.safeParse(plan()).success);
+  assert.ok(restorePlan.safeParse({ ...plan(), before_downloaded: true }).success);
   for (const value of [{ ...plan(), before_archive_id: null }, { ...plan(), state: "applied" }, { ...plan(), state: "blocked" }, { ...plan(), reviewed_at: "2026-11-08T01:02:00Z", reviewed_by: "administrator" }]) assert.equal(restorePlan.safeParse(value).success, false);
   const applied = { ...plan(), state: "applied", reason: "APPLIED", started_at: "2026-11-08T01:02:00Z", finished_at: "2026-11-08T01:02:01Z" };
   assert.ok(restorePlan.safeParse(applied).success);
@@ -91,29 +95,30 @@ test("light restore receipts retain the clear counts issued before weekly cycle 
   }).success, false);
 });
 
-test("backup commands reject filename-only uploads, missing acknowledgement and oversized material before dispatch", async () => {
+test("backup commands reject inline or filename-only uploads and missing acknowledgement before dispatch", async () => {
   let calls = 0;
   const client = createBackupsClient("http://127.0.0.1:4200", async () => { calls++; throw new Error("must not dispatch invalid input"); });
   await assert.rejects(client.preflight({ request_id: id, filename: "example.spbak" } as never));
   await assert.rejects(client.apply({ id, target_basis: "a".repeat(64), acknowledged: false } as never));
-  await assert.rejects(client.preflight({ request_id: id, content: "x".repeat(backupMaxFileBytes + 1) }));
+  await assert.rejects(client.preflight({ request_id: id, content: "SUB-POOL-PG-BACKUP/1\nAAAA\n" } as never));
+  await assert.rejects(client.export({ request_id: id, include_secrets: false } as never));
   assert.equal(calls, 0);
 });
 
 test("large protected files validate without recursive regular-expression limits", () => {
   const large = "SUB-POOL-PG-BACKUP/1\n" + "A".repeat(8 * 1024 * 1024) + "\n";
-  assert.ok(backupFile.safeParse({ archive: { ...archive(), bytes: String(large.length) }, filename: `sub-pool-${id}.spbak`, content: large }).success);
+  assert.ok(legacyBackupContent.safeParse(large).success);
 });
 
 test("lost backup replies keep caller-known operation IDs and do not retry writes", async () => {
   let exports = 0, reads = 0;
   const client = createBackupsClient("http://127.0.0.1:4200", async (input, init) => {
     const request = new Request(input, init);
-    if (new URL(request.url).pathname.endsWith("/export")) { exports++; assert.deepEqual(await request.json(), { request_id: id, include_secrets: false }); throw new TypeError("owned lost export response"); }
+    if (new URL(request.url).pathname.endsWith("/export")) { exports++; assert.deepEqual(await request.json(), { request_id: id, include_secrets: false, scope: "full" }); throw new TypeError("owned lost export response"); }
     reads++; assert.deepEqual(await request.json(), { id });
-    return Response.json({ archive: archive(), filename: `sub-pool-${id}.spbak`, content });
+    return Response.json({ archive: archive(), filename: `sub-pool-${id}.spbak` });
   });
-  await assert.rejects(client.export({ request_id: id, include_secrets: false }));
-  const file = await client.get({ id }); assert.equal(file.archive.id, id); assert.equal(file.content, content);
+  await assert.rejects(client.export({ request_id: id, include_secrets: false, scope: "full" }));
+  const file = await client.get({ id }); assert.deepEqual(file, { archive: archive(), filename: `sub-pool-${id}.spbak` });
   assert.equal(exports, 1); assert.equal(reads, 1);
 });

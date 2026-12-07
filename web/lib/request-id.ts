@@ -1,6 +1,11 @@
 export const requestIdHeader = "X-Request-ID";
 export const contractMismatchMessage = "前后端版本不一致，请检查部署。";
 
+// 128 random bits as unpadded base64url: the idempotency key format every write API accepts.
+export function randomRequestID() {
+  return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16)))).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
 export function validRequestId(value: string | null) {
   return value?.length === 32 && /^[0-9a-f]+$/.test(value) ? value : null;
 }
