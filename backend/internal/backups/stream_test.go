@@ -3,10 +3,14 @@ package backups
 import (
 	"bytes"
 	"context"
+	"crypto/pbkdf2"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"io"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"slices"
 	"strconv"
@@ -251,6 +255,89 @@ func TestRestoreArchivesBeforeBackgroundMonitoring(t *testing.T) {
 	t.Run("045", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 45) })
 	t.Run("046", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 46) })
 	t.Run("047", func(t *testing.T) { testRestorePreviousWorkerCatalog(t, 47) })
+}
+
+func TestHistoricalRestoreRevokesLegacyDefaultCredential(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	source := netip.MustParseAddr("127.0.0.1")
+	if started, err := f.identity.EnsureInitialAdmin(ctx, nil); err != nil || started != (auth.InitialAdminSetup{}) {
+		t.Fatal("secure target should only record its credential check", err)
+	}
+	if _, err := f.identity.IssueAPIKey(ctx, f.token, "Before legacy restore", "management"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	current, err := readSchema(ctx, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := dropWeeklyCycleResolutionsForTest(t, tx, current)
+	salt := bytes.Repeat([]byte{17}, 16)
+	key, err := pbkdf2.Key(sha256.New, "admin", salt, 600000, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := "pbkdf2-sha256-v1$600000$" + base64.RawStdEncoding.EncodeToString(salt) + "$" + base64.RawStdEncoding.EncodeToString(key)
+	// The archive contains a different credential for the same user and revision as the checked target.
+	if _, err = tx.Exec(ctx, `UPDATE auth_users SET password_hash=$2 WHERE id=$1`, f.admin.ID, legacy); err != nil {
+		t.Fatal(err)
+	}
+	var archive bytes.Buffer
+	encoder, err := newStreamEncoder(&archive, f.s.key, fullScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	footer, err := captureStream(ctx, tx, previous, fullScope, true, encoder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = encoder.finish(footer); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(archive.Bytes()))
+	if err != nil || plan.State != "ready" || plan.BeforeArchiveID == nil {
+		t.Fatal("historical candidate was not accepted", plan.State, plan.Blockers, err)
+	}
+	downloadBytes(t, f, *plan.BeforeArchiveID, plan.ID)
+	plan, err = f.s.Apply(ctx, f.token, ApplyInput{plan.ID, plan.TargetBasis, true})
+	if err != nil || plan.State != "applied" {
+		t.Fatal("historical archive was not restored", plan.State, err)
+	}
+	if _, _, err = f.identity.Login(ctx, f.admin.Username, "admin", source); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatal("restore exposed the legacy password before the next startup", err)
+	}
+	if _, err = f.identity.Current(ctx, f.token, false); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatal("restore left the previous session active", err)
+	}
+	var keys, revocations int
+	if err = f.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM auth_api_keys WHERE revoked_at IS NOT NULL),
+		(SELECT count(*) FROM management_events WHERE action='user.revoke_legacy_initial_password' AND target_id=$1)`,
+		f.admin.ID).Scan(&keys, &revocations); err != nil || keys != 1 || revocations != 1 {
+		t.Fatal("restore did not persist credential revocation", keys, revocations, err)
+	}
+	if restarted, err := auth.New(f.pool).EnsureInitialAdmin(ctx, nil); err != nil || restarted != (auth.InitialAdminSetup{}) {
+		t.Fatal("restart replayed the archived revocation", err)
+	}
+	const recovery = "RecoveredAdministrator271"
+	if err = f.identity.ResetAdministratorPassword(ctx, f.admin.Username, recovery); err != nil {
+		t.Fatal("local recovery failed after the legacy restore", err)
+	}
+	session, token, err := f.identity.Login(ctx, f.admin.Username, recovery, source)
+	if err != nil || !session.MustChangePassword {
+		t.Fatal("restored administrator did not require a password change", err)
+	}
+	if err = f.identity.ChangePassword(ctx, token, recovery, fixturePassword); err != nil {
+		t.Fatal("could not complete recovered administrator setup", err)
+	}
 }
 
 func dropWeeklyCycleResolutionsForTest(t *testing.T, tx pgx.Tx, shape schema) schema {

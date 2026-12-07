@@ -5,8 +5,16 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"sub-pool/backend/internal/audit"
 	"sub-pool/backend/internal/identifier"
 )
+
+const legacyPasswordCheckAction = "user.check_legacy_initial_password"
+const legacyPasswordCheckTask = "local:legacy-initial-password-check"
+
+// Bind the audit marker to the stored credential so a restored older hash needs its own check.
+const legacyPasswordCheckOperationSQL = `'legacy-initial-password-check:v1:' || encode(sha256(convert_to(u.id || ':' || u.password_hash, 'UTF8')), 'hex')`
 
 type InitialAdminSetup struct {
 	GeneratedPassword string
@@ -67,7 +75,7 @@ func (s *Service) EnsureInitialAdmin(ctx context.Context, configured *string) (I
 	}
 	var result InitialAdminSetup
 	if exists {
-		result.LegacyRevoked, err = revokeLegacyInitialPasswords(ctx, tx)
+		result.LegacyRevoked, err = CheckLegacyInitialPasswords(ctx, tx)
 	} else {
 		var password string
 		if configured == nil {
@@ -78,9 +86,18 @@ func (s *Service) EnsureInitialAdmin(ctx context.Context, configured *string) (I
 		} else {
 			return InitialAdminSetup{}, ErrInput
 		}
-		if err == nil {
-			_, err = insertFirstAdministrator(ctx, tx, "admin", password, true)
+		if err != nil {
+			return InitialAdminSetup{}, err
 		}
+		admin, createErr := insertFirstAdministrator(ctx, tx, "admin", password, true)
+		if createErr != nil {
+			return InitialAdminSetup{}, createErr
+		}
+		var operation string
+		if err = tx.QueryRow(ctx, `SELECT `+legacyPasswordCheckOperationSQL+` FROM auth_users u WHERE u.id=$1`, admin.ID).Scan(&operation); err != nil {
+			return InitialAdminSetup{}, err
+		}
+		err = recordLegacyPasswordCheck(ctx, tx, admin.ID, admin.Revision, operation)
 	}
 	if err != nil {
 		return InitialAdminSetup{}, err
@@ -91,31 +108,45 @@ func (s *Service) EnsureInitialAdmin(ctx context.Context, configured *string) (I
 	return result, nil
 }
 
-func revokeLegacyInitialPasswords(ctx context.Context, tx pgx.Tx) (int, error) {
-	rows, err := tx.Query(ctx, `SELECT u.id,u.password_hash FROM auth_users u
+func recordLegacyPasswordCheck(ctx context.Context, tx pgx.Tx, id, revision, operation string) error {
+	task := legacyPasswordCheckTask
+	_, err := audit.Record(ctx, tx, audit.Entry{OperationID: operation, TaskID: &task, Action: legacyPasswordCheckAction,
+		Outcome: "succeeded", TargetType: "user", TargetID: id, Revision: &revision})
+	return err
+}
+
+// CheckLegacyInitialPasswords runs under the user lifecycle lock or in the transaction replacing the credentials.
+func CheckLegacyInitialPasswords(ctx context.Context, tx pgx.Tx) (int, error) {
+	rows, err := tx.Query(ctx, `SELECT u.id,u.password_hash,u.revision::text,proof.operation
+		FROM auth_users u
+		CROSS JOIN LATERAL (SELECT `+legacyPasswordCheckOperationSQL+` AS operation) proof
 		WHERE u.deleted_at IS NULL AND u.password_hash<>''
 		AND (u.role='admin' OR EXISTS (SELECT 1 FROM auth_events e
 			WHERE e.user_id=u.id AND e.action='bootstrap' AND e.outcome='success'))
-		ORDER BY u.id FOR UPDATE OF u`)
+		AND NOT EXISTS (SELECT 1 FROM management_events e
+			WHERE e.operation_id=proof.operation AND e.action=$1 AND e.task_id=$2
+			AND e.outcome='succeeded' AND e.target_type='user' AND e.target_id=u.id)
+		ORDER BY u.id FOR UPDATE OF u`, legacyPasswordCheckAction, legacyPasswordCheckTask)
 	if err != nil {
 		return 0, err
 	}
-	var affected []string
-	for rows.Next() {
-		var id, hash string
-		if err := rows.Scan(&id, &hash); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		if verifyPassword("admin", hash) {
-			affected = append(affected, id)
-		}
+	type candidate struct {
+		ID, Hash, Revision, Operation string
 	}
-	if err = rows.Err(); err != nil {
+	credentials, err := pgx.CollectRows(rows, pgx.RowToStructByPos[candidate])
+	if err != nil {
 		return 0, err
 	}
-	now := time.Now().UTC()
-	for _, id := range affected {
+	var revoked int
+	for _, credential := range credentials {
+		id := credential.ID
+		if !verifyPassword("admin", credential.Hash) {
+			if err = recordLegacyPasswordCheck(ctx, tx, id, credential.Revision, credential.Operation); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		now := time.Now().UTC()
 		var revision string
 		if err = tx.QueryRow(ctx, `UPDATE auth_users SET password_hash='',must_change_password=true,revision=revision+1
 			WHERE id=$1 RETURNING revision::text`, id).Scan(&revision); err != nil {
@@ -130,6 +161,7 @@ func revokeLegacyInitialPasswords(ctx context.Context, tx pgx.Tx) (int, error) {
 		if err = recordLocalCredentialEvent(ctx, tx, now, id, revision, "user.revoke_legacy_initial_password", "local:legacy-initial-password"); err != nil {
 			return 0, err
 		}
+		revoked++
 	}
-	return len(affected), nil
+	return revoked, nil
 }

@@ -172,3 +172,87 @@ func TestLegacyInitialPasswordRevocationAndRecovery(t *testing.T) {
 		t.Fatal("expected one durable revocation audit", auditCount, err)
 	}
 }
+
+func TestConcurrentStartupChecksLegacyCredentialsOnce(t *testing.T) {
+	s, pool := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	first := bootstrap(t, s)
+	_, token := login(t, s)
+	admin := func(name string) string {
+		t.Helper()
+		in := createInput(name)
+		in.Role, in.CurrentPassword = "admin", testPassword
+		out, err := s.CreateUser(ctx, token, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.ID
+	}
+	retained, old := admin("retained.admin"), admin("old.admin")
+	legacy, err := derivePasswordHash("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(t, pool, `UPDATE auth_users SET role='user',password_hash=$2 WHERE id=$1`, first.ID, legacy)
+	exec(t, pool, `UPDATE auth_users SET password_hash=$2 WHERE id=$1`, old, legacy)
+
+	type outcome struct {
+		result InitialAdminSetup
+		err    error
+	}
+	start := make(chan struct{})
+	results := make(chan outcome, 2)
+	for range 2 {
+		go func() {
+			<-start
+			result, err := New(pool).EnsureInitialAdmin(ctx, nil)
+			results <- outcome{result, err}
+		}()
+	}
+	close(start)
+	batches := 0
+	for range 2 {
+		got := <-results
+		if got.err != nil || got.result.GeneratedPassword != "" {
+			t.Fatal("upgrade startup failed", got.err)
+		}
+		if got.result.LegacyRevoked == 2 {
+			batches++
+		} else if got.result.LegacyRevoked != 0 {
+			t.Fatal("upgrade only revoked part of the legacy batch", got.result.LegacyRevoked)
+		}
+	}
+	if batches != 1 {
+		t.Fatal("concurrent startup should commit one revocation batch", batches)
+	}
+	var checks, revoked int
+	if err = pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE action=$1 AND target_id=$2),
+		count(*) FILTER (WHERE action='user.revoke_legacy_initial_password' AND target_id=ANY($3))
+		FROM management_events`, legacyPasswordCheckAction, retained, []string{first.ID, old}).Scan(&checks, &revoked); err != nil ||
+		checks != 1 || revoked != 2 {
+		t.Fatal("upgrade should check the secure administrator and revoke both legacy credentials once", checks, revoked, err)
+	}
+	for _, name := range []string{first.Username, "old.admin"} {
+		if _, _, err = s.Login(ctx, name, "admin", testIP); !errors.Is(err, ErrUnauthorized) {
+			t.Fatal("default credential survived upgrade", name, err)
+		}
+	}
+	if _, _, err = s.Login(ctx, "retained.admin", createInput("retained.admin").Password, testIP); err != nil {
+		t.Fatal("secure administrator lost access", err)
+	}
+
+	lock, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback(context.Background())
+	if _, err = lock.Exec(ctx, `SELECT id FROM auth_users WHERE id=$1 FOR UPDATE`, retained); err != nil {
+		t.Fatal(err)
+	}
+	restart, stopRestart := context.WithTimeout(ctx, 3*time.Second)
+	defer stopRestart()
+	if got, err := New(pool).EnsureInitialAdmin(restart, nil); err != nil || got != (InitialAdminSetup{}) {
+		t.Fatal("repeat startup waited for the already checked credential", err)
+	}
+}
