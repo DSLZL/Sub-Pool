@@ -5,7 +5,7 @@ import { authVersion } from "@sub-pool/contracts/auth";
 import { createAuthClient } from "@sub-pool/contracts/client";
 import { connectionVersion } from "@sub-pool/contracts/connection";
 import { dispatchControlVersion } from "@sub-pool/contracts/dispatch";
-import { proxyAPI } from "./api-proxy";
+import { consoleRoutes, proxyAPI } from "./api-proxy";
 import { connectionFailure } from "./connection-data";
 import { authFailure } from "./session";
 
@@ -15,6 +15,15 @@ const session = {
   created_at: "2026-11-06T00:00:00Z", server_time: "2026-11-06T01:00:00Z",
   idle_expires_at: "2026-11-06T08:00:00Z", absolute_expires_at: "2026-11-13T00:00:00Z",
 };
+
+test("retired wallet automation history does not reach Go", async () => {
+  const request = new Request(config.publicOrigin + "/api/v1/wallet-applications/automation/history", {
+    method: "POST", body: JSON.stringify({ after: "0", limit: 25 }),
+    headers: { Origin: config.publicOrigin, "Content-Type": "application/json" },
+  });
+  const response = await proxyAPI(request, config, async () => assert.fail("retired route reached Go"));
+  assert.equal(response.status, 404);
+});
 
 test("write grant routes validate the password boundary and return only the safe receipt", async () => {
   const path = "/api/v1/connection/write-grants";
@@ -241,21 +250,6 @@ test("auth proxy preserves a defined source block without raw messages or replay
   assert.ok(!JSON.stringify(value).includes("SECRET_SENTINEL"));
 });
 
-test("auth proxy rejects untrusted browser input and ambiguous cookies before dispatch", async () => {
-  let calls = 0;
-  const fetcher: typeof fetch = async () => { calls++; return Response.json(session); };
-  for (const origin of ["", "null", "https://attacker.test"]) {
-    assert.equal((await proxyAPI(request("login", "POST", "{}", { Origin: origin, "Content-Type": "application/json" }), config, fetcher)).status, 403);
-  }
-  assert.equal((await proxyAPI(request("session?extra=%GG"), config, fetcher)).status, 400);
-  assert.equal((await proxyAPI(request("session?"), config, fetcher)).status, 400);
-  assert.equal((await proxyAPI(request("bootstrap", "POST", "{}"), config, fetcher)).status, 404);
-  assert.equal((await proxyAPI(request("login", "POST", " ".repeat(4097), { Origin: config.publicOrigin, "Content-Type": "application/json" }), config, fetcher)).status, 400);
-  const invalid = await proxyAPI(request("session", "GET", undefined, { Cookie: "sub_pool_dev_session=" + "A".repeat(43) + "; sub_pool_dev_session=bad value" }), config, fetcher);
-  assert.equal(invalid.status, 401); assert.ok(invalid.headers.get("set-cookie")?.includes("Max-Age=0"));
-  assert.equal(calls, 0);
-});
-
 test("auth proxy never leaks raw errors or cookies from malformed success and never retries", async () => {
   const malformed = await proxyAPI(request("session"), config, async () => Response.json({ ...session, secret: "SECRET_SENTINEL" }));
   assert.equal(malformed.status, 502); assert.ok(!(await malformed.text()).includes("SECRET_SENTINEL"));
@@ -307,24 +301,6 @@ test("user proxy preserves defined conflicts/not-found and never replays an unce
   let calls = 0;
   const lost = await proxyAPI(input(), config, async () => { calls++; throw new TypeError("SECRET_SENTINEL"); });
   assert.equal(lost.status, 502); assert.equal(calls, 1);
-});
-
-test("user proxy rejects undeclared routes, oversized bodies, bad origins and queries before dispatch", async () => {
-  let calls = 0;
-  const fetcher: typeof fetch = async () => { calls++; return Response.json({}); };
-  for (const [path, method, body, origin, expected] of [
-    ["/api/v1/users/access", "GET", undefined, "", 404],
-    ["/api/v1/users/promote", "POST", "{}", config.publicOrigin, 404],
-    ["/api/v1/access?", "GET", undefined, "", 400],
-    ["/api/v1/users/list", "GET", undefined, "", 405],
-    ["/api/v1/users/list", "POST", "{}", "https://attacker.test", 403],
-    ["/api/v1/users/create", "POST", " ".repeat(65537), config.publicOrigin, 400],
-  ] as const) {
-    const result = await proxyAPI(new Request(config.publicOrigin + path, { method, body,
-      headers: { Origin: origin, "Content-Type": "application/json" } }), config, fetcher);
-    assert.equal(result.status, expected);
-  }
-  assert.equal(calls, 0);
 });
 
 const connection = { revision: "1", source_id: null, base_url: "", credential_set: false, credential_kind: null,
@@ -385,7 +361,6 @@ test("weekly wallet proxy preserves declared reasons only on the matching route"
     if (expected !== 502) assert.deepEqual(result.data, value.data);
   }
 });
-
 
 test("connection impact is a fixed read, strips credentials and rejects unsafe or malformed success", async () => {
   const value = { revision: "1", source_id: null, checked_at: "2026-11-14T01:02:03Z", managed_accounts: "0",
@@ -459,39 +434,35 @@ test("connection proxy uses the fixed destination and exact safe DTO without for
   assert.equal(cookie.status, 502); assert.equal(cookie.headers.get("set-cookie"), null);
 });
 
-test("business errors remain domain-bound and uncertain account saves are never replayed", async () => {
-  for (const [path, code, status, expected] of [
-    ["connection", "SECRET_STORAGE_UNAVAILABLE", 503, 503],
-    ["accounts/list", "CONNECTION_NOT_CONFIGURED", 409, 409],
-    ["monitoring/status", "SECRET_STORAGE_UNAVAILABLE", 503, 502],
-    ["auth/session", "CONNECTION_NOT_CONFIGURED", 409, 502],
+test("business errors follow the registered operation and uncertain saves are never replayed", async () => {
+  for (const [path, method, code, status, expected] of [
+    ["connection", "GET", "SECRET_STORAGE_UNAVAILABLE", 503, 503],
+    ["accounts/list", "POST", "CONNECTION_NOT_CONFIGURED", 409, 409],
+    ["accounts/list", "POST", "CONNECTION_NOT_CONFIGURED", 503, 502],
+    ["accounts/list", "POST", "PASSWORD_CHANGE_REQUIRED", 403, 403],
+    ["accounts/list", "POST", "UNKNOWN_CODE", 500, 502],
+    ["accounts/list", "POST", "__proto__", 500, 502],
+    ["monitoring/status", "GET", "SECRET_STORAGE_UNAVAILABLE", 503, 502],
+    ["auth/session", "GET", "CONNECTION_NOT_CONFIGURED", 409, 502],
+    ["pools/create", "POST", "POOL_MEMBER_LIMIT", 409, 409],
+    ["pools/get", "POST", "POOL_MEMBER_LIMIT", 409, 502],
+    ["participants/exit", "POST", "PARTICIPANT_EXIT_LIMIT", 409, 409],
+    ["participants/update", "POST", "PARTICIPANT_EXIT_LIMIT", 409, 502],
   ] as const) {
     let calls = 0;
-    const result = await proxyAPI(business(path, path === "accounts/list" ? "POST" : "GET", path === "accounts/list" ? "{}" : undefined), config, async () => {
+    const result = await proxyAPI(business(path, method, method === "POST" ? "{}" : undefined), config, async () => {
       calls++;
-      return Response.json({ defined: true, code, status, message: "PRIVATE_SECRET", data: { retry_at: null } }, { status });
+      return Response.json({ defined: true, code, status, message: "PRIVATE_SECRET", data: { retry_at: null } },
+        { status, headers: { "X-Request-ID": "b".repeat(32) } });
     });
-    assert.equal(result.status, expected); assert.equal(calls, 1); assert.ok(!(await result.text()).includes("PRIVATE_SECRET"));
+    assert.equal(result.status, expected, `${path} ${code} ${status}`);
+    assert.equal(result.headers.get("X-Request-ID"), "b".repeat(32));
+    assert.equal(calls, 1); assert.ok(!(await result.text()).includes("PRIVATE_SECRET"));
   }
   let calls = 0;
   const lost = await proxyAPI(business("accounts/update", "POST", "{}"), config, async () => { calls++; throw new TypeError("PRIVATE_SECRET"); });
   assert.equal(lost.status, 502); assert.equal(calls, 1);
 });
-
-test("new domain routes reject unknown actions, wrong methods and origins before dispatch", async () => {
-  let calls = 0;
-  const fetcher: typeof fetch = async () => { calls++; return Response.json({}); };
-  for (const [path, method, body, origin, expected] of [
-    ["connection/clear", "POST", "{}", config.publicOrigin, 404],
-    ["monitoring/restart", "POST", "{}", config.publicOrigin, 404],
-    ["settings", "POST", "{}", config.publicOrigin, 405],
-    ["connection/discover", "GET", undefined, config.publicOrigin, 405],
-    ["monitoring/config/update", "POST", "{}", "https://attacker.test", 403],
-    ["accounts/list?after=private", "POST", "{}", config.publicOrigin, 400],
-  ] as const) assert.equal((await proxyAPI(business(path, method, body, origin), config, fetcher)).status, expected);
-  assert.equal(calls, 0);
-});
-
 
 test("process health is fixed GET-only liveness and cannot claim database or business health", async () => {
   const input = () => new Request(config.publicOrigin + "/health");
@@ -524,7 +495,6 @@ test("model reads retain backend administrator authority and never manufacture p
   const malformed = await proxyAPI(business("accounts/models", "POST", "{}"), config, async () => Response.json({ ...value, access_proven: true }));
   assert.equal(malformed.status, 502);
 });
-
 
 test("observation recommendation proxy validates the immutable reference and preserves denial", async () => {
   const link = { observation_id: "9007199254740993", account_id: "A".repeat(21) + "Q", recommendation: { id: "9007199254740995", participant_id: "B".repeat(21) + "A", estimate_id: "9007199254740994", generated_at: "2026-11-13T12:00:00.123456Z" } };
@@ -569,22 +539,118 @@ test("observation usage evidence proxy validates scope and never forwards a raw 
   assert.equal(denied.status, 403); assert.ok(!(await denied.text()).includes("PRIVATE_SENTINEL")); assert.equal(calls, 5);
 });
 
-test("retired wallet controls are closed while the automation history remains readable", async () => {
-  const root = "/api/v1/wallet-applications/automation/";
-  const request = (action: string) => new Request(config.publicOrigin + root + action, {
-    method: "POST", body: "{}", headers: { Origin: config.publicOrigin, "Content-Type": "application/json" },
-  });
+test("every console route forwards once to its fixed Go path with only the session cookie and a validated reply", async (t) => {
+  const cookie = "sub_pool_dev_session=" + "C".repeat(43), reports: string[] = [];
+  t.mock.method(console, "error", (entry: string) => reports.push(entry));
   let calls = 0;
-  const value = { items: [], next_after: null };
-  const fetcher: typeof fetch = async (url, init) => {
-    calls++;
-    assert.equal(String(url), config.backendOrigin + root + "history");
-    assert.equal(init?.method, "POST");
-    return Response.json(value);
-  };
-  for (const action of ["enable", "disable"]) assert.equal((await proxyAPI(request(action), config, fetcher)).status, 404);
-  const history = await proxyAPI(request("history"), config, fetcher);
-  assert.equal(history.status, 200);
-  assert.deepEqual(await history.json(), value);
-  assert.equal(calls, 1);
+  const unexpected: typeof fetch = async () => { calls++; return Response.json({}); };
+  // write-grants/update validates its input and preflight-file streams an upload: both have their own tests.
+  const routes = [...consoleRoutes].filter(([path]) => path !== "/api/v1/connection/write-grants/update" && path !== "/api/v1/backups/preflight-file");
+  assert.ok(routes.length > 100);
+  for (const [path, { method }] of routes) {
+    const post = method === "POST";
+    const browser = (origin = config.publicOrigin) => new Request(config.publicOrigin + path, { method, body: post ? "{}" : undefined, headers: {
+      Origin: origin, Cookie: "theme=dark; " + cookie, Authorization: "Bearer forged", "X-API-Key": "forged", "X-Forwarded-For": "203.0.113.1",
+      ...(post ? { "Content-Type": "application/json" } : {}),
+    } });
+    let forwarded = 0;
+    const response = await proxyAPI(browser(), config, async (target, init) => {
+      forwarded++;
+      const headers = new Headers(init?.headers);
+      assert.equal(String(target), config.backendOrigin + path); assert.equal(init?.method, method, path);
+      assert.equal(headers.get("cookie"), cookie, path); assert.equal(headers.get("origin"), post ? config.publicOrigin : null, path);
+      for (const name of ["authorization", "x-api-key", "x-forwarded-for"]) assert.equal(headers.get(name), null, path);
+      assert.equal(init?.cache, "no-store"); assert.equal(init?.redirect, "error"); assert.equal(init?.credentials, "omit");
+      return Response.json({ unexpected_field: true });
+    });
+    assert.equal(response.status, 502, path); assert.equal(forwarded, 1, path);
+    assert.equal((await proxyAPI(new Request(config.publicOrigin + path, { method: post ? "GET" : "POST" }), config, unexpected)).status, 405, path);
+    if (post) assert.equal((await proxyAPI(browser("https://attacker.test"), config, unexpected)).status, 403, path);
+  }
+  assert.equal(calls, 0);
+  assert.deepEqual(reports.map(entry => JSON.parse(entry).route), routes.map(([path]) => path));
+});
+
+test("requests outside their route, method, origin, query, media, encoding, cookie or size bounds stop before dispatch", async () => {
+  let calls = 0;
+  const fetcher: typeof fetch = async () => { calls++; return Response.json({}); };
+  const json = { "Content-Type": "application/json" }, same = { ...json, Origin: config.publicOrigin };
+  for (const [path, method, body, headers, expected] of [
+    ["auth/login", "POST", "{}", { ...json, Origin: "" }, 403],
+    ["auth/login", "POST", "{}", { ...json, Origin: "null" }, 403],
+    ["auth/session?extra=%GG", "GET", undefined, {}, 400],
+    ["auth/session?", "GET", undefined, {}, 400],
+    ["accounts/list?after=private", "POST", "{}", same, 400],
+    ["auth/login", "POST", " ".repeat(4097), same, 400],
+    ["users/create", "POST", " ".repeat(65537), same, 400],
+    ["api-keys/create", "POST", "{}", { ...same, "Content-Encoding": "gzip" }, 400],
+    ["participants/usage/history", "POST", "{}", { ...same, "Content-Type": "text/plain" }, 400],
+    ["settings", "POST", "{}", same, 405],
+  ] as const) {
+    const response = await proxyAPI(new Request(config.publicOrigin + "/api/v1/" + path, { method, body, headers }), config, fetcher);
+    assert.equal(response.status, expected, path);
+  }
+  const duplicate = await proxyAPI(request("session", "GET", undefined, { Cookie: "sub_pool_dev_session=" + "A".repeat(43) + "; sub_pool_dev_session=bad value" }), config, fetcher);
+  assert.equal(duplicate.status, 401); assert.ok(duplicate.headers.get("set-cookie")?.includes("Max-Age=0"));
+  assert.equal(calls, 0);
+});
+
+test("retired, undeclared and machine-only routes stop at the proxy without forwarding", async () => {
+  let calls = 0;
+  const fetcher: typeof fetch = async () => { calls++; return Response.json({}); };
+  for (const path of ["auth/bootstrap", "users/access", "users/promote", "connection/clear", "monitoring/restart", "api-keys/future-write",
+    "observations/replace", "estimates/configure", "estimates/recompute", "dispatch/deadline", "dispatch/force", "dispatch/toggle",
+    "pricing/bulk-force", "pricing/automatic-retry", "wallets/update",
+    ...["enable", "disable", "history"].map(action => "wallet-applications/automation/" + action),
+    ...["status", "preflight", "start", "stop", "rights-change", "reminders"].map(action => "temporary/" + action),
+    "usage/captures/list", "usage/captures/get", "wallet-applications/request"]) {
+    const response = await proxyAPI(new Request(config.publicOrigin + "/api/v1/" + path, { method: "POST", body: "{}",
+      headers: { Origin: config.publicOrigin, "Content-Type": "application/json" } }), config, fetcher);
+    assert.equal(response.status, 404, path);
+  }
+  assert.equal(calls, 0);
+});
+
+// Edge-supplied source addresses: only a configured, matching proxy key lets one validated client IP through.
+const edge = { backendOrigin: "https://backend.example", publicOrigin: "https://pool.example", allowLoopbackHTTP: false };
+const edgeKey = "a1".repeat(32);
+async function probe(headers: Record<string, string>, sourceProxyKey?: string) {
+  let calls = 0, forwarded: Headers | undefined;
+  const response = await proxyAPI(new Request(edge.publicOrigin + "/api/v1/auth/session", { headers }), { ...edge, sourceProxyKey }, async (_input, init) => {
+    calls++; forwarded = new Headers(init?.headers);
+    return Response.json({ defined: true, code: "UNAUTHORIZED", status: 401, message: "denied", data: { retry_at: null } }, { status: 401 });
+  });
+  return { calls, forwarded, response };
+}
+
+test("source headers remain untrusted without explicit server configuration", async () => {
+  const result = await probe({ "x-forwarded-for": "198.51.100.1", "x-sub-pool-client-ip": "198.51.100.2", "x-sub-pool-proxy-key": edgeKey });
+  assert.equal(result.calls, 1);
+  for (const header of ["x-forwarded-for", "x-sub-pool-proxy-key", "x-sub-pool-client-ip"]) assert.equal(result.forwarded?.get(header), null);
+});
+
+test("authenticated edge forwards only its single validated address", async () => {
+  for (const ip of ["198.51.100.23", "2001:db8::5", "::ffff:192.0.2.2"]) {
+    const result = await probe({ "x-forwarded-for": "203.0.113.99", "x-sub-pool-client-ip": ip, "x-sub-pool-proxy-key": edgeKey, authorization: "Bearer browser-supplied" }, edgeKey);
+    assert.equal(result.calls, 1); assert.equal(result.response.status, 401);
+    assert.equal(result.forwarded?.get("x-forwarded-for"), ip);
+    for (const header of ["x-sub-pool-proxy-key", "x-sub-pool-client-ip", "authorization"]) assert.equal(result.forwarded?.get(header), null);
+    assert.ok(!(await result.response.text()).includes(edgeKey));
+    assert.ok(!([...result.response.headers.values()].join()).includes(edgeKey));
+  }
+});
+
+test("missing or invalid edge proof or address, and an invalid configured key, cannot dispatch", async () => {
+  const cases: [Record<string, string>, string, number][] = [
+    ...[undefined, "", "b2".repeat(32), "a1".repeat(31), edgeKey.toUpperCase(), edgeKey + "," + edgeKey, "a1".repeat(31) + "áá"]
+      .map(proof => [{ "x-sub-pool-client-ip": "198.51.100.2", ...(proof === undefined ? {} : { "x-sub-pool-proxy-key": proof }) }, edgeKey, 403] as [Record<string, string>, string, number]),
+    ...[undefined, "", "unknown", "127.1", "127.0.0.999", "127.0.0.1:123", "[::1]", "fe80::1%lo", "198.51.100.2, 198.51.100.3"]
+      .map(ip => [{ "x-sub-pool-proxy-key": edgeKey, ...(ip === undefined ? {} : { "x-sub-pool-client-ip": ip }) }, edgeKey, 403] as [Record<string, string>, string, number]),
+    ...["", "a1".repeat(31), edgeKey.toUpperCase(), "not-a-key"]
+      .map(configured => [{ "x-sub-pool-proxy-key": edgeKey, "x-sub-pool-client-ip": "198.51.100.2" }, configured, 503] as [Record<string, string>, string, number]),
+  ];
+  for (const [headers, configured, status] of cases) {
+    const result = await probe(headers, configured);
+    assert.equal(result.response.status, status, JSON.stringify(headers)); assert.equal(result.calls, 0);
+  }
 });

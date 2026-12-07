@@ -64,7 +64,7 @@ bun run --cwd web build
 ## 代码入口
 
 - [app/console](app/console) 和 [app/login](app/login) 包含业务页面和登录页。
-- [app/api/v1](app/api/v1) 与 [lib/api-proxy.ts](lib/api-proxy.ts) 处理同源 API。请求路径和方法由服务端决定。
+- [app/api/v1](app/api/v1) 的通配路由把同源 API 交给 [lib/api-proxy.ts](lib/api-proxy.ts)。允许的路径、方法和响应校验都取自 contracts。
 - [lib/store.tsx](lib/store.tsx) 管理会话、主题和反馈。[components](components) 提供共享界面组件。
 - [contracts](../contracts) 供前端与机器客户端使用，包含请求和响应校验。
 

@@ -25,6 +25,10 @@ type walletApplicationReceiptInput struct {
 	Simulation *SimulationProvenance `json:"simulation,omitempty"`
 }
 
+type WalletAutomationTag struct {
+	ControlRevision string `json:"control_revision"`
+}
+
 type WalletApplicationDetails struct {
 	ActorID                 string                        `json:"actor_id"`
 	ActorAPIKeyID           *string                       `json:"actor_api_key_id,omitempty"`

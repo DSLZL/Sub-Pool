@@ -137,7 +137,7 @@ func TestWalletNativeReadReceiptHistoryAndServiceReplacement(t *testing.T) {
 	f := newWalletFixture(t, true)
 	ctx := context.Background()
 	view, err := f.s.GetWallet(ctx, f.token, f.p.ID)
-	if err != nil || view.LatestRead != nil || view.LatestRecommendation != nil || view.CurrentTarget != nil {
+	if err != nil || view.LatestRead != nil || view.LatestRecommendation != nil {
 		t.Fatal("unread wallet got a default balance", view, err)
 	}
 	input := walletExpected(f.p, f.c, "0")
@@ -156,7 +156,7 @@ func TestWalletNativeReadReceiptHistoryAndServiceReplacement(t *testing.T) {
 		t.Fatal("failed native read was fabricated", failed, err)
 	}
 	view, err = f.s.GetWallet(ctx, f.token, f.p.ID)
-	if err != nil || view.LatestRead.ID != failed.ID || view.LastConfirmedRead.ID != first.ID || view.LatestRecommendation != nil || view.NeedsRecalculation == nil || *view.NeedsRecalculation || view.Difference != nil || view.LastApplication != nil {
+	if err != nil || view.LatestRead.ID != failed.ID || view.LastConfirmedRead.ID != first.ID || view.LatestRecommendation != nil {
 		t.Fatal("failed attempt erased prior read or implied application", view, err)
 	}
 	f.status.Store(0)
@@ -395,7 +395,7 @@ func TestWalletBindingCorrectionPreservesOldReceiptWithoutExposingItAsCurrent(t 
 	before := f.calls.Load()
 	save(t, f.s, f.token, "https://changed-wallet.example")
 	current, err = f.s.GetWallet(ctx, f.token, f.p.ID)
-	if err != nil || current.SourceCurrent || current.ReadReferencesCurrent || current.CurrentState != "unavailable" || f.calls.Load() != before {
+	if err != nil || current.SourceCurrent || current.ReadReferencesCurrent || f.calls.Load() != before {
 		t.Fatal("changed source reused stale wallet authority", current, err)
 	}
 	if _, err = f.s.RefreshWallet(ctx, f.token, walletExpected(*changed.Participant, f.c, current.LatestRead.ID)); !errors.Is(err, auth.ErrConflict) || f.calls.Load() != before {

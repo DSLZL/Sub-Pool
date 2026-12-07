@@ -1,14 +1,12 @@
 import { oc } from "@orpc/contract";
 import { z } from "zod";
-import { authErrorData, session } from "./auth";
-import { objectID, revision } from "./users";
+import { authErrorData, timestamp } from "./auth";
+import { objectID, revision, count } from "./users";
 import { participant } from "./participants";
 import { walletExpected, walletRead, walletRecommendation } from "./wallets";
 import { usageNanos } from "./usage";
 
-export const walletApplicationsVersion = "wallet-applications-v3";
-const timestamp = session.shape.created_at;
-const count = z.union([z.literal("0"), revision]);
+export const walletApplicationsVersion = "wallet-applications-v4";
 const emptyOrID = z.union([z.literal(""), objectID]);
 const emptyOrTime = z.union([z.literal(""), timestamp]);
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
@@ -17,18 +15,18 @@ export const nativeWalletDelta = z.string().regex(/^-?(0|[1-9][0-9]{0,11})(\.[0-
   .refine(value => Number(value) !== 0);
 export const nativeWalletApplicationInput = walletApplicationInput.extend({ native_delta: nativeWalletDelta }).strict();
 const requiredReasons = ["WALLET_DEDUCTION_UNVERIFIED", "FULL_USAGE_COVERAGE_UNVERIFIED", "FULL_WALLET_OWNERSHIP_UNVERIFIED", "FREEZE_CONCURRENCY_UNVERIFIED", "NATIVE_PRECISION_UNVERIFIED", "FINANCIAL_APPLICATION_NOT_IMPLEMENTED", "WALLET_WRITE_CAPABILITY_UNVERIFIED", "TARGET_UNAVAILABLE"] as const;
-const details = z.object({
+const details = z.strictObject({
   actor_id: objectID, actor_api_key_id: objectID.optional(), input: walletApplicationInput, upstream_user_id: revision,
   evaluated_basis_hash: hash, recommendation_basis_hash: hash.nullable(),
   reasons: z.array(z.enum([...requiredReasons, "RECOMMENDATION_NOT_GENERATED", "RECOMMENDATION_STALE"])).min(8).max(9),
-}).strict().refine(value => new Set(value.reasons).size === value.reasons.length && requiredReasons.every(reason => value.reasons.includes(reason)))
+}).refine(value => new Set(value.reasons).size === value.reasons.length && requiredReasons.every(reason => value.reasons.includes(reason)))
   .refine(value => (value.input.recommendation_id === "0") === (value.recommendation_basis_hash === null)
     && (value.input.recommendation_id === "0") === value.reasons.includes("RECOMMENDATION_NOT_GENERATED"));
-const nativeApplication = z.object({
+const nativeApplication = z.strictObject({
   id: revision, participant_id: objectID, participant_name: participant.shape.name, attempted_at: timestamp,
   state: z.literal("rejected"), dispatch_state: z.literal("not_dispatched"), reason: z.literal("FINANCIAL_APPLICATION_UNAVAILABLE"),
   target: z.null(), unit: z.literal("native_wallet"), visibility: z.enum(["administrator", "participant_summary"]), details: details.nullable(),
-}).strict().refine(value => value.visibility === "administrator" ? value.details !== null && value.details.input.participant_id === value.participant_id : value.details === null);
+}).refine(value => value.visibility === "administrator" ? value.details !== null && value.details.input.participant_id === value.participant_id : value.details === null);
 
 const simulation = walletRead.shape.simulation.unwrap();
 const scope = walletRead.shape.simulation_scope.unwrap();
@@ -60,7 +58,7 @@ function precondition(before: Scope, request: WriteRequest) {
     && before.wallet_version === request.expected_wallet_version && before.ledger_revision === request.expected_ledger_revision
     && before.closed_through === request.expected_closed_through && sameAccounts(before.source_account_ids, request.source_account_ids);
 }
-const writeIntent = z.object({ request: writeRequest, before: scope, original_target: amount, remainder: amount }).strict().refine(value => {
+const writeIntent = z.strictObject({ request: writeRequest, before: scope, original_target: amount, remainder: amount }).refine(value => {
   if (!amount.safeParse(value.original_target).success || !amount.safeParse(value.remainder).success) return false;
   const target = units(value.request.target), original = value.original_target, remainder = value.remainder;
   return target !== null && precondition(value.before, value.request)
@@ -86,20 +84,20 @@ const writeProof = simulation.extend({
 const simulatedReasons = ["SIMULATION_TARGET_UNAVAILABLE", "SIMULATION_WRITE_UNAVAILABLE", "SIMULATION_UNRESOLVED_APPLICATION", "ZERO_TARGET_PENDING", "RECOMMENDATION_STALE",
   "SIMULATION_PRECONDITION_CHANGED", "SIMULATED_APPLY_PENDING", "SIMULATED_WRITE_RESULT_UNKNOWN", "PROCESS_INTERRUPTED_RESULT_UNKNOWN",
   "SIMULATED_APPLIED", "SIMULATED_PRECONDITION_CHANGED", "SIMULATED_WRITE_DENIED"] as const;
-const simulatedDetails = z.object({
+const simulatedDetails = z.strictObject({
   actor_id: objectID, actor_api_key_id: objectID.optional(), input: simulatedWalletApplicationInput, upstream_user_id: revision,
   evaluated_basis_hash: hash, recommendation_basis_hash: hash.nullable(),
   reasons: z.tuple([z.literal("CONDITIONAL_SIMULATION_ONLY"), z.enum(simulatedReasons)]),
   simulation_write: writeIntent.optional(), simulation_proof: writeProof.optional(),
-  automation: z.object({ control_revision: revision }).strict().optional(),
-}).strict();
-const simulatedApplication = z.object({
+  automation: z.strictObject({ control_revision: revision }).optional(),
+});
+const simulatedApplication = z.strictObject({
   id: revision, participant_id: objectID, participant_name: participant.shape.name, attempted_at: timestamp, updated_at: timestamp, simulation,
   state: z.enum(["pending", "unknown", "applied", "failed", "rejected"]),
   dispatch_state: z.enum(["pending", "unknown", "confirmed", "confirmed_failed", "not_dispatched"]),
   reason: z.enum([...simulatedReasons, "SIMULATED_APPLICATION_UNAVAILABLE", "SIMULATED_APPLICATION_FAILED"]),
   target: amount.nullable(), unit: z.literal("simulated_wallet_usd"), visibility: z.enum(["administrator", "participant_summary"]), details: simulatedDetails.nullable(),
-}).strict().refine(value => {
+}).refine(value => {
   const attempted = usageNanos(value.attempted_at), updated = usageNanos(value.updated_at);
   if (attempted === null || updated === null || updated < attempted) return false;
   const expected = { pending: "pending", unknown: "unknown", applied: "confirmed", failed: "confirmed_failed", rejected: "not_dispatched" } as const;
@@ -131,22 +129,22 @@ const nativeAdjustmentRejections = ["NATIVE_WALLET_PRECONDITION_CHANGED", "NATIV
 const nativeAdjustmentReasons = ["NATIVE_WALLET_ADJUST_PENDING", "NATIVE_WALLET_ADJUSTED", "NATIVE_WALLET_WRITE_UNCONFIRMED",
   ...nativeAdjustmentRejections] as const;
 const nativeMoney = walletRead.shape.balance.shape.value.unwrap();
-const nativeAdjustmentReceipt = z.object({
+const nativeAdjustmentReceipt = z.strictObject({
   id: revision, participant_id: objectID, participant_name: participant.shape.name, attempted_at: timestamp, updated_at: timestamp,
   state: z.enum(["pending", "unknown", "applied", "rejected"]),
   dispatch_state: z.enum(["pending", "unknown", "confirmed", "not_dispatched"]),
   reason: z.enum(nativeAdjustmentReasons), target: z.null(), unit: z.literal("native_wallet"),
   visibility: z.enum(["administrator", "participant_summary"]),
-  details: z.object({
+  details: z.strictObject({
     actor_id: objectID, input: nativeWalletApplicationInput, upstream_user_id: revision,
     evaluated_basis_hash: hash, recommendation_basis_hash: hash.nullable(), reasons: z.array(z.enum(nativeAdjustmentReasons)).length(1),
-    native_adjustment: z.object({
+    native_adjustment: z.strictObject({
       balance_before: nativeMoney.nullable(), balance_after: nativeMoney.nullable(), ledger_id: revision.optional(), weekly_issuance: z.literal(true).optional(),
       weekly_target: nativeMoney.optional(), weekly_reclaim: nativeMoney.refine(value => !value.startsWith("-")).optional(),
       weekly_available_after: nativeMoney.optional(),
-    }).strict(),
-  }).strict().nullable(),
-}).strict().refine(value => {
+    }),
+  }).nullable(),
+}).refine(value => {
   const expected = { pending: "pending", unknown: "unknown", applied: "confirmed", rejected: "not_dispatched" } as const;
   if (value.dispatch_state !== expected[value.state] ||
     value.state === "pending" && value.reason !== "NATIVE_WALLET_ADJUST_PENDING" ||
@@ -165,17 +163,17 @@ const nativeAdjustmentReceipt = z.object({
 });
 const reconciledApplication = z.union([simulatedApplication, nativeAdjustmentReceipt]);
 export const walletApplication = z.union([nativeApplication, simulatedApplication, nativeAdjustmentReceipt]);
-export const walletApplicationQuery = z.object({
+export const walletApplicationQuery = z.strictObject({
   participant_id: emptyOrID, start_at: emptyOrTime, end_at: emptyOrTime, after: count, limit: z.number().int().min(1).max(100),
-}).strict().refine(value => {
+}).refine(value => {
   if (value.start_at === "" || value.end_at === "") return true;
   const start = usageNanos(value.start_at), end = usageNanos(value.end_at);
   return start !== null && end !== null && end > start;
 });
-const page = z.object({
+const page = z.strictObject({
   participant_id: emptyOrID, start_at: emptyOrTime, end_at: emptyOrTime,
   requests: z.array(walletApplication).max(100), next_after: revision.nullable(),
-}).strict().refine(value => {
+}).refine(value => {
   if (!walletApplicationQuery.safeParse({ participant_id: value.participant_id, start_at: value.start_at, end_at: value.end_at, after: "0", limit: 100 }).success) return false;
   const start = value.start_at === "" ? null : usageNanos(value.start_at), end = value.end_at === "" ? null : usageNanos(value.end_at);
   return value.requests.every((row, index) => {
@@ -191,39 +189,12 @@ const base = oc.errors({
   CONNECTION_REVERIFICATION_REQUIRED: { status: 409, data: authErrorData },
   TOO_MANY_REQUESTS: { status: 429, data: authErrorData }, INTERNAL_SERVER_ERROR: { status: 500, data: authErrorData },
 });
-const automationBinding = z.object({ source_id: objectID, connection_revision: revision, simulation }).strict();
-export const walletAutomationRun = z.object({
-  id: revision, participant_id: objectID, participant_name: participant.shape.name, recommendation_id: revision, control_revision: revision,
-  binding: automationBinding, state: z.enum(["pending", "applied", "failed", "rejected", "unknown"]), reason: z.enum(simulatedReasons),
-  attempted_at: timestamp, updated_at: timestamp,
-  counts: z.object({ total: z.literal(1), applied: z.number().int().min(0).max(1), failed: z.number().int().min(0).max(1),
-    skipped: z.number().int().min(0).max(1), unknown: z.number().int().min(0).max(1), running: z.number().int().min(0).max(1) }).strict(),
-}).strict().refine(value => {
-  const attempted = usageNanos(value.attempted_at), updated = usageNanos(value.updated_at);
-  const key = { pending: "running", applied: "applied", failed: "failed", rejected: "skipped", unknown: "unknown" } as const;
-  return attempted !== null && updated !== null && updated >= attempted && value.counts[key[value.state]] === 1
-    && value.counts.applied + value.counts.failed + value.counts.skipped + value.counts.unknown + value.counts.running === 1
-    && (value.state === "pending" ? value.reason === "SIMULATED_APPLY_PENDING"
-      : value.state === "applied" ? value.reason === "SIMULATED_APPLIED"
-        : value.state === "failed" ? ["SIMULATED_PRECONDITION_CHANGED", "SIMULATED_WRITE_DENIED"].includes(value.reason)
-          : value.state === "unknown" ? ["SIMULATED_WRITE_RESULT_UNKNOWN", "PROCESS_INTERRUPTED_RESULT_UNKNOWN"].includes(value.reason)
-            : ["SIMULATION_TARGET_UNAVAILABLE", "SIMULATION_WRITE_UNAVAILABLE", "SIMULATION_UNRESOLVED_APPLICATION", "ZERO_TARGET_PENDING", "RECOMMENDATION_STALE", "SIMULATION_PRECONDITION_CHANGED"].includes(value.reason));
-});
-export const walletAutomationHistory = z.object({ items: z.array(walletAutomationRun).max(100), next_after: revision.nullable() }).strict().refine(value =>
-  value.items.every((row, index) => {
-    const previous = value.items[index - 1];
-    return revision.safeParse(row.id).success && (previous === undefined || revision.safeParse(previous.id).success && BigInt(row.id) < BigInt(previous.id));
-  })
-  && (value.next_after === null || value.items.at(-1)?.id === value.next_after));
-export const walletApplicationsOutputs = { request: nativeApplication, adjust: nativeAdjustmentReceipt, reconcile: reconciledApplication, get: walletApplication, list: page,
-  automationHistory: walletAutomationHistory };
+export const walletApplicationsOutputs = { request: nativeApplication, adjust: nativeAdjustmentReceipt, reconcile: reconciledApplication, get: walletApplication, list: page };
 export const walletApplicationsContract = {
   request: base.route({ method: "POST", path: "/api/v1/wallet-applications/request" }).input(walletApplicationInput).output(nativeApplication),
   adjust: base.route({ method: "POST", path: "/api/v1/wallet-applications/adjust" }).input(nativeWalletApplicationInput).output(nativeAdjustmentReceipt),
-  reconcile: base.route({ method: "POST", path: "/api/v1/wallet-applications/reconcile" }).input(z.object({ id: revision }).strict()).output(reconciledApplication),
-  get: base.route({ method: "POST", path: "/api/v1/wallet-applications/get" }).input(z.object({ id: revision }).strict()).output(walletApplication),
+  reconcile: base.route({ method: "POST", path: "/api/v1/wallet-applications/reconcile" }).input(z.strictObject({ id: revision })).output(reconciledApplication),
+  get: base.route({ method: "POST", path: "/api/v1/wallet-applications/get" }).input(z.strictObject({ id: revision })).output(walletApplication),
   list: base.route({ method: "POST", path: "/api/v1/wallet-applications/list" }).input(walletApplicationQuery).output(page),
-  automationHistory: base.route({ method: "POST", path: "/api/v1/wallet-applications/automation/history" }).input(z.object({ after: count, limit: z.number().int().min(1).max(100) }).strict()).output(walletAutomationHistory),
 };
 export type WalletApplication = z.infer<typeof walletApplication>;
-export type WalletApplicationInput = z.infer<typeof walletApplicationInput>;

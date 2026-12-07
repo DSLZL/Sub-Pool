@@ -17,7 +17,12 @@ const recommendation = {
   global: { state: "evidence_incomplete", source_count: 1, limitations: ["WALLET_DEDUCTION_UNVERIFIED", "FULL_USAGE_COVERAGE_UNVERIFIED", "FULL_WALLET_OWNERSHIP_UNVERIFIED", "FREEZE_CONCURRENCY_UNVERIFIED", "NATIVE_PRECISION_UNVERIFIED", "FINANCIAL_APPLICATION_NOT_IMPLEMENTED"] },
   contributions: [contribution], target: null, complete: false, applicable: false,
 };
-const view = { participant_id: id, name: "Member", participant_revision: "1", binding_id: "1", source_id: other, upstream_user_id: receipt.upstream_user_id, enabled: true, source_current: true, connection_revision: "2", checked_at: "2026-11-07T13:00:00Z", latest_read: receipt, last_confirmed_read: receipt, read_references_current: true, latest_recommendation: null, contributions: [contribution], visibility: "authorized_sources", current_state: "unavailable", needs_recalculation: null, current_target: null, applicable: false, difference: null, last_application: null, application_state: "not_implemented" };
+const view = {
+  participant_id: id, name: "Member", participant_revision: "1", binding_id: "1", source_id: other,
+  upstream_user_id: receipt.upstream_user_id, enabled: true, source_current: true, connection_revision: "2",
+  checked_at: "2026-11-07T13:00:00Z", latest_read: receipt, last_confirmed_read: receipt,
+  read_references_current: true, latest_recommendation: null, visibility: "authorized_sources",
+};
 
 test("wallet receipts validate local publication coverage and restrict it to administrators", () => {
   const local = {
@@ -27,7 +32,7 @@ test("wallet receipts validate local publication coverage and restrict it to adm
   };
   const latest_read = { ...receipt, local_usage_sources: local };
   assert.ok(walletRead.safeParse(latest_read).success);
-  assert.ok(walletsOutputs.get.safeParse({ ...view, latest_read, visibility: "all_recorded_sources", needs_recalculation: false }).success);
+  assert.ok(walletsOutputs.get.safeParse({ ...view, latest_read, visibility: "all_recorded_sources" }).success);
   assert.equal(walletsOutputs.get.safeParse({ ...view, latest_read }).success, false);
   assert.equal(walletsOutputs.get.safeParse({ ...view, last_confirmed_read: latest_read }).success, false);
   for (const changed of [
@@ -47,7 +52,8 @@ test("wallets preserve native separate fields and forbid qualified amounts or hi
   assert.ok(walletRecommendation.safeParse(recommendation).success);
   for (const altered of [{ ...recommendation, target: "0" }, { ...recommendation, complete: true }, { ...recommendation, applicable: true }, { ...recommendation, contributions: [contribution, contribution] }, { ...recommendation, contributions: [] }]) assert.equal(walletRecommendation.safeParse(altered).success, false);
   assert.ok(walletsOutputs.get.safeParse(view).success);
-  for (const altered of [{ ...view, latest_recommendation: recommendation }, { ...view, needs_recalculation: true }, { ...view, current_state: "recalculation_required" }, { ...view, latest_read: { ...receipt, binding_id: "2" } }, { ...view, current_target: "0" }]) assert.equal(walletsOutputs.get.safeParse(altered).success, false);
+  for (const altered of [{ ...view, latest_recommendation: recommendation }, { ...view, latest_read: { ...receipt, binding_id: "2" } },
+    { ...view, current_target: null }, { ...view, contributions: [] }]) assert.equal(walletsOutputs.get.safeParse(altered).success, false);
   const history = { participant_id: id, kind: "recommendation", wallet_reads: [], recommendations: [{ ...recommendation, id: "9" }, recommendation], next_after: "10" };
   assert.ok(walletsOutputs.history.safeParse(history).success);
   assert.equal(walletsOutputs.history.safeParse({ ...history, recommendations: [...history.recommendations].reverse() }).success, false);
@@ -112,8 +118,8 @@ test("wallet client rejects overrides before dispatch and never replays an unkno
   await assert.rejects(forged.refresh(expected));
 });
 
-test("wallets-v3 accepts retained and automatic triggers without widening money or privacy", () => {
-  assert.equal(walletsVersion, "wallets-v3");
+test("wallets-v4 accepts retained and automatic triggers without widening money or privacy", () => {
+  assert.equal(walletsVersion, "wallets-v4");
   for (const trigger of ["wallet_refresh", "manual_recompute", "input_change"]) {
     assert.equal(walletRecommendation.parse({ ...recommendation, trigger }).trigger, trigger);
   }
@@ -142,9 +148,8 @@ test("native-user source inventory is bounded, incomplete and administrator-only
   ]) assert.equal(walletRead.safeParse({ ...receipt, usage_sources: altered }).success, false);
   assert.ok(walletsOutputs.get.safeParse(view).success);
   for (const key of ["latest_read", "last_confirmed_read"]) assert.equal(walletsOutputs.get.safeParse({ ...view, [key]: { ...receipt, usage_sources: sources } }).success, false);
-  assert.ok(walletsOutputs.get.safeParse({ ...view, visibility: "all_recorded_sources", needs_recalculation: false, latest_read: { ...receipt, usage_sources: sources } }).success);
+  assert.ok(walletsOutputs.get.safeParse({ ...view, visibility: "all_recorded_sources", latest_read: { ...receipt, usage_sources: sources } }).success);
 });
-
 
 test("only explicit complete simulated wallet proofs can carry conditional money; readers never receive global evidence", () => {
   const simulation = { protocol: "sub-pool-simulator-v1", environment: "simulated", epoch: id };
@@ -166,51 +171,41 @@ test("only explicit complete simulated wallet proofs can carry conditional money
     { ...qualified, contributions: [{ ...row, amount: { numerator: "bad", denominator: "1" } }] },
     { ...qualified, contributions: [{ ...row, simulation_proof: { ...proof, spent: { numerator: "bad", denominator: "1" } } }] },
   ]) assert.equal(walletRecommendation.safeParse(altered).success, false);
-  const admin = { ...view, visibility: "all_recorded_sources", needs_recalculation: false, current_state: "scenario", current_target: money, latest_recommendation: qualified, contributions: [row], checked_at: "2026-11-07T12:01:00Z" };
+  const admin = { ...view, visibility: "all_recorded_sources", latest_recommendation: qualified };
   assert.ok(walletsOutputs.get.safeParse(admin).success);
-  for (const altered of [{ ...admin, visibility: "authorized_sources" }, { ...admin, checked_at: proof.expires_at }, { ...admin, current_target: zero }, { ...admin, applicable: true }]) assert.equal(walletsOutputs.get.safeParse(altered).success, false);
-  const { simulation_proof: _, ...projected } = row;
-  assert.ok(walletsOutputs.get.safeParse({ ...view, contributions: [projected] }).success);
-  assert.equal(walletsOutputs.get.safeParse({ ...view, contributions: [row] }).success, false);
+  for (const altered of [{ ...admin, visibility: "authorized_sources" }, { ...admin, current_target: zero }, { ...admin, applicable: true }]) assert.equal(walletsOutputs.get.safeParse(altered).success, false);
   const scope = { ...simulation, user_id: receipt.upstream_user_id, balance: "95", frozen_balance: "0", wallet_version: "7", ledger_revision: "17", closed_through: proof.closed_through, pending_requests: "0", source_account_ids: ["1"], scope_complete: true, billing_type: "standard_wallet", ledger_closed: true };
   const simulatedRead = { ...receipt, unit: "simulated_wallet_usd", simulation, simulation_scope: scope, balance: { ...reported("95"), reason: "SIMULATED_FIELD_REPORTED" }, frozen_balance: { ...reported("0"), reason: "SIMULATED_FIELD_REPORTED" } };
   assert.ok(walletRead.safeParse(simulatedRead).success);
-  assert.ok(walletsOutputs.get.safeParse({ ...view, visibility: "all_recorded_sources", needs_recalculation: false, latest_read: simulatedRead, last_confirmed_read: simulatedRead }).success);
+  assert.ok(walletsOutputs.get.safeParse({ ...view, visibility: "all_recorded_sources", latest_read: simulatedRead, last_confirmed_read: simulatedRead }).success);
+  assert.deepEqual(walletsOutputs.history.parse({ participant_id: id, kind: "wallet", wallet_reads: [simulatedRead], recommendations: [], next_after: null }).wallet_reads[0]?.simulation_scope, scope);
   assert.equal(walletsOutputs.get.safeParse({ ...view, latest_read: simulatedRead }).success, false);
   for (const altered of [{ ...simulatedRead, simulation: undefined }, { ...simulatedRead, unit: "native_wallet" }, { ...simulatedRead, simulation_scope: { ...scope, epoch: other } }, { ...simulatedRead, balance: reported("95") }, { ...simulatedRead, simulation_scope: { ...scope, source_account_ids: ["1", "1"] } }]) assert.equal(walletRead.safeParse(altered).success, false);
 });
 
-test("personal temporary inputs are strict, exact, private and optional for retained advice", () => {
+test("retained recommendations preserve exact temporary inputs and their saved expiry", () => {
   const simulation = { protocol: "sub-pool-simulator-v1", environment: "simulated", epoch: id };
-  const row = { ...contribution, estimate_state: "scenario", state: "scenario", amount: { numerator: "1", denominator: "3" }, simulation };
-  const own = { ...view, checked_at: "2026-11-07T12:01:00Z", contributions: [row] };
-  assert.ok(walletsOutputs.get.safeParse(own).success);
-  for (const effect of [
-    { state: "ordinary" }, { state: "active", mode: "carry", cap: "0", deadline: "2026-11-07T12:10:00Z" },
-    { state: "active", mode: "no_carry", cap: "9007199254740993.00000001", deadline: "2026-11-07T12:10:00.000000001Z" },
+  const one = { numerator: "1", denominator: "1" }, zero = { numerator: "0", denominator: "1" };
+  const active = { state: "active", mode: "carry", cap: "0", deadline: "2026-11-07T12:10:00Z" };
+  const proof = { input_hash: "b".repeat(64), start_at: "2026-11-07T10:00:00Z", end_at: "2026-11-07T11:59:00Z", closed_through: "2026-11-07T11:59:01Z", expires_at: active.deadline, ledger_revision: "17", consumed: one, spent: zero, remaining: one, reserve: zero };
+  const row = { ...contribution, estimate_state: "scenario", state: "scenario", amount: one, simulation, simulation_proof: proof };
+  const scenario = { ...recommendation, simulation, target: one, complete: true, expires_at: proof.expires_at, global: { state: "scenario", source_count: 1, limitations: ["CONDITIONAL_SIMULATION_ONLY", "FINANCIAL_APPLICATION_NOT_IMPLEMENTED"] } };
+  const withEffect = (temporary_effect: unknown) => ({ ...scenario, contributions: [{ ...row, temporary_effect }] });
+  for (const effect of [undefined, { state: "ordinary" }, active,
+    { ...active, mode: "no_carry", cap: "9007199254740993.00000001", deadline: "2026-11-07T12:10:00.000000001Z" },
     { state: "rights", adjustment: "-0.00000001" }, { state: "rights", adjustment: "0.00000001" },
-  ]) assert.deepEqual(walletsOutputs.get.parse({ ...own, contributions: [{ ...row, temporary_effect: effect }] }).contributions[0]?.temporary_effect, effect);
-  const active = { state: "active", mode: "carry", cap: "0", deadline: "2026-11-07T12:10:00.000000001Z" };
+  ]) assert.deepEqual(walletRecommendation.parse(withEffect(effect)).contributions[0]?.temporary_effect, effect);
   for (const effect of [
     { ...active, round_id: id }, { ...active, participants: [other] }, { ...active, cap: "-1" }, { ...active, cap: "1e2" },
     { ...active, cap: "0.000000001" }, { ...active, mode: "global" }, { ...active, deadline: "invalid" }, { ...active, deadline: "2026-11-07T12:01:00Z" },
     { state: "ordinary", adjustment: "0" }, { state: "rights", adjustment: "0" }, { state: "rights", adjustment: "-0.00000000" },
     { state: "rights", adjustment: "1e-8" }, { state: "rights", adjustment: "-0.000000001" }, { state: "rights", adjustment: "+1" },
-  ]) assert.equal(walletsOutputs.get.safeParse({ ...own, contributions: [{ ...row, temporary_effect: effect }] }).success, false, JSON.stringify(effect));
-  assert.equal(walletsOutputs.get.safeParse({ ...own, contributions: [{ ...contribution, temporary_effect: { state: "ordinary" } }] }).success, false);
-  assert.ok(walletsOutputs.get.safeParse({ ...own, checked_at: "2026-11-07T12:10:00.000000000Z", contributions: [{ ...row, temporary_effect: active }] }).success);
-  assert.equal(walletsOutputs.get.safeParse({ ...own, checked_at: active.deadline, contributions: [{ ...row, temporary_effect: active }] }).success, false);
-});
-
-test("personal active input follows its saved proof deadline while expired history remains readable", () => {
-  const simulation = { protocol: "sub-pool-simulator-v1", environment: "simulated", epoch: id };
-  const one = { numerator: "1", denominator: "1" }, zero = { numerator: "0", denominator: "1" };
-  const effect = { state: "active", mode: "carry", cap: "1", deadline: "2026-11-07T12:10:00Z" };
-  const proof = { input_hash: "b".repeat(64), start_at: "2026-11-07T10:00:00Z", end_at: "2026-11-07T11:59:00Z", closed_through: "2026-11-07T11:59:01Z", expires_at: effect.deadline, ledger_revision: "17", consumed: one, spent: zero, remaining: one, reserve: zero };
-  const row = { ...contribution, estimate_state: "scenario", state: "scenario", amount: one, simulation, simulation_proof: proof, temporary_effect: effect };
-  const saved = { ...recommendation, simulation, target: one, complete: true, expires_at: proof.expires_at, contributions: [row], global: { state: "scenario", source_count: 1, limitations: ["CONDITIONAL_SIMULATION_ONLY", "FINANCIAL_APPLICATION_NOT_IMPLEMENTED"] } };
+  ]) assert.equal(walletRecommendation.safeParse(withEffect(effect)).success, false, JSON.stringify(effect));
+  assert.equal(walletRecommendation.safeParse({ ...recommendation, contributions: [{ ...contribution, temporary_effect: { state: "ordinary" } }] }).success, false);
+  const saved = withEffect(active);
   assert.ok(walletRecommendation.safeParse(saved).success);
   assert.ok(walletsOutputs.history.safeParse({ participant_id: id, kind: "recommendation", wallet_reads: [], recommendations: [saved], next_after: null }).success);
-  assert.equal(walletRecommendation.safeParse({ ...saved, generated_at: effect.deadline }).success, false);
-  assert.equal(walletRecommendation.safeParse({ ...saved, contributions: [{ ...row, simulation_proof: { ...proof, expires_at: "2026-11-07T12:10:00.000000001Z" } }] }).success, false);
+  assert.ok(walletsOutputs.get.safeParse({ ...view, visibility: "all_recorded_sources", latest_recommendation: saved, checked_at: active.deadline }).success);
+  assert.equal(walletRecommendation.safeParse({ ...saved, generated_at: active.deadline }).success, false);
+  assert.equal(walletRecommendation.safeParse({ ...saved, contributions: [{ ...row, temporary_effect: active, simulation_proof: { ...proof, expires_at: "2026-11-07T12:10:00.000000001Z" } }] }).success, false);
 });

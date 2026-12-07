@@ -74,14 +74,13 @@ type EstimateRecord struct {
 }
 
 type EstimateCurrent struct {
-	Configuration          EstimateConfiguration `json:"configuration"`
-	Latest                 *EstimateRecord       `json:"latest"`
-	CurrentState           string                `json:"current_state"`
-	CurrentRemaining       *estimation.Amount    `json:"current_remaining"`
-	NeedsRecalculation     bool                  `json:"needs_recalculation"`
-	CheckedAt              time.Time             `json:"checked_at"`
-	NativeWeekly           *NativeWeeklyCurrent  `json:"native_weekly,omitempty"`
-	SimulationConfigurable bool                  `json:"simulation_configurable,omitempty"`
+	Configuration      EstimateConfiguration `json:"configuration"`
+	Latest             *EstimateRecord       `json:"latest"`
+	CurrentState       string                `json:"current_state"`
+	CurrentRemaining   *estimation.Amount    `json:"current_remaining"`
+	NeedsRecalculation bool                  `json:"needs_recalculation"`
+	CheckedAt          time.Time             `json:"checked_at"`
+	NativeWeekly       *NativeWeeklyCurrent  `json:"native_weekly,omitempty"`
 }
 
 func readEstimateConfiguration(ctx context.Context, tx pgx.Tx, account string, write bool) (EstimateConfiguration, error) {

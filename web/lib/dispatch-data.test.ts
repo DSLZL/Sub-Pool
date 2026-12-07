@@ -4,11 +4,10 @@ import type { DispatchAccounts, DispatchObservation } from "@sub-pool/contracts/
 import { dispatchObservationText, readDispatchAccounts, readDispatchObservation } from "./dispatch-data";
 
 const id = Buffer.alloc(16, 1).toString("base64url"), secondID = Buffer.alloc(16, 2).toString("base64url"), sourceID = Buffer.alloc(16, 3).toString("base64url");
-const capability = { can_pause: false, can_restore: false, automatic_restore_available: false, history_state: "unavailable", reason: "SCHEDULING_CONTROL_UNQUALIFIED", authority_revision: "1" } as const;
 const item = { id, revision: "2", name: "Native root", source_id: sourceID, source_current: true };
-const page: DispatchAccounts = { ...capability, connection_revision: "3", accounts: [item], next_after: null };
+const page: DispatchAccounts = { connection_revision: "3", authority_revision: "1", accounts: [item], next_after: null };
 const input = { id, revision: "2", source_id: sourceID, connection_revision: "3" };
-const observation: DispatchObservation = { ...capability, ...input, checked_at: "2026-11-08T00:00:00Z", configured_schedulable: false, native_status: "disabled", read: { id: "dispatch.account.read", state: "available", reason: "VERIFIED_READ", http_status: 200, latency_ms: 1 } };
+const observation: DispatchObservation = { ...input, authority_revision: "1", checked_at: "2026-11-08T00:00:00Z", configured_schedulable: false, native_status: "disabled", read: { id: "dispatch.account.read", state: "available", reason: "VERIFIED_READ", http_status: 200, latency_ms: 1 } };
 
 test("dispatch reads all selector pages under one connection and current authority", async () => {
   const afters: string[] = [];

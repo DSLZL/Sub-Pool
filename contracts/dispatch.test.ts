@@ -5,16 +5,15 @@ import { dispatchAccountInput, dispatchAccounts, dispatchListInput, dispatchObse
 
 const id = "A".repeat(21) + "Q";
 const source_id = "B".repeat(21) + "A";
-const capability = { can_pause: false, can_restore: false, automatic_restore_available: false, history_state: "unavailable", reason: "SCHEDULING_CONTROL_UNQUALIFIED", authority_revision: "1" };
 const binding = { id, revision: "2", source_id, connection_revision: "3" };
-const list = { ...capability, connection_revision: "3", accounts: [{ id, revision: "2", source_id, name: "Root", source_current: true }], next_after: null };
-const observation = { ...capability, ...binding, checked_at: "2026-11-07T00:00:00.000000Z", configured_schedulable: false, native_status: "disabled", read: { id: "dispatch.account.read", state: "available", reason: "VERIFIED_READ", http_status: 200, latency_ms: 1 } };
+const list = { connection_revision: "3", authority_revision: "1", accounts: [{ id, revision: "2", source_id, name: "Root", source_current: true }], next_after: null };
+const observation = { ...binding, authority_revision: "1", checked_at: "2026-11-07T00:00:00.000000Z", configured_schedulable: false, native_status: "disabled", read: { id: "dispatch.account.read", state: "available", reason: "VERIFIED_READ", http_status: 200, latency_ms: 1 } };
 
-test("dispatch preserves explicit false, unavailable control and unknown failed reads", () => {
+test("dispatch reads preserve explicit false and unknown observations", () => {
   assert.ok(dispatchAccounts.safeParse(list).success);
   assert.ok(dispatchObservation.safeParse(observation).success);
   assert.ok(dispatchObservation.safeParse({ ...observation, configured_schedulable: null, native_status: null, read: { ...observation.read, state: "unverified", reason: "RESOURCE_IDENTITY_UNVERIFIED" } }).success);
-  for (const value of [{ ...list, can_pause: true }, { ...list, can_restore: true }, { ...list, automatic_restore_available: true }, { ...list, history_state: "empty" }, { ...list, accounts: [list.accounts[0], list.accounts[0]] }, { ...list, accounts: [], next_after: id }, { ...list, credentials: "secret" }]) assert.equal(dispatchAccounts.safeParse(value).success, false);
+  for (const value of [{ ...list, can_pause: false }, { ...list, accounts: [list.accounts[0], list.accounts[0]] }, { ...list, accounts: [], next_after: id }, { ...list, credentials: "secret" }]) assert.equal(dispatchAccounts.safeParse(value).success, false);
   for (const value of [{ ...observation, configured_schedulable: null }, { ...observation, native_status: null }, { ...observation, read: { ...observation.read, state: "failed", reason: "ACCOUNT_IDENTITY_CHANGED" } }, { ...observation, read: { ...observation.read, reason: "WRITE_NOT_PROBED" } }, { ...observation, raw_upstream: "secret" }]) assert.equal(dispatchObservation.safeParse(value).success, false);
 });
 

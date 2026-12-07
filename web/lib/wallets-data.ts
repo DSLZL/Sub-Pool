@@ -120,23 +120,21 @@ export type WalletOperation = ReturnType<typeof walletOperation>;
 
 export function walletRow(view: WalletView, operations: WalletApplication[], timezone?: string | null) {
   const receipt = view.last_confirmed_read ?? view.latest_read;
-  const latest = view.latest_read, recommendation = view.latest_recommendation;
-  const evidenceLimited = recommendation?.global.state === "evidence_limit" || view.contributions.some(row => row.state === "evidence_limit");
+  const latest = view.latest_read;
   const last = operations.filter(row => row.participant_id === view.participant_id).at(-1);
-  const recState = view.current_state === "recalculation_required" ? "stale" : view.current_state === "scenario" ? "scenario" : recommendation ? "blocked" : "insufficient";
   const simulated = receipt?.simulation !== undefined;
   const attempt = latest ? `尝试 #${latest.id} · ${displayTime(latest.attempted_at, timezone, false)}${latest.read.state === "available" ? latest.simulation ? " · 旧模拟" : "" : " · 未取得读数"}。` : "暂无读数。";
   let sourceNote = "";
   if (view.visibility === "all_recorded_sources") {
     const sources = latest?.usage_sources;
     const local = latest?.local_usage_sources;
-    if (latest?.simulation_scope) sourceNote = ` 模拟来源 ${latest.simulation_scope.source_account_ids.length} · ${latest.simulation_scope.scope_complete && latest.simulation_scope.ledger_closed ? "账本完整" : "账本待核对"}。`;
-    else if (local?.state === "unavailable") sourceNote = " 本地消费来源暂不可读。";
+    if (latest?.simulation_scope) sourceNote = `模拟来源 ${latest.simulation_scope.source_account_ids.length} · ${latest.simulation_scope.scope_complete && latest.simulation_scope.ledger_closed ? "账本完整" : "账本待核对"}。`;
+    else if (local?.state === "unavailable") sourceNote = "本地消费来源暂不可读。";
     else if (local) {
       const range = local.first_day === local.last_day ? local.first_day : `${local.first_day} 至 ${local.last_day}`;
       const coverage = range ? ` · ${range}（UTC）` : "";
       const accounts = local.accounts.map(account => `#${account.upstream_account_id}`).join("、");
-      sourceNote = ` ${accounts ? `本地已记录消费账号 ${accounts}` : "本地消费来源资料不足"}。已发布 ${local.published_account_days} 个账号日${coverage}，已知待覆盖 ${local.pending_account_days} 个。绑定前及未采集日期的用量未知。`;
+      sourceNote = `${accounts ? `本地已记录消费账号 ${accounts}` : "本地消费来源资料不足"}。已发布 ${local.published_account_days} 个账号日${coverage}，已知待覆盖 ${local.pending_account_days} 个。绑定前及未采集日期的用量未知。`;
     }
     else if (!sources) sourceNote = "暂无来源。";
     else if (sources.state === "failed") sourceNote = "来源不可读。";
@@ -149,11 +147,10 @@ export function walletRow(view: WalletView, operations: WalletApplication[], tim
     id: view.participant_id, name: view.name, upstreamUserId: view.upstream_user_id, enabled: view.enabled,
     balance: receipt?.balance.state === "reported" ? receipt.balance.value : null,
     frozen: receipt?.frozen_balance.state === "reported" ? receipt.frozen_balance.value : null,
-    balanceReadAt: receipt?.read_at ?? null, recommendation: view.current_target === null ? null : estimateAmountText(view.current_target),
-    recState, recReason: view.current_state === "scenario" ? "旧模拟建议。" : evidenceLimited ? "记录超限，金额未知。" : view.current_state === "recalculation_required" ? "建议过期。" : recommendation ? "待补数据。" : "暂无建议。",
-    readNote: `${view.last_confirmed_read ? `最近确认 #${view.last_confirmed_read.id}。` : "无确认读数。"}${attempt}${view.read_references_current ? "" : "读数待核对。"} ${simulated ? "模拟钱包（USD）。" : "钱包单位。"}${sourceNote}`,
+    balanceReadAt: receipt?.read_at ?? null,
+    readNote: `${view.last_confirmed_read ? `最近确认 #${view.last_confirmed_read.id}。` : "无确认读数。"}${attempt}${view.read_references_current ? "" : "读数待核对。"}${simulated ? "模拟钱包（USD）。" : "钱包单位。"}${sourceNote}`,
     simulated,
-    contributions: view.contributions.map(row => {
+    contributions: (view.latest_recommendation?.contributions ?? []).map(row => {
       const effect = row.temporary_effect;
       const personal = effect?.state === "active" ? `临时上限 ${effect.cap}（${effect.mode === "carry" ? "结转" : "不结转"}）· 截止 ${effect.deadline}（UTC）`
         : effect?.state === "rights" ? `结转 ${effect.adjustment}`

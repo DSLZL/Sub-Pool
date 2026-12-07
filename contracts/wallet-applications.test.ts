@@ -69,7 +69,6 @@ test("application client validates before dispatch and never retries an uncertai
   await assert.rejects(forged.request(input));
 });
 
-
 const simulation = { protocol: "sub-pool-simulator-v1", environment: "simulated", epoch: id };
 const before = { ...simulation, user_id: "21", balance: "95", frozen_balance: "0", wallet_version: "9007199254740992", ledger_revision: "17",
   closed_through: "2026-11-07T11:59:59Z", pending_requests: "0", source_account_ids: ["1", "2"], scope_complete: true, billing_type: "standard_wallet", ledger_closed: true };
@@ -112,20 +111,8 @@ test("simulation application binds exact quantization, closed scope, operation p
   }
 });
 
-
-test("archived automation preserves binding and truthful one-wallet run outcomes", () => {
-  const binding = { source_id: other, connection_revision: "2", simulation };
-  const run = { id: "10", participant_id: id, participant_name: "Member", recommendation_id: "7", control_revision: "2",
-    binding, state: "applied", reason: "SIMULATED_APPLIED", attempted_at: receipt.attempted_at, updated_at: simulated.updated_at,
-    counts: { total: 1, applied: 1, failed: 0, skipped: 0, unknown: 0, running: 0 } };
+test("archived automation marks stay readable only on simulated history", () => {
   assert.ok(walletApplication.safeParse({ ...simulated, details: { ...simulated.details, automation: { control_revision: "2" } } }).success);
   assert.equal(walletApplication.safeParse({ ...receipt, details: { ...receipt.details, automation: { control_revision: "2" } } }).success, false);
   assert.equal(simulatedWalletApplicationInput.safeParse({ ...simulated.details.input, automation: { control_revision: "2" } }).success, false);
-  const page = { items: [run, { ...run, id: "9" }], next_after: "9" };
-  assert.ok(walletApplicationsOutputs.automationHistory.safeParse(page).success);
-  for (const invalid of [{ ...page, items: [...page.items].reverse() }, { ...page, next_after: "10" },
-    { ...page, items: [run, run] }, { ...page, items: [{ ...run, reason: "FINANCIAL_APPLICATION_UNAVAILABLE" }] }]) {
-    assert.equal(walletApplicationsOutputs.automationHistory.safeParse(invalid).success, false);
-  }
-  for (const bad of ["", "01", "bad"]) assert.doesNotThrow(() => assert.equal(walletApplicationsOutputs.automationHistory.safeParse({ items: [{ ...run, id: bad }, run], next_after: null }).success, false));
 });

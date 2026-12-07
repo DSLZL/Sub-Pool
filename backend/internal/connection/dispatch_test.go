@@ -18,13 +18,6 @@ import (
 	"sub-pool/backend/internal/auth"
 )
 
-func assertDispatchClosed(t *testing.T, capability DispatchCapability) {
-	t.Helper()
-	if capability.CanPause || capability.CanRestore || capability.AutomaticRestoreAvailable || capability.HistoryState != "unavailable" || capability.Reason != "SCHEDULING_CONTROL_UNQUALIFIED" {
-		t.Fatal("read granted unqualified control or invented history", capability)
-	}
-}
-
 func TestDispatchScopePrecedesLiteralSearchAndPaginationAndUsesCurrentGrants(t *testing.T) {
 	s, db, token := setup(t)
 	ctx := context.Background()
@@ -55,7 +48,6 @@ func TestDispatchScopePrecedesLiteralSearchAndPaginationAndUsesCurrentGrants(t *
 		if err != nil || len(page.Accounts) != 1 || page.ConnectionRevision != c.Revision || page.AuthorityRevision != member.Revision || pageNumber > 1 {
 			t.Fatal("scoped continuation lost a visible account", page, err)
 		}
-		assertDispatchClosed(t, page.DispatchCapability)
 		item := page.Accounts[0]
 		if item.ID == b.ID || seen[item.ID] || !item.SourceCurrent || item.SourceID != *c.SourceID || item.Revision != "1" {
 			t.Fatal("scope was applied after pagination", page)
@@ -200,7 +192,6 @@ func TestDispatchNativeObservationRejectsChangedAndUnknownIdentityWithoutChangin
 			if err != nil || got.Read.ID != "dispatch.account.read" || got.Read.State != item.state || got.Read.Reason != item.reason || got.CheckedAt.IsZero() || got.AccountReadInput != readInput(a, c) {
 				t.Fatal("incorrect native observation", got, err)
 			}
-			assertDispatchClosed(t, got.DispatchCapability)
 			if item.state == "available" {
 				if got.ConfiguredSchedulable == nil || *got.ConfiguredSchedulable != (item.name == "enabled") || got.NativeStatus == nil || *got.NativeStatus != map[string]string{"enabled": "active", "disabled": "disabled"}[item.name] {
 					t.Fatal("explicit native false became unknown or changed meaning", got)

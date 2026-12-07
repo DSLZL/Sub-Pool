@@ -24,8 +24,6 @@ func (h *WalletApplicationsHandler) ServeHTTP(w http.ResponseWriter, r *http.Req
 		names = []string{"id"}
 	case "/api/v1/wallet-applications/list":
 		names = []string{"participant_id", "start_at", "end_at", "after", "limit"}
-	case "/api/v1/wallet-applications/automation/history":
-		names = []string{"after", "limit"}
 	default:
 		h.Boundary.HandleJSON(w, r, r.Method, auth.JSONOptions{}, func(context.Context, string, auth.JSONInput) (any, error) { return nil, auth.ErrNotFound })
 		return
@@ -34,12 +32,6 @@ func (h *WalletApplicationsHandler) ServeHTTP(w http.ResponseWriter, r *http.Req
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
 		switch r.URL.Path {
-		case "/api/v1/wallet-applications/automation/history":
-			in, err := auth.Decode[pageInput](fields)
-			if err != nil {
-				return nil, err
-			}
-			return h.Service.ListWalletAutomation(ctx, token, in.After, in.Limit)
 		case "/api/v1/wallet-applications/request", "/api/v1/wallet-applications/adjust":
 			in, err := auth.Decode[WalletApplicationInput](fields)
 			if err != nil || r.URL.Path == "/api/v1/wallet-applications/adjust" && !validNativeDelta(in.NativeDelta) {

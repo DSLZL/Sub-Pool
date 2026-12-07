@@ -203,7 +203,7 @@ func (s *Service) sendNativeWalletAdjustment(ctx context.Context, tx pgx.Tx, c s
 		}
 	}
 	sent, err := s.dispatchNativeWalletAdjustment(ctx, tx, c, kind, secret, grantID, out, func() (bool, error) {
-		_, err := s.walletApplicationActor(ctx, tx, token, nil)
+		_, err := s.authorize(ctx, tx, token, true)
 		return err == nil, err
 	})
 	if sent {
@@ -250,7 +250,7 @@ func (s *Service) executeNativeWalletApplication(ctx context.Context, conn *pgxp
 		return WalletApplication{}, err
 	}
 	defer tx.Rollback(ctx)
-	actor, err := s.walletApplicationActor(ctx, tx, token, nil)
+	actor, err := s.authorize(ctx, tx, token, true)
 	if err != nil {
 		return WalletApplication{}, err
 	}

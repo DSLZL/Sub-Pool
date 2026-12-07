@@ -26,8 +26,7 @@ function view() {
       limitations: ["CONDITIONAL_SIMULATION_ONLY", "FINANCIAL_APPLICATION_NOT_IMPLEMENTED"] }, contributions: [contribution], target: amount("77", "40"), complete: true, applicable: false, simulation: marker };
   return walletsOutputs.get.parse({ participant_id: id(1), name: "Member", participant_revision: "1", binding_id: "1", source_id: binding.source_id, upstream_user_id: "21",
     enabled: true, source_current: true, connection_revision: "2", checked_at: "2026-11-15T12:00:04Z", latest_read: read, last_confirmed_read: read, read_references_current: true,
-    latest_recommendation: recommendation, contributions: [contribution], visibility: "all_recorded_sources", current_state: "scenario", needs_recalculation: false,
-    current_target: amount("77", "40"), applicable: false, difference: null, last_application: null, application_state: "not_implemented" });
+    latest_recommendation: recommendation, visibility: "all_recorded_sources" });
 }
 function pending() {
   const value = view(), input = simulatedWalletApplicationInput.parse({ ...walletReadInput(value), request_id: id(50), recommendation_id: "1", simulation: marker });
@@ -41,9 +40,6 @@ function pending() {
       simulation_write: { request, before, original_target: amount("77", "40"), remainder: amount("0") } } });
 }
 
-
-
-
 test("automatic attribution and skipped reasons remain truthful and private summaries hide the grant", () => {
   const row = pending();
   const skipped = walletApplication.parse({ ...row, state: "rejected", dispatch_state: "not_dispatched", reason: "SIMULATION_UNRESOLVED_APPLICATION", target: null,
@@ -52,7 +48,6 @@ test("automatic attribution and skipped reasons remain truthful and private summ
   const publicRow = walletApplication.parse({ ...skipped, visibility: "participant_summary", reason: "SIMULATED_APPLICATION_UNAVAILABLE", details: null });
   assert.equal(walletOperation(publicRow).actor, "—"); assert.equal(walletOperation(publicRow).target, null);
 });
-
 
 test("wallet refresh derives only exact server-owned expectations and reject unusable wallet scopes", () => {
   const value = view(), input = walletReadInput(value);
@@ -68,7 +63,6 @@ test("refresh receipts cannot confirm another participant, binding, connection, 
     assert.throws(() => checkWalletRefreshReceipt(input, { ...receipt, ...change }));
   }
 });
-
 
 test("legacy pending operations remain inspectable without offering reconciliation dispatch", () => {
   assert.equal(pending().state, "pending");

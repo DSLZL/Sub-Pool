@@ -13,7 +13,7 @@ function view(n = 1, admin = true) {
     participant_id: id(n), name: "Member " + n, participant_revision: "1", binding_id: String(n), source_id: id(900), upstream_user_id: String(n + 20), enabled: true, source_current: true,
     connection_revision: "1", checked_at: "2026-11-07T12:00:01Z",
     latest_read: { ...receipt, id: "2", read_at: null, balance: field(null), frozen_balance: field(null), read: { ...receipt.read, state: "failed", reason: "UPSTREAM_FAILED", http_status: 502 }, field_authority: { ...receipt.field_authority, state: "unverified", reason: "FIELD_PERMISSION_UNVERIFIED", http_status: null } },
-    last_confirmed_read: receipt, read_references_current: true, latest_recommendation: null, contributions: [], visibility: admin ? "all_recorded_sources" : "authorized_sources", current_state: admin ? "not_generated" : "unavailable", needs_recalculation: admin ? false : null, current_target: null, applicable: false, difference: null, last_application: null, application_state: "not_implemented",
+    last_confirmed_read: receipt, read_references_current: true, latest_recommendation: null, visibility: admin ? "all_recorded_sources" : "authorized_sources",
   });
 }
 function summary(value: ReturnType<typeof view>) {
@@ -84,7 +84,7 @@ test("wallet reads consume every scoped page and preserve exact native amounts, 
   const first = walletRow(firstWallet, data.operations), zero = walletRow(zeroWallet, data.operations);
   assert.equal(first.balance, "9007199254740993.123456789012345678"); assert.equal(first.frozen, "2.5"); assert.equal(zero.balance, "0");
   assert.equal(first.balanceReadAt, "2026-11-07T12:00:00.000002Z"); assert.match(first.readNote, /最近确认 #1/); assert.match(first.readNote, /尝试 #2/);
-  assert.equal(first.recommendation, null); assert.equal(first.view.difference, null); assert.equal(first.lastApplied?.id, "10"); assert.equal(first.lastApplied?.outcome, "rejected");
+  assert.equal(first.lastApplied?.id, "10"); assert.equal(first.lastApplied?.outcome, "rejected");
   assert.equal(walletOperation(operation(10)).after, null); assert.match(walletOperation(operation(10)).note, /未发送/);
 });
 
@@ -143,44 +143,35 @@ test("numeric operation pages reach record 2001 and keep the participant scope",
 });
 
 const origin = "https://pool.test", backend = "https://go.test", config = { publicOrigin: origin, backendOrigin: backend, allowLoopbackHTTP: false };
-function request(path: string, method = "POST", extra: HeadersInit = {}) {
-  return new Request(origin + path, { method, headers: { Origin: origin, "Content-Type": "application/json", Cookie: "other=unrelated; __Host-sub_pool_session=" + "a".repeat(43), Authorization: "do-not-forward", "X-Forwarded-For": "198.51.100.1", ...extra }, body: method === "POST" ? "{}" : undefined });
+function request(path: string) {
+  return new Request(origin + path, { method: "POST", headers: { Origin: origin, "Content-Type": "application/json", Cookie: "__Host-sub_pool_session=" + "a".repeat(43) }, body: "{}" });
 }
 
-test("wallet proxy exposes only the five fixed reads with validated native units, current cookie and safe defined errors", async () => {
+test("wallet proxy passes the four fixed reads unchanged and sanitizes defined errors", async () => {
   const outputs = { "/api/v1/wallets/list": { participants: [summary(view())], next_after: null }, "/api/v1/wallets/get": view(),
-    "/api/v1/wallet-applications/list": history([operation(9)]), "/api/v1/wallet-applications/get": operation(9), "/api/v1/wallet-applications/automation/history": { items: [], next_after: null } };
+    "/api/v1/wallet-applications/list": history([operation(9)]), "/api/v1/wallet-applications/get": operation(9) };
   let calls = 0;
   for (const [path, output] of Object.entries(outputs)) {
-    const result = await proxyAPI(request(path), config, async (input, init) => {
-      calls++; assert.equal(String(input), backend + path); assert.equal(init?.method, "POST"); assert.equal(init?.cache, "no-store"); assert.equal(init?.redirect, "error");
-      const headers = new Headers(init?.headers); assert.equal(headers.get("Cookie"), "__Host-sub_pool_session=" + "a".repeat(43)); assert.equal(headers.get("Authorization"), null); assert.equal(headers.get("X-Forwarded-For"), null); assert.equal(headers.get("Origin"), origin);
-      return Response.json(output);
-    }); assert.equal(result.status, 200); assert.deepEqual(await result.json(), output); assert.equal(result.headers.get("Cache-Control"), "no-store");
+    const result = await proxyAPI(request(path), config, async () => { calls++; return Response.json(output); });
+    assert.equal(result.status, 200); assert.deepEqual(await result.json(), output);
   }
-  assert.equal(calls, 5);
+  assert.equal(calls, 4);
   const error = await proxyAPI(request("/api/v1/wallets/get"), config, async () => Response.json({ defined: true, code: "CONNECTION_NOT_CONFIGURED", status: 409, message: "private", data: { retry_at: null } }, { status: 409 }));
   assert.equal(error.status, 409); assert.equal((await error.json()).message.includes("private"), false);
-  for (const path of ["/api/v1/wallets/update", "/api/v1/wallet-applications/request", "/api/v1/wallet-applications/automation/update"]) assert.equal((await proxyAPI(request(path), config, async () => { throw new Error("mutation must not dispatch"); })).status, 404);
 });
 
-test("wallet proxy refuses forged financial/ordinary details, enabling, cookie issuance and oversized replies without replay", async () => {
+test("wallet proxy refuses forged financial or ordinary details, enabling, cookie issuance and oversized replies", async () => {
   const cases: [string, Response][] = [
     ["/api/v1/wallets/get", Response.json({ ...view(), current_target: "0" })],
     ["/api/v1/wallet-applications/get", Response.json({ ...operation(9), state: "confirmed" })],
     ["/api/v1/wallet-applications/get", Response.json({ ...operation(9), visibility: "participant_summary" })],
-    ["/api/v1/wallet-applications/automation/history", Response.json({ items: [], next_after: null, enabled: true })],
-    ["/api/v1/wallet-applications/automation/history", Response.json({ items: [], next_after: null }, { headers: { "Set-Cookie": "other=secret" } })],
+    ["/api/v1/wallets/list", Response.json({ participants: [summary(view())], next_after: null, enabled: true })],
+    ["/api/v1/wallets/list", Response.json({ participants: [summary(view())], next_after: null }, { headers: { "Set-Cookie": "other=secret" } })],
     ["/api/v1/wallet-applications/list", new Response(JSON.stringify(history([])) + " ".repeat(1024 * 1024))],
   ]; let calls = 0;
   for (const [path, response] of cases) { const result = await proxyAPI(request(path), config, async () => { calls++; return response; }); assert.equal(result.status, 502); }
   assert.equal(calls, cases.length);
-  const fetcher: typeof fetch = async () => { throw new Error("invalid request must not dispatch"); };
-  assert.equal((await proxyAPI(request("/api/v1/wallets/get", "GET"), config, fetcher)).status, 405);
-  assert.equal((await proxyAPI(request("/api/v1/wallets/get?target=0"), config, fetcher)).status, 400);
-  assert.equal((await proxyAPI(request("/api/v1/wallets/get", "POST", { Origin: "https://attacker.test" }), config, fetcher)).status, 403);
 });
-
 
 function sourceScan(state: "exhausted" | "partial" | "failed" = "exhausted") {
   return {
@@ -203,7 +194,7 @@ test("native source notes expose observation membership only to administrators w
   assert.doesNotMatch(row.readNote, /消费已完整|钱包已扣款/);
   assert.match(row.readNote, /最近确认 #1/); assert.match(row.readNote, /尝试 #2/);
   assert.equal(row.balance, "9007199254740993.123456789012345678"); assert.equal(row.frozen, "2.5");
-  assert.equal(row.recommendation, null); assert.equal(row.view.applicable, false); assert.deepEqual(row.contributions, []);
+  assert.equal(row.view.latest_recommendation, null); assert.deepEqual(row.contributions, []);
 });
 
 test("partial, failed and exhausted-empty source scans keep independent evidence and never claim complete wallet coverage", () => {
@@ -218,7 +209,7 @@ test("partial, failed and exhausted-empty source scans keep independent evidence
     const row = walletRow(scanned, []);
     assert.match(row.readNote, expected); assert.doesNotMatch(row.readNote, /消费已完整|钱包已扣款/);
     if (counts) assert.match(row.readNote, counts); else assert.doesNotMatch(row.readNote, /(?:已查|部分)来源 0/);
-    assert.equal(row.balance, value.last_confirmed_read?.balance.value); assert.equal(row.recommendation, null); assert.equal(row.view.applicable, false);
+    assert.equal(row.balance, value.last_confirmed_read?.balance.value); assert.equal(row.view.latest_recommendation, null);
   }
 });
 
@@ -247,7 +238,6 @@ test("ordinary source inventories are rejected in either receipt head and never 
   }
 });
 
-
 test("conditional simulated wallet amounts preserve exact zero and stay labelled independently from financial application", () => {
   const base = view(), simulation = { protocol: "sub-pool-simulator-v1", environment: "simulated", epoch: id(700) };
   const amount = { numerator: "77", denominator: "40" }, zero = { numerator: "0", denominator: "1" };
@@ -256,15 +246,37 @@ test("conditional simulated wallet amounts preserve exact zero and stay labelled
   const recommendation = { id: "4", participant_id: base.participant_id, binding_id: base.binding_id, generated_at: "2026-11-07T12:00:00Z", rules_version: "gate-003-rules-v1", trigger: "wallet_refresh", participant_revision: "1", basis_hash: "a".repeat(64), expires_at: proof.expires_at, simulation, global: { state: "scenario", source_count: 1, limitations: ["CONDITIONAL_SIMULATION_ONLY", "FINANCIAL_APPLICATION_NOT_IMPLEMENTED"] }, contributions: [contribution], target: amount, complete: true, applicable: false };
   assert.ok(base.last_confirmed_read);
   const receipt = { ...base.last_confirmed_read, unit: "simulated_wallet_usd", simulation, balance: { value: "95", state: "reported", reason: "SIMULATED_FIELD_REPORTED" }, frozen_balance: { value: "0", state: "reported", reason: "SIMULATED_FIELD_REPORTED" } };
-  const current = walletsOutputs.get.parse({ ...base, current_state: "scenario", current_target: amount, latest_recommendation: recommendation, latest_read: receipt, last_confirmed_read: receipt, contributions: [contribution] });
+  const current = walletsOutputs.get.parse({ ...base, latest_recommendation: recommendation, latest_read: receipt, last_confirmed_read: receipt });
   const row = walletRow(current, []);
-  assert.equal(row.recState, "scenario"); assert.equal(row.recommendation, "77/40"); assert.equal(row.balance, "95"); assert.equal(row.frozen, "0");
-  assert.match(row.recReason, /^旧模拟建议。$/); assert.match(row.readNote, /模拟钱包（USD）/);
-  assert.equal(row.contributions[0]?.state, "旧模拟分配 · 无临时记录"); assert.equal(row.view.applicable, false);
-  const exhausted = walletsOutputs.get.parse({ ...current, current_target: zero, latest_recommendation: { ...recommendation, target: zero, contributions: [{ ...contribution, amount: zero }] }, contributions: [{ ...contribution, amount: zero }] });
-  assert.equal(walletRow(exhausted, []).recommendation, "0");
-  const stale = walletsOutputs.get.parse({ ...current, checked_at: proof.expires_at, current_state: "recalculation_required", current_target: null, needs_recalculation: true });
-  assert.equal(walletRow(stale, []).recommendation, null); assert.equal(walletRow(stale, []).recState, "stale");
+  assert.equal(row.balance, "95"); assert.equal(row.frozen, "0"); assert.match(row.readNote, /模拟钱包（USD）/);
+  assert.equal(row.contributions[0]?.state, "旧模拟分配 · 无临时记录"); assert.equal(row.view.latest_recommendation?.applicable, false);
+  const exhausted = walletsOutputs.get.parse({ ...current, latest_recommendation: { ...recommendation, target: zero, contributions: [{ ...contribution, amount: zero }] } });
+  assert.equal(walletRow(exhausted, []).contributions[0]?.amount, "0");
+  assert.ok(walletsOutputs.get.safeParse({ ...current, checked_at: proof.expires_at }).success);
+
+  const third = { numerator: "1", denominator: "3" };
+  const state = (temporary_effect: unknown) => {
+    const latest_recommendation = { ...recommendation, target: third, contributions: [{ ...contribution, amount: third, temporary_effect }] };
+    const result = walletRow(walletsOutputs.get.parse({ ...current, latest_recommendation }), []).contributions[0];
+    assert.ok(result);
+    return result;
+  };
+  assert.match(state({ state: "ordinary" }).state, /普通分配/);
+  for (const [mode, label] of [["carry", "结转"], ["no_carry", "不结转"]]) {
+    const active = state({ state: "active", mode, cap: "9007199254740993.00000001", deadline: "2026-11-07T12:10:00.000000001Z" });
+    assert.equal(active.amount, "1/3");
+    assert.ok(active.state.includes("临时上限 9007199254740993.00000001（" + label + "）"));
+    assert.ok(active.state.includes("2026-11-07T12:10:00.000000001Z（UTC）"));
+  }
+  assert.match(state({ state: "active", mode: "carry", cap: "0", deadline: proof.expires_at }).state, /临时上限 0/);
+  const rights = state({ state: "rights", adjustment: "-0.00000001" });
+  assert.equal(rights.amount, "1/3"); assert.match(rights.state, /结转 -0\.00000001/);
+  const incomplete = retainedRecommendation("5");
+  const latest_recommendation = walletRecommendation.parse({ ...incomplete,
+    global: { ...incomplete.global, state: "evidence_incomplete", source_count: 1 },
+    contributions: [{ ...contribution, state: "evidence_incomplete", amount: null, simulation: undefined, simulation_proof: undefined }],
+  });
+  assert.equal(walletRow({ ...current, latest_recommendation }, []).contributions[0]?.state, "缺少扣费依据");
 });
 
 function retainedRecommendation(number: string) {
@@ -312,48 +324,18 @@ test("display filters retain exact UTC nanoseconds, half-open endpoints and vali
   const original = [operation(1), operation(2)], before = JSON.stringify(original);
   assert.deepEqual(original.filter(row => walletTimeMatches(row.attempted_at, range)), []); assert.equal(JSON.stringify(original), before);
 });
-test("refresh and history use fixed POST proxies with strict replies, no identity forwarding and no automatic retry", async () => {
+test("refresh and history keep strict replies, sanitized denial and no automatic retry", async () => {
   const outputs = { "/api/v1/wallets/refresh": view().last_confirmed_read!,
     "/api/v1/wallets/history": { participant_id: id(1), kind: "wallet", wallet_reads: [view().last_confirmed_read!], recommendations: [], next_after: null } };
   for (const [path, output] of Object.entries(outputs)) {
     let calls = 0;
-    const result = await proxyAPI(request(path), config, async (input, init) => {
-      calls++; assert.equal(String(input), backend + path); assert.equal(init?.method, "POST");
-      const headers = new Headers(init?.headers); assert.equal(headers.get("Authorization"), null); assert.equal(headers.get("X-Forwarded-For"), null);
-      assert.equal(headers.get("Cookie"), "__Host-sub_pool_session=" + "a".repeat(43)); return Response.json(output);
-    });
+    const result = await proxyAPI(request(path), config, async () => { calls++; return Response.json(output); });
     assert.equal(result.status, 200); assert.deepEqual(await result.json(), output); assert.equal(calls, 1);
     const malformed = await proxyAPI(request(path), config, async () => { calls++; return Response.json({ ...output, secret: "PRIVATE_SENTINEL" }); });
     assert.equal(malformed.status, 502); assert.equal((await malformed.text()).includes("PRIVATE_SENTINEL"), false); assert.equal(calls, 2);
     const lost = await proxyAPI(request(path), config, async () => { calls++; throw new Error("PRIVATE_SENTINEL"); });
     assert.equal(lost.status, 502); assert.equal(calls, 3);
-    for (const [suffix, method, extra, expected] of [["", "GET", {}, 405], ["?target=0", "POST", {}, 400], ["", "POST", { Origin: "https://attacker.test" }, 403]] as const) {
-      assert.equal((await proxyAPI(request(path + suffix, method, extra), config, async () => { throw new Error("must not dispatch"); })).status, expected);
-    }
     const denied = await proxyAPI(request(path), config, async () => Response.json({ defined: true, code: "FORBIDDEN", status: 403, message: "private", data: { retry_at: null } }, { status: 403 }));
     assert.equal(denied.status, 403); assert.equal((await denied.text()).includes("private"), false);
   }
-});
-
-test("own contribution explains exact temporary inputs without inventing missing historical effects", () => {
-  const base = view(1, false);
-  const source = { account_id: id(100), account_revision: "1", current_contract_id: "1", historical_contract_head: "1", share_percent: "50", estimate_id: "1", estimate_state: "scenario", observation_head: "1", capture_head: "1",
-    state: "scenario", amount: { numerator: "1", denominator: "3" }, simulation: { protocol: "sub-pool-simulator-v1", environment: "simulated", epoch: id(900) } };
-  const state = (effect?: unknown) => {
-    const result = walletRow(walletsOutputs.get.parse({ ...base, contributions: [{ ...source, ...(effect === undefined ? {} : { temporary_effect: effect }) }] }), []).contributions[0];
-    assert.ok(result); return result;
-  };
-  assert.match(state().state, /无临时记录/);
-  assert.match(state({ state: "ordinary" }).state, /普通分配/);
-  for (const [mode, label] of [["carry", "结转"], ["no_carry", "不结转"]]) {
-    const active = state({ state: "active", mode, cap: "9007199254740993.00000001", deadline: "2026-11-07T12:10:00.000000001Z" });
-    assert.equal(active.amount, "1/3");
-    assert.ok(active.state.includes("临时上限 9007199254740993.00000001（" + label + "）"));
-    assert.ok(active.state.includes("2026-11-07T12:10:00.000000001Z（UTC）"));
-  }
-  assert.match(state({ state: "active", mode: "carry", cap: "0", deadline: "2026-11-07T12:10:00Z" }).state, /临时上限 0/);
-  const rights = state({ state: "rights", adjustment: "-0.00000001" });
-  assert.equal(rights.amount, "1/3"); assert.match(rights.state, /结转 -0\.00000001/);
-  const unavailable = walletRow(walletsOutputs.get.parse({ ...base, contributions: [{ ...source, state: "evidence_incomplete", amount: null, simulation: undefined }] }), []).contributions[0];
-  assert.ok(unavailable); assert.equal(unavailable.state, "缺少扣费依据");
 });

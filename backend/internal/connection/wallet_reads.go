@@ -8,7 +8,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/auth"
-	"sub-pool/backend/internal/estimation"
 )
 
 type WalletSummary struct {
@@ -30,15 +29,7 @@ type WalletView struct {
 	LastConfirmedRead     *WalletRead           `json:"last_confirmed_read"`
 	ReadReferencesCurrent bool                  `json:"read_references_current"`
 	LatestRecommendation  *WalletRecommendation `json:"latest_recommendation"`
-	Contributions         []WalletContribution  `json:"contributions"`
 	Visibility            string                `json:"visibility"`
-	CurrentState          string                `json:"current_state"`
-	NeedsRecalculation    *bool                 `json:"needs_recalculation"`
-	CurrentTarget         *estimation.Amount    `json:"current_target"`
-	Applicable            bool                  `json:"applicable"`
-	Difference            *estimation.Amount    `json:"difference"`
-	LastApplication       *string               `json:"last_application"`
-	ApplicationState      string                `json:"application_state"`
 }
 
 func walletSummary(p Participant) WalletSummary {
@@ -88,7 +79,7 @@ func (s *Service) GetWallet(ctx context.Context, token, id string) (WalletView, 
 	if err != nil {
 		return WalletView{}, err
 	}
-	out := WalletView{WalletSummary: walletSummary(p), ConnectionRevision: c.Revision, CheckedAt: time.Now().UTC(), Visibility: "authorized_sources", CurrentState: "unavailable", Contributions: []WalletContribution{}, ApplicationState: "not_implemented"}
+	out := WalletView{WalletSummary: walletSummary(p), ConnectionRevision: c.Revision, Visibility: "authorized_sources"}
 	out.LatestRead, err = latestWalletRead(ctx, tx, id, p.Binding.ID, false)
 	if err != nil {
 		return WalletView{}, err
@@ -109,8 +100,6 @@ func (s *Service) GetWallet(ctx context.Context, token, id string) (WalletView, 
 	}
 	if access.AllData {
 		out.Visibility = "all_recorded_sources"
-		needsRecalculation := false
-		out.NeedsRecalculation = &needsRecalculation
 		out.LatestRecommendation, err = latestWalletRecommendation(ctx, tx, id, p.Binding.ID)
 		if err != nil {
 			return WalletView{}, err

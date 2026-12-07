@@ -39,7 +39,7 @@ test("API Key metadata preserves unknown last-use and binds one-time secrets to 
     { keys: [key], next_after: secondID }]) assert.equal(apiKeyPage.safeParse(value).success, false);
 });
 
-test("API catalog is current-authority scoped and marks simulation-only financial dispatch", () => {
+test("API catalog scopes management requests and rejects retired simulation entries", () => {
   assert.ok(apiCatalog.safeParse(catalog).success);
   const management = { name: "walletApplications.request", path: "/api/v1/wallet-applications/request", method: "POST",
     feature: "balances", contract: walletApplicationsVersion, management: true, availability: "not_dispatched_only" };
@@ -47,9 +47,7 @@ test("API catalog is current-authority scoped and marks simulation-only financia
     operations: [...operations, management] }).success);
   const simulated = { ...management, name: "walletApplications.simulate", path: "/api/v1/wallet-applications/simulate", availability: "protocol_simulation_only" };
   const administrator = { ...catalog, credential_mode: "management", access: { ...access, all_data: true, user: { ...access.user, role: "admin" } } };
-  assert.ok(apiCatalog.safeParse({ ...administrator, operations: [...operations, simulated] }).success);
-  assert.equal(apiCatalog.safeParse({ ...catalog, operations: [...operations, simulated] }).success, false);
-  assert.equal(apiCatalog.safeParse({ ...administrator, operations: [...operations, { ...simulated, management: false }] }).success, false);
+  assert.equal(apiCatalog.safeParse({ ...administrator, operations: [...operations, simulated] }).success, false);
   for (const value of [{ ...catalog, credential_mode: "management" }, { ...catalog, operations: [...operations, management] },
     { ...catalog, operations: [...operations, { ...operations[0], name: "accounts.get", path: "/api/v1/accounts/get", method: "POST", feature: "accounts", contract: "accounts-v1" }] },
     { ...catalog, operations: [operations[0], operations[0]] }, { ...catalog, limitations: catalog.limitations.slice(1) },
@@ -57,40 +55,26 @@ test("API catalog is current-authority scoped and marks simulation-only financia
     { ...catalog, operations: operations.map(row => ({ ...row, management: true, availability: "available" })) }]) assert.equal(apiCatalog.safeParse(value).success, false);
 });
 
-test("API catalog and client accept the current participant contract version", async () => {
-  const current = { ...catalog, credential_mode: "session", access: { ...access, all_data: true, user: { ...access.user, role: "admin" } },
-    operations: [...operations, { name: "participants.list", path: "/api/v1/participants/list", method: "POST", feature: "pools",
-      contract: participantsVersion, management: false, availability: "available" }] };
-  assert.ok(apiCatalog.safeParse(current).success);
-  const client = createAPIKeysClient("http://127.0.0.1:3000", async () => Response.json(current));
-  assert.deepEqual(await client.catalog({}), current);
-  for (const contract of ["participants-v1", "participants-v999"]) {
-    assert.equal(apiCatalog.safeParse({ ...current, operations: [...operations, { ...current.operations[2], contract }] }).success, false);
+test("API catalog and client accept only the current participant, wallet and notification contract versions", async () => {
+  const read = (domain: string, action: string, feature: string, contract: string) => ({ name: `${domain}.${action}`,
+    path: `/api/v1/${domain}/${action}`, method: "POST", feature, contract, management: false, availability: "available" });
+  const notifications = ["get", "list"].map(action => read("notifications", action, "notifications", notificationsVersion));
+  const cases = [
+    { overrides: { credential_mode: "session", access: { ...access, all_data: true, user: { ...access.user, role: "admin" } } },
+      reads: [read("participants", "list", "pools", participantsVersion)], stale: ["participants-v1", "participants-v999"] },
+    { overrides: { access: { ...access, features: ["balances"] } }, reads: [read("wallets", "get", "balances", walletsVersion)], stale: ["wallets-v1", "wallets-v2", "wallets-v3", "wallets-v999"] },
+    { overrides: { access: { ...access, features: ["balances"] } }, reads: [{ ...read("wallet-applications", "get", "balances", walletApplicationsVersion), name: "walletApplications.get" }], stale: ["wallet-applications-v3"] },
+    { overrides: { access: { ...access, features: ["notifications"] } }, reads: notifications, stale: ["notifications-v1", "notifications-v2", "notifications-v999"] },
+  ];
+  for (const { overrides, reads, stale } of cases) {
+    const current = { ...catalog, ...overrides, operations: [...operations, ...reads] };
+    const client = createAPIKeysClient("http://127.0.0.1:3000", async () => Response.json(current));
+    assert.deepEqual(await client.catalog({}), current);
+    for (const contract of stale) {
+      assert.equal(apiCatalog.safeParse({ ...current, operations: [...operations, ...reads.map(row => ({ ...row, contract }))] }).success, false);
+    }
   }
-});
-
-test("API catalog and client accept the current wallet contract version", async () => {
-  const operation = { name: "wallets.get", path: "/api/v1/wallets/get", method: "POST", feature: "balances",
-    contract: walletsVersion, management: false, availability: "available" };
-  const current = { ...catalog, access: { ...access, features: ["balances"] }, operations: [...operations, operation] };
-  const client = createAPIKeysClient("http://127.0.0.1:3000", async () => Response.json(current));
-  assert.deepEqual(await client.catalog({}), current);
-  for (const contract of ["wallets-v1", "wallets-v2", "wallets-v999"]) {
-    assert.equal(apiCatalog.safeParse({ ...current, operations: [...operations, { ...operation, contract }] }).success, false);
-  }
-});
-
-test("API catalog and client accept current notification reads and reject stale versions", async () => {
-  const reads = ["get", "list"].map(action => ({ name: `notifications.${action}`,
-    path: `/api/v1/notifications/${action}`, method: "POST", feature: "notifications",
-    contract: notificationsVersion, management: false, availability: "available" }));
-  const current = { ...catalog, access: { ...access, features: ["notifications"] }, operations: [...operations, ...reads] };
-  const client = createAPIKeysClient("http://127.0.0.1:3000", async () => Response.json(current));
-  assert.deepEqual(await client.catalog({}), current);
-  for (const contract of ["notifications-v1", "notifications-v2", "notifications-v999"]) {
-    assert.equal(apiCatalog.safeParse({ ...current, operations: [...operations, ...reads.map(row => ({ ...row, contract }))] }).success, false);
-  }
-  assert.equal(apiCatalog.safeParse({ ...current, access }).success, false);
+  assert.equal(apiCatalog.safeParse({ ...catalog, operations: [...operations, ...notifications] }).success, false);
 });
 
 test("API Key client validates strict lifecycle inputs and never retries a lost issuance", async () => {

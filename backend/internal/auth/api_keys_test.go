@@ -182,24 +182,33 @@ func TestAPIKeyCredentialInvalidationAndManagementRole(t *testing.T) {
 		t.Fatal("admin read key got write", err)
 	}
 	management := issueKey(t, s, admin, "management")
-	catalog, err := s.APIKeyCatalog(keyContext(management, false), management.Secret)
-	if err != nil || len(catalog.Operations) != len(machineOperations) {
-		t.Fatal("false financial availability", err)
-	}
-	for _, operation := range catalog.Operations {
-		switch operation.Name {
-		case "walletApplications.request":
-			if operation.Availability != "not_dispatched_only" {
-				t.Fatal("native dispatch advertised", operation)
+	for _, key := range []APIKeyIssuance{read, management} {
+		catalog, err := s.APIKeyCatalog(keyContext(key, false), key.Secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		operations := make(map[string]APIOperation, len(catalog.Operations))
+		for _, operation := range catalog.Operations {
+			operations[operation.Name] = operation
+		}
+		for name, version := range map[string]string{
+			"wallets.list": "wallets-v4", "wallets.get": "wallets-v4", "wallets.history": "wallets-v4",
+			"walletApplications.get": "wallet-applications-v4", "walletApplications.list": "wallet-applications-v4",
+		} {
+			if got := operations[name]; got.Contract != version || got.Management || got.Availability != "available" {
+				t.Fatal("wallet read catalog differs", name, got)
 			}
-		case "walletApplications.simulate", "walletApplications.reconcile":
-			if operation.Availability != "protocol_simulation_only" || !operation.Management || operation.Contract != "wallet-applications-v3" {
-				t.Fatal("simulation boundary missing", operation)
-			}
+		}
+		if operations["walletApplications.simulate"].Name != "" || operations["walletApplications.reconcile"].Name != "" {
+			t.Fatal("catalog advertised a retired machine operation")
+		}
+		request, ok := operations["walletApplications.request"]
+		if ok != (key.Key.Mode == "management") || ok && (!request.Management || request.Availability != "not_dispatched_only" || request.Contract != "wallet-applications-v4") {
+			t.Fatal("wallet request catalog exceeded current authority", request)
 		}
 	}
 	exec(t, pool, `UPDATE auth_users SET role='user',revision=revision+1 WHERE id=$1`, adminUser.ID)
-	if _, err = s.CurrentAccess(keyContext(management, false), management.Secret); !errors.Is(err, ErrUnauthorized) {
+	if _, err := s.CurrentAccess(keyContext(management, false), management.Secret); !errors.Is(err, ErrUnauthorized) {
 		t.Fatal("management role contraction ignored", err)
 	}
 	access, err := s.CurrentAccess(keyContext(read, false), read.Secret)

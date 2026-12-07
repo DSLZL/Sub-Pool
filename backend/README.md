@@ -77,6 +77,12 @@ go -C backend run ./cmd/sub-pool serve
 
 遇到超时、断链或版本冲突，先读取原请求对应的记录并核对持久状态。等操作结果和当前依据明确后再决定下一步。
 
+#### 钱包和调度接口升级说明
+
+- 机器目录的钱包读取契约升级到 `wallets-v4`。`POST /api/v1/wallets/get` 返回余额、绑定、读数和历史建议关联，移除了 `contributions`、`current_state`、`needs_recalculation`、`current_target`、`applicable`、`difference`、`last_application` 和 `application_state`。已保存的钱包读数和建议仍可通过 `/api/v1/wallets/history` 获取。
+- 钱包申请机器接口升级到 `wallet-applications-v4`。用 `/api/v1/wallet-applications/get` 或 `/list` 回查旧模拟回执。`simulate` 和机器 `reconcile` 已从目录移除。原生账本核对使用管理员会话。管理 Key 的 `/request` 仍只记录未派发的拒绝回执。
+- 调度列表和观测详情只提供读数。暂停和恢复的当前能力由 `/api/v1/dispatch/control` 返回。钱包自动化历史入口已移除。
+
 ## 上游连接与能力
 
 在控制台提交 Sub2API 的 HTTPS 地址和管理凭据。地址可以有基础路径。凭据可填管理 API Key，也可以填以 `Bearer ` 开头的管理员 JWT。连接检查分别记录健康、鉴权及各项能力。保存新地址会建立新的来源，历史仍按原来源保留。

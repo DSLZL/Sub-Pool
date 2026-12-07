@@ -1,6 +1,6 @@
 import { oc } from "@orpc/contract";
 import { z } from "zod";
-import { authErrorData, session } from "./auth";
+import { authErrorData, timestamp } from "./auth";
 import { objectID, revision } from "./users";
 import { usageBucket, usageCountValue as numberOf, usageFact, usageNanos, usageSummary } from "./usage";
 
@@ -76,54 +76,53 @@ export function usageCalendar(timezone: string) {
   };
   return { day, boundary, bounds };
 }
-const timestamp = session.shape.created_at;
 const text = (max: number) => z.string().max(max).refine(v => new TextEncoder().encode(v).length <= max && !/[\u0000-\u001f\u007f-\u009f]/.test(v));
 const name = text(512).min(1).refine(v => v.trim() === v && [...v].length <= 128);
 const count = z.string().max(32).regex(/^(?:0|[1-9]\d*)$/);
 const reason = z.string().max(64).regex(/^[A-Z_]+$/);
-export const nativeUser = z.object({
+export const nativeUser = z.strictObject({
   upstream_id: revision, email: text(512), username: text(512), role: z.enum(["admin", "user"]),
   status: z.enum(["active", "disabled"]), created_at: timestamp,
-}).strict();
-export const participantBinding = z.object({
+});
+const participantBinding = z.strictObject({
   id: revision, participant_id: objectID, source_id: objectID, upstream_user_id: revision,
   started_at: timestamp, ended_at: timestamp.nullable(), identity: nativeUser.nullable(),
-}).strict().refine(v => v.identity === null || v.identity.upstream_id === v.upstream_user_id)
+}).refine(v => v.identity === null || v.identity.upstream_id === v.upstream_user_id)
   .refine(v => v.ended_at === null || usageNanos(v.ended_at)! >= usageNanos(v.started_at)!);
-export const participant = z.object({
+export const participant = z.strictObject({
   id: objectID, revision, name, contact: text(512).nullable(), notes: text(2048).nullable(), enabled: z.boolean(),
   created_at: timestamp, saved_at: timestamp, source_current: z.boolean(), binding: participantBinding,
-}).strict().refine(v => v.id === v.binding.participant_id && v.binding.ended_at === null)
+}).refine(v => v.id === v.binding.participant_id && v.binding.ended_at === null)
   .refine(v => (v.contact === null) === (v.notes === null) && (v.contact === null) === (v.binding.identity === null));
-const read = z.object({
+const read = z.strictObject({
   id: z.literal("users.read"), state: z.enum(["unverified", "available", "denied", "unsupported", "failed"]), reason,
   http_status: z.number().int().min(100).max(599).nullable(), latency_ms: z.number().int().nonnegative().nullable(),
-}).strict();
-const mutation = z.object({ participant: participant.nullable(), read: read.nullable() }).strict()
+});
+const mutation = z.strictObject({ participant: participant.nullable(), read: read.nullable() })
   .refine(v => v.participant === null ? v.read !== null && v.read.state !== "available" : v.read === null || v.read.state === "available");
-export const participantExit = z.object({
+export const participantExit = z.strictObject({
   participant_id: objectID, previous_revision: revision, revision, binding_id: revision, name,
   effective_at: timestamp, pool_contract_ids: z.array(revision).max(10_000).refine(v => new Set(v).size === v.length),
-}).strict().refine(v => BigInt(v.revision) === BigInt(v.previous_revision) + 1n);
+}).refine(v => BigInt(v.revision) === BigInt(v.previous_revision) + 1n);
 const basis = z.enum(["local_binding_at_log_time", "mapping_not_recorded", "missing_user_id", "outside_recorded_binding"]);
-export const usageAttribution = z.object({
+export const usageAttribution = z.strictObject({
   participant_id: objectID.nullable(), binding_id: revision.nullable(), participant_name: name.nullable(), basis,
-}).strict().refine(v => v.basis === "local_binding_at_log_time"
+}).refine(v => v.basis === "local_binding_at_log_time"
   ? v.participant_id !== null && v.binding_id !== null && v.participant_name !== null
   : v.participant_id === null && v.binding_id === null && v.participant_name === null);
-const record = z.object({ capture_id: revision, account_id: objectID, attribution: usageAttribution, fact: usageFact }).strict();
+const record = z.strictObject({ capture_id: revision, account_id: objectID, attribution: usageAttribution, fact: usageFact });
 const group = usageSummary.extend({ account_id: objectID, participant_id: objectID.nullable(), basis }).strict()
   .refine(v => (v.participant_id !== null) === (v.basis === "local_binding_at_log_time"));
 const keyGroup = usageSummary.extend({ account_id: objectID, participant_id: objectID.nullable(), basis, api_key_id: revision.nullable() }).strict()
   .refine(v => (v.participant_id !== null) === (v.basis === "local_binding_at_log_time"));
 const cursor = z.string().max(39).refine(v => v === "0" || v.split(".").length === 2 && v.split(".").every(x => revision.safeParse(x).success));
-const period = (days: bigint) => z.object({ start_at: timestamp, end_at: timestamp }).strict().refine(v => {
+const period = (days: bigint) => z.strictObject({ start_at: timestamp, end_at: timestamp }).refine(v => {
   const from = usageNanos(v.start_at), to = usageNanos(v.end_at);
   return from !== null && to !== null && v.start_at.slice(0, 4) >= "1970" && v.end_at.slice(0, 4) < "9999" && to > from && to - from <= days * 86400n * 1000000000n;
 });
 const range = period(31n);
 export const usageHistoryRange = period(366n);
-const selection = z.object({ id: revision, account_id: objectID, start_at: timestamp, end_at: timestamp, captured_at: timestamp }).strict()
+const selection = z.strictObject({ id: revision, account_id: objectID, start_at: timestamp, end_at: timestamp, captured_at: timestamp })
   .refine(v => range.safeParse({ start_at: v.start_at, end_at: v.end_at }).success);
 const limits = ["RETENTION_UNVERIFIED", "OFFSET_SNAPSHOT_UNVERIFIED", "HISTORICAL_BILLING_PATH_UNKNOWN", "REQUEST_START_TIME_UNAVAILABLE", "ONLY_RECORDED_BINDING_INTERVALS", "ONLY_SELECTED_CAPTURES"];
 const atMost = (left: string, right: string) => {
@@ -135,12 +134,13 @@ const historyFields = {
     try { usageCalendar(value); return value !== "Local"; } catch { return false; }
   }), settings_revision: revision, authority_revision: revision,
 };
-const historyMetadata = z.object({ ...historyFields, selections: z.array(selection).min(1).max(20) }).strict().refine(v => v.selections.every((item, index) => {
+const historyMetadata = z.strictObject({ ...historyFields, selections: z.array(selection).min(1).max(20) }).refine(v => v.selections.every((item, index) => {
   const previous = v.selections[index - 1];
   return (!previous || numberOf(previous.id) < numberOf(item.id))
     && v.selections.slice(0, index).every(other => other.account_id !== item.account_id
       || atMost(other.end_at, item.start_at) || atMost(item.end_at, other.start_at));
-}));const recordedMetadata = z.object({ ...historyFields, selections: z.array(selection).min(1).max(7340) }).strict().refine(v => {
+}));
+const recordedMetadata = z.strictObject({ ...historyFields, selections: z.array(selection).min(1).max(7340) }).refine(v => {
   const byAccount = new Map<string, typeof v.selections>();
   for (const [index, item] of v.selections.entries()) {
     const previous = v.selections[index - 1];
@@ -157,7 +157,7 @@ const historyMetadata = z.object({ ...historyFields, selections: z.array(selecti
 });
 
 const legacyGrain = z.enum(["hour", "day"]), historicalGrain = z.enum(["day", "month"]);
-const attributedUsageSchema = <G extends typeof legacyGrain | typeof historicalGrain>(grain: G, historical: boolean, recorded = false) => z.object({
+const attributedUsageSchema = <G extends typeof legacyGrain | typeof historicalGrain>(grain: G, historical: boolean, recorded = false) => z.strictObject({
   history: (recorded ? recordedMetadata : historyMetadata).optional(),
   start_at: timestamp, end_at: timestamp, oldest_capture_at: timestamp, newest_capture_at: timestamp, summary: usageSummary, assigned: usageSummary, unassigned: usageSummary.nullable(),
   query_start_at: timestamp.optional(), query_end_at: timestamp.optional(),
@@ -165,7 +165,7 @@ const attributedUsageSchema = <G extends typeof legacyGrain | typeof historicalG
   key_groups: z.array(keyGroup).min(1).max(20000).optional(),
   records: z.array(record).max(100), next_after: cursor.nullable(), complete: z.literal(false), settlement_eligible: z.literal(false),
   currency: z.literal("USD"), timestamp_basis: z.literal("native_created_at"), limitations: z.array(reason).min(6).max(64),
-}).strict().refine(v => (historical ? usageHistoryRange : range).safeParse({ start_at: v.start_at, end_at: v.end_at }).success)
+}).refine(v => (historical ? usageHistoryRange : range).safeParse({ start_at: v.start_at, end_at: v.end_at }).success)
   .refine(v => v.query_start_at === undefined && v.query_end_at === undefined
     || (historical ? usageHistoryRange : range).safeParse({ start_at: v.query_start_at, end_at: v.query_end_at }).success)
   .refine(v => usageNanos(v.oldest_capture_at)! <= usageNanos(v.newest_capture_at)!)
@@ -235,66 +235,64 @@ const attributedUsageSchema = <G extends typeof legacyGrain | typeof historicalG
       });
   });
 export const attributedUsage = attributedUsageSchema(legacyGrain, false);
-export const participantDeletion = z.object({
+export const participantDeletion = z.strictObject({
   participant_id: objectID, previous_revision: revision, revision, binding_id: revision, name, effective_at: timestamp,
-}).strict().refine(v => BigInt(v.revision) === BigInt(v.previous_revision) + 1n);
-export const participantDeleteResultInput = z.object({ id: objectID, revision }).strict();
+}).refine(v => BigInt(v.revision) === BigInt(v.previous_revision) + 1n);
+export const participantDeleteResultInput = z.strictObject({ id: objectID, revision });
 const fields = { source_id: objectID, connection_revision: revision, upstream_id: revision, name, contact: text(512), notes: text(2048), enabled: z.boolean() };
-export const participantCreateInput = z.object(fields).strict();
-export const participantUpdateInput = z.object({ id: objectID, revision, ...fields }).strict();
-export const participantExitInput = z.object({ id: objectID, revision, confirmation: name }).strict();
-export const participantExitResultInput = z.object({ id: objectID, revision }).strict();
+export const participantCreateInput = z.strictObject(fields);
+export const participantUpdateInput = z.strictObject({ id: objectID, revision, ...fields });
+export const participantExitInput = z.strictObject({ id: objectID, revision, confirmation: name });
+export const participantExitResultInput = z.strictObject({ id: objectID, revision });
 const paging = { after: z.union([z.literal("0"), revision]), limit: z.number().int().min(1).max(100) };
-const usageInput = z.object({
+const usageInput = z.strictObject({
   capture_ids: z.array(revision).min(1).max(20).refine(v => new Set(v).size === v.length),
   participant_id: z.union([z.literal(""), objectID]), model: text(512), api_key_id: z.union([z.literal(""), revision]),
   grain: z.enum(["hour", "day"]), after: cursor, limit: paging.limit,
-}).strict();
+});
 const base = oc.errors({
   BAD_REQUEST: { status: 400, data: authErrorData }, UNAUTHORIZED: { status: 401, data: authErrorData },
   FORBIDDEN: { status: 403, data: authErrorData }, SOURCE_BLOCKED: { status: 403, data: authErrorData }, NOT_FOUND: { status: 404, data: authErrorData },
   CONFLICT: { status: 409, data: authErrorData }, CONNECTION_NOT_CONFIGURED: { status: 409, data: authErrorData },
   CONNECTION_REVERIFICATION_REQUIRED: { status: 409, data: authErrorData },
-  PARTICIPANT_EXIT_BLOCKED: { status: 409, data: authErrorData },
-  PARTICIPANT_EXIT_LIMIT: { status: 409, data: authErrorData },
   SECRET_STORAGE_UNAVAILABLE: { status: 503, data: authErrorData }, TOO_MANY_REQUESTS: { status: 429, data: authErrorData },
   INTERNAL_SERVER_ERROR: { status: 500, data: authErrorData },
 });
 export const participantsOutputs = {
-  delete: z.object({ deleted: z.literal(true) }).strict(),
+  delete: z.strictObject({ deleted: z.literal(true) }),
   deleteResult: participantDeletion,
   exit: participantExit,
-  candidates: z.object({ source_id: objectID, connection_revision: revision, page: z.number().int().min(1).max(2147483647), next_page: z.number().int().min(2).max(2147483647).nullable(), total: count.nullable(), users: z.array(nativeUser).max(100), read,
-    binding_owners: z.record(revision, z.object({ id: objectID, name }).strict()).optional(),
-  }).strict()
+  candidates: z.strictObject({ source_id: objectID, connection_revision: revision, page: z.number().int().min(1).max(2147483647), next_page: z.number().int().min(2).max(2147483647).nullable(), total: count.nullable(), users: z.array(nativeUser).max(100), read,
+    binding_owners: z.record(revision, z.strictObject({ id: objectID, name })).optional(),
+  })
     .refine(v => v.read.state === "available" ? v.total !== null : v.users.length === 0 && v.total === null && v.next_page === null)
     .refine(v => !v.binding_owners || Object.keys(v.binding_owners).every(id => v.users.some(user => user.upstream_id === id))),
-  list: z.object({ participants: z.array(participant).max(100), next_after: objectID.nullable(),
-    pool_shares: z.array(z.object({ participant_id: objectID, pool_id: objectID, pool_name: name,
+  list: z.strictObject({ participants: z.array(participant).max(100), next_after: objectID.nullable(),
+    pool_shares: z.array(z.strictObject({ participant_id: objectID, pool_id: objectID, pool_name: name,
       share_percent: z.string().regex(/^(?:0|[1-9]\d?|100)(?:\.\d{1,6})?$/).refine(value => !value.startsWith("100.") || /^100\.0+$/.test(value)),
-    }).strict()).max(10000).optional(),
-  }).strict()
+    })).max(10000).optional(),
+  })
     .refine(v => (v.next_after === null || v.participants.at(-1)?.id === v.next_after) &&
       v.pool_shares?.every(share => v.participants.some(p => p.id === share.participant_id)) !== false),
   participant, mutation,
-  bindings: z.object({ bindings: z.array(participantBinding).max(100), next_after: revision.nullable() }).strict()
+  bindings: z.strictObject({ bindings: z.array(participantBinding).max(100), next_after: revision.nullable() })
     .refine(v => v.bindings.every((b, i) => i === 0 || numberOf(b.id) > numberOf(v.bindings[i - 1]!.id)))
     .refine(v => v.next_after === null || v.bindings.at(-1)?.id === v.next_after),
-  captures: z.object({ captures: z.array(selection).max(100), next_after: revision.nullable() }).strict()
+  captures: z.strictObject({ captures: z.array(selection).max(100), next_after: revision.nullable() })
     .refine(v => v.captures.every((c, i) => i === 0 || numberOf(c.id) > numberOf(v.captures[i - 1]!.id)))
     .refine(v => v.next_after === null || v.captures.at(-1)?.id === v.next_after),
   usage: attributedUsage,
   window: attributedUsage.refine(v => v.query_start_at !== undefined && v.query_end_at !== undefined),
   history: attributedUsageSchema(historicalGrain, true),
-  recorded: z.object({
+  recorded: z.strictObject({
     view: attributedUsageSchema(historicalGrain, true, true).nullable(),
     basis: z.string().regex(/^[a-f0-9]{64}$/),
     missing_accounts: z.array(objectID).max(20),
     selection: z.enum(["latest", "choose_window"]).optional(),
-    participant_breakdown: z.array(z.object({
+    participant_breakdown: z.array(z.strictObject({
       participant_id: objectID, summary: usageSummary, buckets: z.array(usageBucket).min(1).max(745).optional(),
-    }).strict()).max(20000).optional(),
-  }).strict().refine(v => new Set(v.missing_accounts).size === v.missing_accounts.length &&
+    })).max(20000).optional(),
+  }).refine(v => new Set(v.missing_accounts).size === v.missing_accounts.length &&
     v.missing_accounts.every(id => !v.view?.history?.selections.some(item => item.account_id === id)))
     .refine(v => v.selection === undefined || (v.selection === "choose_window" ? v.view === null
       : v.view !== null && v.view.start_at === v.view.query_start_at && v.view.end_at === v.view.query_end_at))
@@ -316,28 +314,29 @@ export const participantsOutputs = {
       });
     }),
 };
+const participantChange = base.errors({ PARTICIPANT_EXIT_BLOCKED: { status: 409, data: authErrorData } });
 export const participantsContract = {
-  candidates: base.route({ method: "POST", path: "/api/v1/participants/candidates" }).input(z.object({ source_id: objectID, revision, page: z.number().int().min(1).max(2147483647), search: text(256).refine(v => [...v].length <= 100), include_binding_owners: z.boolean().optional() }).strict()).output(participantsOutputs.candidates),
-  list: base.route({ method: "POST", path: "/api/v1/participants/list" }).input(z.object({ after: z.union([z.literal(""), objectID]), search: text(256), limit: paging.limit, include_pool_shares: z.boolean().optional() }).strict()).output(participantsOutputs.list),
-  get: base.route({ method: "POST", path: "/api/v1/participants/get" }).input(z.object({ id: objectID }).strict()).output(participant),
+  candidates: base.route({ method: "POST", path: "/api/v1/participants/candidates" }).input(z.strictObject({ source_id: objectID, revision, page: z.number().int().min(1).max(2147483647), search: text(256).refine(v => [...v].length <= 100), include_binding_owners: z.boolean().optional() })).output(participantsOutputs.candidates),
+  list: base.route({ method: "POST", path: "/api/v1/participants/list" }).input(z.strictObject({ after: z.union([z.literal(""), objectID]), search: text(256), limit: paging.limit, include_pool_shares: z.boolean().optional() })).output(participantsOutputs.list),
+  get: base.route({ method: "POST", path: "/api/v1/participants/get" }).input(z.strictObject({ id: objectID })).output(participant),
   create: base.route({ method: "POST", path: "/api/v1/participants/create" }).input(participantCreateInput).output(mutation),
-  update: base.route({ method: "POST", path: "/api/v1/participants/update" }).input(participantUpdateInput).output(mutation),
-  exit: base.route({ method: "POST", path: "/api/v1/participants/exit" })
+  update: participantChange.route({ method: "POST", path: "/api/v1/participants/update" }).input(participantUpdateInput).output(mutation),
+  exit: participantChange.errors({ PARTICIPANT_EXIT_LIMIT: { status: 409, data: authErrorData } }).route({ method: "POST", path: "/api/v1/participants/exit" })
     .input(participantExitInput).output(participantExit),
   exitResult: base.route({ method: "POST", path: "/api/v1/participants/exit-result" }).input(participantExitResultInput).output(participantExit),
-  delete: base.route({ method: "POST", path: "/api/v1/participants/delete" }).input(z.object({ id: objectID, revision, confirmation: name }).strict()).output(participantsOutputs.delete),
+  delete: participantChange.route({ method: "POST", path: "/api/v1/participants/delete" }).input(z.strictObject({ id: objectID, revision, confirmation: name })).output(participantsOutputs.delete),
   deleteResult: base.route({ method: "POST", path: "/api/v1/participants/delete-result" }).input(participantDeleteResultInput).output(participantDeletion),
-  bindings: base.route({ method: "POST", path: "/api/v1/participants/bindings" }).input(z.object({ id: objectID, ...paging }).strict()).output(participantsOutputs.bindings),
-  captures: base.route({ method: "POST", path: "/api/v1/participants/usage/captures" }).input(z.object({ account_id: objectID, ...paging }).strict()).output(participantsOutputs.captures),
+  bindings: base.route({ method: "POST", path: "/api/v1/participants/bindings" }).input(z.strictObject({ id: objectID, ...paging })).output(participantsOutputs.bindings),
+  captures: base.route({ method: "POST", path: "/api/v1/participants/usage/captures" }).input(z.strictObject({ account_id: objectID, ...paging })).output(participantsOutputs.captures),
   usage: base.route({ method: "POST", path: "/api/v1/participants/usage/view" }).input(usageInput).output(attributedUsage),
   window: base.route({ method: "POST", path: "/api/v1/participants/usage/window" })
     .input(usageInput.extend(range.shape).refine(v => range.safeParse({ start_at: v.start_at, end_at: v.end_at }).success)).output(participantsOutputs.window),
-  recorded: base.route({ method: "POST", path: "/api/v1/participants/usage/recorded" }).input(z.object({
+  recorded: base.route({ method: "POST", path: "/api/v1/participants/usage/recorded" }).input(z.strictObject({
     ...usageHistoryRange.shape, after: cursor, limit: z.number().int().min(0).max(100), account_ids: z.array(objectID).min(1).max(20),
     model: text(512), api_key_id: z.union([z.literal(""), revision]), participant_id: z.union([z.literal(""), objectID]),
     grain: historicalGrain, basis: z.union([z.literal(""), z.string().regex(/^[a-f0-9]{64}$/)]),
     participant_breakdown: z.enum(["summary", "day"]).optional(), fallback_latest: z.boolean().optional(),
-  }).strict().refine(v => usageHistoryRange.safeParse({ start_at: v.start_at, end_at: v.end_at }).success &&
+  }).refine(v => usageHistoryRange.safeParse({ start_at: v.start_at, end_at: v.end_at }).success &&
     new Set(v.account_ids).size === v.account_ids.length && (v.after === "0" || v.limit > 0 && v.basis !== "") &&
     (v.participant_breakdown !== "day" || v.grain === "day" && period(16n).safeParse({ start_at: v.start_at, end_at: v.end_at }).success) &&
     (!v.fallback_latest || v.limit === 0 && v.grain === "day" && v.participant_id === "" && v.model === "" && v.api_key_id === "" && v.participant_breakdown !== "day" && v.basis === ""))).output(participantsOutputs.recorded),
@@ -347,6 +346,5 @@ export const participantsContract = {
 export type Participant = z.infer<typeof participant>;
 export type ParticipantExit = z.infer<typeof participantExit>;
 export type ParticipantDeletion = z.infer<typeof participantDeletion>;
-export type ParticipantBinding = z.infer<typeof participantBinding>;
 export type AttributedUsage = z.infer<typeof attributedUsage>;
 export type UsageHistory = z.infer<typeof participantsOutputs.history>;

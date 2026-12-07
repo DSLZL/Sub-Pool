@@ -13,19 +13,6 @@ import (
 	"sub-pool/backend/internal/auth"
 )
 
-type DispatchCapability struct {
-	CanPause                  bool   `json:"can_pause"`
-	CanRestore                bool   `json:"can_restore"`
-	AutomaticRestoreAvailable bool   `json:"automatic_restore_available"`
-	HistoryState              string `json:"history_state"`
-	Reason                    string `json:"reason"`
-}
-
-func dispatchCapability() DispatchCapability {
-	// shortcut: native scheduling has no ownership guard; enable control only after independent control is qualified.
-	return DispatchCapability{HistoryState: "unavailable", Reason: "SCHEDULING_CONTROL_UNQUALIFIED"}
-}
-
 type DispatchListInput struct {
 	After  string `json:"after"`
 	Search string `json:"search"`
@@ -41,7 +28,6 @@ type DispatchAccount struct {
 }
 
 type DispatchAccounts struct {
-	DispatchCapability
 	Accounts           []DispatchAccount `json:"accounts"`
 	NextAfter          *string           `json:"next_after"`
 	ConnectionRevision string            `json:"connection_revision"`
@@ -49,7 +35,6 @@ type DispatchAccounts struct {
 }
 
 type DispatchObservation struct {
-	DispatchCapability
 	AccountReadInput
 	AuthorityRevision     string    `json:"authority_revision"`
 	CheckedAt             time.Time `json:"checked_at"`
@@ -93,7 +78,7 @@ func (s *Service) ListDispatchAccounts(ctx context.Context, token string, input 
 	if err != nil {
 		return DispatchAccounts{}, err
 	}
-	page := DispatchAccounts{DispatchCapability: dispatchCapability(), Accounts: []DispatchAccount{}, ConnectionRevision: c.Revision, AuthorityRevision: access.User.Revision}
+	page := DispatchAccounts{Accounts: []DispatchAccount{}, ConnectionRevision: c.Revision, AuthorityRevision: access.User.Revision}
 	for rows.Next() {
 		var account DispatchAccount
 		var revision int64
@@ -156,7 +141,7 @@ func (s *Service) ReadDispatchAccount(ctx context.Context, token string, input A
 		return DispatchObservation{}, err
 	}
 	body, check := s.upstream.get(ctx, c.BaseURL, "/api/v1/admin/accounts/"+a.UpstreamID, kind, secret, "dispatch.account.read", true)
-	out := DispatchObservation{DispatchCapability: dispatchCapability(), AccountReadInput: input, AuthorityRevision: access.User.Revision}
+	out := DispatchObservation{AccountReadInput: input, AuthorityRevision: access.User.Revision}
 	if check.State == "available" {
 		observed, valid := inspectAccount(body, a.UpstreamID, secret)
 		switch {

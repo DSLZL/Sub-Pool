@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -133,8 +134,46 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 	ledgerShown = true
 	mu.Unlock()
 	setTestWriteGrant(t, s, token, writeWallet, false)
-	reconciled, err := s.ReconcileWalletApplication(ctx, token, out.ID)
-	if err != nil || reconciled.State != "applied" || reconciled.Details.NativeAdjustment.LedgerID != "7" ||
+	if _, err = s.ReconcileWalletApplication(ctx, "", out.ID); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatal("native reconciliation accepted an unauthenticated request", err)
+	}
+	reader, err := s.auth.CreateUser(ctx, token, auth.UserCreate{
+		Username: "wallet-reader", Password: "WalletReader123", Enabled: true,
+		Grants: auth.Grants{Features: []string{"balances"}, AccountIDs: []string{}, ParticipantIDs: []string{p.ID}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, readerToken, err := s.auth.Login(ctx, reader.Username, "WalletReader123", netip.MustParseAddr("127.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.ReconcileWalletApplication(ctx, readerToken, out.ID); !errors.Is(err, auth.ErrForbidden) {
+		t.Fatal("wallet read permission authorized native reconciliation", err)
+	}
+	const origin = "http://127.0.0.1:3000"
+	boundary, err := auth.NewHandler(s.auth, origin, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &WalletApplicationsHandler{Service: s, Boundary: boundary}
+	const reconcilePath = "/api/v1/wallet-applications/reconcile"
+	body := `{"id":"` + out.ID + `"}`
+	for _, mode := range []string{"read", "management"} {
+		key, err := s.auth.IssueAPIKey(ctx, token, "reconciliation "+mode, mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response := machineCall(h, reconcilePath, body, key.Secret); response.Code != http.StatusForbidden {
+			t.Fatal("machine key reached native reconciliation", mode, response.Code)
+		}
+	}
+	response := serveJSON(t, h, http.MethodPost, origin+reconcilePath, body, jsonTestOptions{
+		origin: origin, cookie: &http.Cookie{Name: "sub_pool_dev_session", Value: token},
+	})
+	var reconciled WalletApplication
+	err = json.Unmarshal(response.Body.Bytes(), &reconciled)
+	if response.Code != http.StatusOK || err != nil || reconciled.State != "applied" || reconciled.Details.NativeAdjustment.LedgerID != "7" ||
 		reconciled.Details.NativeAdjustment.BalanceAfter == nil || *reconciled.Details.NativeAdjustment.BalanceAfter != "0.25" || reconciled.Details.EvaluatedBasisHash != basisHash {
 		t.Fatal("stock history and user read did not prove the exact request", reconciled, err)
 	}

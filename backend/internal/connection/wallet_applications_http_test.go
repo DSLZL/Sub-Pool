@@ -25,7 +25,7 @@ func TestWalletApplicationStrictHTTPRejectsFinancialOverrides(t *testing.T) {
 	}{
 		{"request", string(input), 200},
 		{"list", list, 200},
-		{"automation/history", `{"after":"0","limit":25}`, 200},
+		{"automation/history", `{}`, 404},
 		{"simulate", `{}`, 404},
 		{"reconcile", `{}`, 400},
 		{"request", strings.TrimSuffix(string(input), "}") + `,"target":"0"}`, 400},

@@ -187,4 +187,16 @@ func TestManagementKeyKeepsApplicationRejectedAndCorrelatesSafeActor(t *testing.
 	if f.calls.Load() != before {
 		t.Fatal("machine rejection/audit failure contacted native source")
 	}
+	archivedID := seedArchivedWalletApplication(t, f.db, f.p)
+	for _, secret := range []string{read.Secret, management.Secret} {
+		stored := machineCall(h, "/api/v1/wallet-applications/get", `{"id":"`+archivedID+`"}`, secret)
+		var archived WalletApplication
+		if stored.Code != http.StatusOK || json.Unmarshal(stored.Body.Bytes(), &archived) != nil || archived.ID != archivedID ||
+			archived.Unit != "simulated_wallet_usd" || archived.Simulation == nil || archived.Details == nil {
+			t.Fatal("retired simulated receipt disappeared from machine history", stored.Code)
+		}
+	}
+	if f.calls.Load() != before {
+		t.Fatal("machine readback contacted native source")
+	}
 }
