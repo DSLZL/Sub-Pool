@@ -21,6 +21,19 @@ var readProjectionTables = []string{"usage_fact_projections", "usage_projection_
 var beforeScheduledWalletExclusions = append(append([]string{}, beforeReadProjectionExclusions...), readProjectionTables...)
 var excludedTables = append(slices.Clone(beforeScheduledWalletExclusions), "weekly_wallet_recommendation_queue")
 
+const (
+	weeklyGroupsMigration                = "migrations/035_weekly_wallet_groups.sql"
+	nativeFinancialMigration             = "migrations/036_native_financial_notifications.sql"
+	streamingMigration                   = "migrations/037_streaming_backups.sql"
+	backgroundWorkersMigration           = "migrations/042_background_workers.sql"
+	usageProjectionMigration             = "migrations/043_usage_fact_projection.sql"
+	weeklyProjectionMigration            = "migrations/044_weekly_observation_projection.sql"
+	scheduledWalletMigration             = "migrations/046_scheduled_wallets.sql"
+	weeklyWalletCycleResolutionMigration = "migrations/048_weekly_wallet_cycle_resolutions.sql"
+	nativeFinancialSamples               = "native_wallet_financial_samples"
+	weeklyWalletCycleResolutionTable     = "weekly_wallet_cycle_resolutions"
+)
+
 func archiveExclusions(shape schema) []string {
 	if _, current := shape.Migrations[scheduledWalletMigration]; current {
 		return excludedTables
@@ -31,7 +44,10 @@ func archiveExclusions(shape schema) []string {
 	if _, current := shape.Migrations[backgroundWorkersMigration]; current {
 		return beforeReadProjectionExclusions
 	}
-	return beforeWorkerExclusions
+	if _, streamed := shape.Migrations[streamingMigration]; streamed {
+		return beforeWorkerExclusions
+	}
+	return legacyExcludedTables
 }
 
 var singletonTables = []string{"connection_config", "monitoring_config", "notification_config", "security_config", "system_settings", "wallet_automation"}
@@ -83,6 +99,17 @@ type schema struct {
 func ident(parts ...string) string        { return pgx.Identifier(parts).Sanitize() }
 func (s schema) table(name string) string { return ident(s.Namespace, name) }
 func tempTable(name string) string        { return ident("pg_temp", "sp_restore_"+name) }
+
+func archiveBusinessTables(shape schema) []string {
+	var tables []string
+	for _, name := range businessTables {
+		if _, exists := shape.Tables[name]; exists {
+			tables = append(tables, name)
+		}
+	}
+	return tables
+}
+
 func names(columns []column) []string {
 	result := make([]string, len(columns))
 	for i, c := range columns {
@@ -133,22 +160,7 @@ func readSchemaWithManifest(ctx context.Context, tx pgx.Tx, expected map[string]
 	if !reflect.DeepEqual(expected, s.Migrations) {
 		return s, ErrSchema
 	}
-	rows, err = tx.Query(ctx, `SELECT relname FROM pg_class WHERE relnamespace=$1::regnamespace AND relkind IN ('r','p','v','m','f') ORDER BY relname`, s.Namespace)
-	if err != nil {
-		return s, err
-	}
-	var actual []string
-	for rows.Next() {
-		var name string
-		if err = rows.Scan(&name); err != nil {
-			break
-		}
-		actual = append(actual, name)
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
+	actual, err := schemaTableNames(ctx, tx, s.Namespace)
 	if err != nil {
 		return s, err
 	}
@@ -163,14 +175,25 @@ func readSchemaWithManifest(ctx context.Context, tx pgx.Tx, expected map[string]
 	if !reflect.DeepEqual(actual, want) {
 		return s, ErrSchema
 	}
+	return describeSchema(ctx, tx, s, want)
+}
+
+func schemaTableNames(ctx context.Context, tx pgx.Tx, namespace string) ([]string, error) {
+	var tables []string
+	err := tx.QueryRow(ctx, `SELECT ARRAY(SELECT relname FROM pg_class WHERE relnamespace=$1::regnamespace
+		AND relkind IN ('r','p','v','m','f') ORDER BY relname)`, ident(namespace)).Scan(&tables)
+	return tables, err
+}
+
+func describeSchema(ctx context.Context, tx pgx.Tx, s schema, tables []string) (schema, error) {
 	normalize := func(value string) string {
 		value = strings.ReplaceAll(value, ident(s.Namespace)+".", "")
 		return strings.ReplaceAll(value, s.Namespace+".", "")
 	}
-	descriptors := make([]tableSchema, 0, len(want))
-	for _, name := range want {
+	descriptors := make([]tableSchema, 0, len(tables))
+	for _, name := range tables {
 		t := tableSchema{Name: name, Columns: []column{}, Primary: []string{}, Constraints: []string{}, Indexes: []string{}, Triggers: []string{}}
-		rows, err = tx.Query(ctx, `SELECT a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,a.attidentity::text,a.attgenerated::text,COALESCE(pg_get_expr(d.adbin,d.adrelid),'') FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum`, s.table(name))
+		rows, err := tx.Query(ctx, `SELECT a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,a.attidentity::text,a.attgenerated::text,COALESCE(pg_get_expr(d.adbin,d.adrelid),'') FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum`, s.table(name))
 		if err != nil {
 			return s, err
 		}
@@ -259,19 +282,12 @@ func readSchemaWithManifest(ctx context.Context, tx pgx.Tx, expected map[string]
 	return s, nil
 }
 
-func validateLegacyCandidate(ctx context.Context, tx pgx.Tx, shape schema, data snapshot) (snapshot, error) {
-	candidate, err := compatibleSnapshot(shape, data)
-	if err != nil {
-		return snapshot{}, err
-	}
-	return candidate, validateRows(ctx, tx, shape, candidate)
-}
-
 func validateRows(ctx context.Context, tx pgx.Tx, shape schema, data snapshot) error {
-	if data.Format != fileFormat || data.SchemaFingerprint != shape.Fingerprint || !reflect.DeepEqual(data.Migrations, shape.Migrations) || !reflect.DeepEqual(data.Excluded, archiveExclusions(shape)) || len(data.Tables) != len(businessTables) {
+	tables := archiveBusinessTables(shape)
+	if data.Format != fileFormat || data.SchemaFingerprint != shape.Fingerprint || !reflect.DeepEqual(data.Migrations, shape.Migrations) || !reflect.DeepEqual(data.Excluded, archiveExclusions(shape)) || len(data.Tables) != len(tables) {
 		return ErrSchema
 	}
-	for i, name := range businessTables {
+	for i, name := range tables {
 		t := data.Tables[i]
 		expected := shape.Tables[name]
 		if t.Name != name || !reflect.DeepEqual(t.Columns, names(expected.Columns)) || t.Rows == nil || len(t.Rows) > maxTableRows {
@@ -317,7 +333,7 @@ func insertCandidate(ctx context.Context, tx pgx.Tx, shape schema, name string, 
 
 func validateCandidate(ctx context.Context, tx pgx.Tx, shape schema, includeSecrets bool, sequences []sequenceNext) error {
 	// LIKE copies checks, indexes and uniqueness; foreign keys must refer to the candidate tables.
-	for _, name := range businessTables {
+	for _, name := range archiveBusinessTables(shape) {
 		rows, err := tx.Query(ctx, `SELECT c.conname,pg_get_constraintdef(c.oid,true),c.confrelid::regclass::text,r.relname FROM pg_constraint c JOIN pg_class r ON r.oid=c.confrelid WHERE c.conrelid=$1::regclass AND c.contype='f' ORDER BY c.conname`, shape.table(name))
 		if err != nil {
 			return err

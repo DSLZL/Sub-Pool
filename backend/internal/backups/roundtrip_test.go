@@ -288,7 +288,7 @@ func TestHistoricalProtectedMetadataStaysDownloadableAcrossBusinessSchemaGrowth(
 	delete(old.Migrations, "migrations/034_upstream_write_grants.sql")
 	delete(old.Migrations, "migrations/035_weekly_wallet_groups.sql")
 	delete(old.Migrations, nativeFinancialMigration)
-	delete(old.Migrations, weeklyIssuanceMigration)
+	delete(old.Migrations, "migrations/039_weekly_wallet_issuance.sql")
 	delete(old.Migrations, scheduledWalletMigration)
 	delete(old.Migrations, weeklyWalletCycleResolutionMigration)
 	old.SchemaFingerprint = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"

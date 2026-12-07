@@ -11,13 +11,11 @@ import (
 	"io"
 	"net/http/httptest"
 	"net/netip"
-	"os"
 	"slices"
 	"strconv"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/auth"
 	"sub-pool/backend/internal/connection"
 	"sub-pool/backend/internal/fakesub2api"
@@ -92,158 +90,55 @@ func downloadBytes(t *testing.T, f fixture, archiveID, planID string) []byte {
 func TestStreamPreIssuanceCatalogAndHistoryProtection(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
-	tx, err := f.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	current, err := readSchema(ctx, tx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	beforeWallets := dropScheduledWalletsForTest(t, tx, current)
-	beforeProjections, err := schemaBeforeReadProjections(beforeWallets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	beforeWorkers, err := schemaBeforeBackgroundWorkers(beforeProjections)
-	if err != nil {
-		t.Fatal(err)
-	}
-	beforeMonitoring, err := schemaBeforeBackgroundMonitoring(beforeWorkers)
-	if err != nil {
-		t.Fatal(err)
-	}
-	beforeBackgroundAuthority, err := schemaBeforeBackgroundAuthority(beforeMonitoring)
-	if err != nil {
-		t.Fatal(err)
-	}
-	previous, err := schemaBeforeWeeklyIssuance(beforeBackgroundAuthority)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = tx.Exec(ctx, `ALTER TABLE auth_users DROP COLUMN background_min_revision`); err != nil {
-		t.Fatal(err)
-	}
-	var raw bytes.Buffer
-	encoder, err := newStreamEncoder(&raw, f.s.key, fullScope)
-	if err != nil {
-		t.Fatal(err)
-	}
-	footer, err := captureStream(ctx, tx, previous, fullScope, true, encoder)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = encoder.finish(footer); err != nil {
-		t.Fatal(err)
-	}
-	if err = tx.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
-	legacy := raw.Bytes()
-	plan, err := f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(legacy))
+	raw := historicalStream(t, f, 38)
+	plan, err := f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(raw))
 	if err != nil || plan.State != "ready" {
 		t.Fatalf("current schema could not read a 038 protected archive: %s %v %v", plan.State, plan.Blockers, err)
 	}
 	seedEveryBusinessTable(t, f)
 	// Only the 039 ledgers should account for the protected-history blocker in this fixture.
 	exec(t, f.pool, `DELETE FROM weekly_wallet_groups; DELETE FROM weekly_wallet_allocations`)
-	plan, err = f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(legacy))
+	plan, err = f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(raw))
 	if err != nil || plan.State != "blocked" || !slices.Contains(plan.Blockers, "WEEKLY_WALLET_HISTORY_CHANGED") {
 		t.Fatalf("038 archive erased confirmed issuance history: %s %v %v", plan.State, plan.Blockers, err)
 	}
 }
 
 func TestRestoreArchivesBeforeBackgroundAuthority(t *testing.T) {
-	f := setup(t)
-	ctx := context.Background()
-	exec(t, f.pool, `UPDATE auth_users SET revision=7 WHERE id=$1`, f.admin.ID)
-	tx, err := f.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	current, err := readSchema(ctx, tx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	beforeWallets := dropScheduledWalletsForTest(t, tx, current)
-	beforeProjections, err := schemaBeforeReadProjections(beforeWallets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	beforeWorkers, err := schemaBeforeBackgroundWorkers(beforeProjections)
-	if err != nil {
-		t.Fatal(err)
-	}
-	beforeMonitoring, err := schemaBeforeBackgroundMonitoring(beforeWorkers)
-	if err != nil {
-		t.Fatal(err)
-	}
-	projected, err := schemaBeforeBackgroundAuthority(beforeMonitoring)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dropReadProjectionsForTest(t, tx)
-	if _, err = tx.Exec(ctx, `DROP TABLE background_work_claims,upstream_request_budgets;
-		DELETE FROM schema_migrations WHERE name IN ('migrations/042_background_workers.sql','migrations/041_background_monitoring.sql','migrations/040_background_authority.sql');
-		ALTER TABLE auth_users DROP COLUMN background_min_revision;
-		ALTER TABLE monitoring_worker DROP COLUMN setup_state, DROP COLUMN background_results`); err != nil {
-		t.Fatal(err)
-	}
-	previous, err := readSchemaWithManifest(ctx, tx, projected.Migrations)
-	if err != nil || previous.Fingerprint != projected.Fingerprint {
-		t.Fatal("historical catalog projection diverged from the database", err)
-	}
-	legacy, err := captureLegacySnapshot(ctx, tx, previous)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var archive bytes.Buffer
-	encoder, err := newStreamEncoder(&archive, f.s.key, fullScope)
-	if err != nil {
-		t.Fatal(err)
-	}
-	footer, err := captureStream(ctx, tx, previous, fullScope, true, encoder)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = encoder.finish(footer); err != nil {
-		t.Fatal(err)
-	}
-	if err = tx.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
-	converted, err := compatibleSnapshot(current, legacy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	candidate, err := f.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer candidate.Rollback(ctx)
-	if err = validateRows(ctx, candidate, current, converted); err != nil {
-		t.Fatal("legacy JSON candidate was rejected", err)
-	}
-	var minimum int64
-	if err = candidate.QueryRow(ctx, `SELECT background_min_revision FROM `+tempTable("auth_users")+` WHERE id=$1`, f.admin.ID).Scan(&minimum); err != nil || minimum != 7 {
-		t.Fatal("legacy JSON widened background authority", minimum, err)
-	}
-	if err = candidate.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
-	plan, err := f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(archive.Bytes()))
-	if err != nil || plan.State != "ready" || plan.BeforeArchiveID == nil {
-		t.Fatal("previous streamed archive was rejected", plan.State, plan.Blockers, err)
-	}
-	downloadBytes(t, f, *plan.BeforeArchiveID, plan.ID)
-	plan, err = f.s.Apply(ctx, f.token, ApplyInput{plan.ID, plan.TargetBasis, true})
-	if err != nil || plan.State != "applied" {
-		t.Fatal("previous streamed archive did not restore", plan.State, err)
-	}
-	if err = f.pool.QueryRow(ctx, `SELECT background_min_revision FROM auth_users WHERE id=$1`, f.admin.ID).Scan(&minimum); err != nil || minimum != 7 {
-		t.Fatal("stream restore widened background authority", minimum, err)
+	for _, format := range []string{fileFormat, streamFormat} {
+		t.Run(format, func(t *testing.T) {
+			f := setup(t)
+			ctx := context.Background()
+			exec(t, f.pool, `UPDATE auth_users SET revision=7 WHERE id=$1`, f.admin.ID)
+			tx, err := f.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx)
+			source := historicalFixture(t, ctx, tx, 39)
+			var raw []byte
+			if format == fileFormat {
+				snap, err := captureLegacySnapshot(ctx, tx, source)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw = encodeLegacyForTest(t, f.s, snap)
+			} else {
+				raw = encodeHistoricalStream(t, ctx, tx, source, fullScope, archiveExclusions(source))
+			}
+			if err = tx.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			plan := preflight(t, f, raw)
+			plan, err = f.s.Apply(ctx, f.token, ApplyInput{plan.ID, plan.TargetBasis, true})
+			if err != nil || plan.State != "applied" {
+				t.Fatal("previous archive did not restore", plan.State, err)
+			}
+			var minimum int64
+			if err = f.pool.QueryRow(ctx, `SELECT background_min_revision FROM auth_users WHERE id=$1`, f.admin.ID).Scan(&minimum); err != nil || minimum != 7 {
+				t.Fatal("historical restore widened background authority", minimum, err)
+			}
+		})
 	}
 }
 
@@ -272,11 +167,7 @@ func TestHistoricalRestoreRevokesLegacyDefaultCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	current, err := readSchema(ctx, tx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	previous := dropWeeklyCycleResolutionsForTest(t, tx, current)
+	previous := historicalFixture(t, ctx, tx, 47)
 	salt := bytes.Repeat([]byte{17}, 16)
 	key, err := pbkdf2.Key(sha256.New, "admin", salt, 600000, 32)
 	if err != nil {
@@ -287,23 +178,12 @@ func TestHistoricalRestoreRevokesLegacyDefaultCredential(t *testing.T) {
 	if _, err = tx.Exec(ctx, `UPDATE auth_users SET password_hash=$2 WHERE id=$1`, f.admin.ID, legacy); err != nil {
 		t.Fatal(err)
 	}
-	var archive bytes.Buffer
-	encoder, err := newStreamEncoder(&archive, f.s.key, fullScope)
-	if err != nil {
-		t.Fatal(err)
-	}
-	footer, err := captureStream(ctx, tx, previous, fullScope, true, encoder)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = encoder.finish(footer); err != nil {
-		t.Fatal(err)
-	}
+	archive := encodeHistoricalStream(t, ctx, tx, previous, fullScope, archiveExclusions(previous))
 	if err = tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
 
-	plan, err := f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(archive.Bytes()))
+	plan, err := f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(archive))
 	if err != nil || plan.State != "ready" || plan.BeforeArchiveID == nil {
 		t.Fatal("historical candidate was not accepted", plan.State, plan.Blockers, err)
 	}
@@ -340,76 +220,6 @@ func TestHistoricalRestoreRevokesLegacyDefaultCredential(t *testing.T) {
 	}
 }
 
-func dropWeeklyCycleResolutionsForTest(t *testing.T, tx pgx.Tx, shape schema) schema {
-	t.Helper()
-	previous, err := schemaBeforeWeeklyCycleResolutions(shape)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = tx.Exec(context.Background(), `DROP TABLE IF EXISTS weekly_wallet_cycle_resolutions`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = tx.Exec(context.Background(), `DELETE FROM schema_migrations WHERE name=$1`, weeklyWalletCycleResolutionMigration); err != nil {
-		t.Fatal(err)
-	}
-	return previous
-}
-
-func dropWeeklyCalibrationForTest(t *testing.T, tx pgx.Tx, shape schema) schema {
-	t.Helper()
-	if _, exists := shape.Migrations[weeklyWalletCycleResolutionMigration]; exists {
-		shape = dropWeeklyCycleResolutionsForTest(t, tx, shape)
-	}
-	if _, exists := shape.Migrations[weeklyCalibrationMigration]; !exists {
-		return shape
-	}
-	previous, err := schemaBeforeWeeklyCalibration(shape)
-	if err != nil {
-		t.Fatal(err)
-	}
-	original, err := os.ReadFile("../database/migrations/039_weekly_wallet_issuance.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	start := bytes.Index(original, []byte("ALTER TABLE wallet_application_results DROP CONSTRAINT"))
-	end := bytes.Index(original, []byte("CREATE UNIQUE INDEX"))
-	if start < 0 || end <= start {
-		t.Fatal("missing the original receipt constraint")
-	}
-	if _, err = tx.Exec(context.Background(), `ALTER TABLE weekly_wallet_issuance_phases DROP CONSTRAINT weekly_wallet_issuance_phases_phase_check,
-		ADD CONSTRAINT weekly_wallet_issuance_phases_phase_check CHECK (phase IN ('advance','settlement'));
-		DELETE FROM schema_migrations WHERE name='migrations/047_weekly_wallet_calibration.sql';`+string(original[start:end])); err != nil {
-		t.Fatal(err)
-	}
-	return previous
-}
-
-func dropScheduledWalletsForTest(t *testing.T, tx pgx.Tx, shape schema) schema {
-	t.Helper()
-	shape = dropWeeklyCalibrationForTest(t, tx, shape)
-	previous, err := schemaBeforeScheduledWallets(shape)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = tx.Exec(context.Background(), `DROP TABLE weekly_wallet_recommendation_queue,weekly_wallet_recommendations;
-		ALTER TABLE wallet_reads DROP COLUMN "trigger";
-		ALTER TABLE background_work_claims DROP CONSTRAINT background_work_claims_kind_check,
-			ADD CONSTRAINT background_work_claims_kind_check CHECK (kind IN ('leader', 'usage', 'estimate', 'issuance'));
-		DELETE FROM schema_migrations WHERE name='migrations/046_scheduled_wallets.sql'`); err != nil {
-		t.Fatal(err)
-	}
-	return previous
-}
-
-func dropReadProjectionsForTest(t *testing.T, tx pgx.Tx) {
-	t.Helper()
-	if _, err := tx.Exec(context.Background(), `DROP TABLE usage_fact_projections,usage_projection_progress,
-		weekly_observation_checkpoints,weekly_observation_projections;
-		DELETE FROM schema_migrations WHERE name IN ('migrations/043_usage_fact_projection.sql','migrations/044_weekly_observation_projection.sql','migrations/045_usage_segment_summary.sql')`); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func testRestorePreviousWorkerCatalog(t *testing.T, migration int) {
 	f := setup(t)
 	ctx := context.Background()
@@ -435,103 +245,8 @@ func testRestorePreviousWorkerCatalog(t *testing.T, migration int) {
 		INSERT INTO background_work_claims(kind,work_key,generation,token) VALUES('usage','old-work','old','token');
 		INSERT INTO upstream_request_budgets(origin,max_in_flight,requests_per_second,retry_at)
 			VALUES('http://127.0.0.1:80',4,10,'2099-12-31T00:00:00Z')`)
-	tx, err := f.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	current, err := readSchema(ctx, tx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	previous := dropWeeklyCycleResolutionsForTest(t, tx, current)
-	if migration < 47 {
-		previous = dropWeeklyCalibrationForTest(t, tx, previous)
-	}
-	if migration < 46 {
-		previous = dropScheduledWalletsForTest(t, tx, previous)
-	}
-	if migration < 45 {
-		previous, err = schemaBeforeUsageSegments(previous)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	if migration < 44 {
-		previous, err = schemaBeforeReadProjections(previous)
-		if err != nil {
-			t.Fatal(err)
-		}
-		dropReadProjectionsForTest(t, tx)
-	} else if migration < 45 {
-		if _, err = tx.Exec(ctx, `ALTER TABLE usage_projection_progress DROP COLUMN segment_bounds, DROP COLUMN segment_summary;
-			DELETE FROM schema_migrations WHERE name='migrations/045_usage_segment_summary.sql'`); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if migration < 42 {
-		previous, err = schemaBeforeBackgroundWorkers(previous)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err = tx.Exec(ctx, `DROP TABLE background_work_claims,upstream_request_budgets;
-			DELETE FROM schema_migrations WHERE name='migrations/042_background_workers.sql'`); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if migration < 41 {
-		previous, err = schemaBeforeBackgroundMonitoring(previous)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err = tx.Exec(ctx, `ALTER TABLE monitoring_worker DROP COLUMN setup_state, DROP COLUMN background_results;
-			DELETE FROM schema_migrations WHERE name='migrations/041_background_monitoring.sql'`); err != nil {
-			t.Fatal(err)
-		}
-	}
-	historical, err := readSchemaWithManifest(ctx, tx, previous.Migrations)
-	if err != nil || historical.Fingerprint != previous.Fingerprint {
-		t.Fatal("historical catalog projection diverged from the database", err)
-	}
-	legacy, err := captureLegacySnapshot(ctx, tx, previous)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var archive bytes.Buffer
-	encoder, err := newStreamEncoder(&archive, f.s.key, fullScope)
-	if err != nil {
-		t.Fatal(err)
-	}
-	footer, err := captureStream(ctx, tx, previous, fullScope, true, encoder)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = encoder.finish(footer); err != nil {
-		t.Fatal(err)
-	}
-	if err = tx.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
-	converted, err := compatibleSnapshot(current, legacy)
-	if err != nil {
-		t.Fatal("historical JSON manifest was rejected", err)
-	}
-	candidate, err := f.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer candidate.Rollback(ctx)
-	if err = validateRows(ctx, candidate, current, converted); err != nil {
-		t.Fatal("historical JSON candidate was rejected", err)
-	}
-	if err = candidate.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
-	legacy.Migrations[backgroundAuthorityMigration] = "wrong"
-	if _, err = compatibleSnapshot(current, legacy); err == nil {
-		t.Fatal("accepted an incompatible manifest with the same business fingerprint")
-	}
-	plan, err := f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(archive.Bytes()))
+	archive := historicalStream(t, f, migration)
+	plan, err := f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(archive))
 	if err != nil || plan.State != "ready" || plan.BeforeArchiveID == nil {
 		t.Fatal("historical stream was rejected", plan.State, plan.Blockers, err)
 	}

@@ -256,15 +256,13 @@ func (s *Service) checkBeforeArchive(ctx context.Context, tx pgx.Tx, shape schem
 		return "", err
 	}
 	if before.SchemaFingerprint != shape.Fingerprint && len(before.Tables) == len(businessTables) {
-		if _, err = compatibleSnapshot(shape, before); err != nil {
-			return "", err
-		}
-		current.SchemaFingerprint, current.Migrations, current.Excluded = before.SchemaFingerprint, before.Migrations, before.Excluded
+		return "", ErrSchema
 	}
 	return basis(current), nil
 }
 
 func importOrder(ctx context.Context, tx pgx.Tx, shape schema) ([]string, error) {
+	tables := archiveBusinessTables(shape)
 	rows, err := tx.Query(ctx, `SELECT c.relname,r.relname FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_class r ON r.oid=k.confrelid WHERE n.nspname=$1 AND k.contype='f' ORDER BY c.relname,r.relname`, shape.Namespace)
 	if err != nil {
 		return nil, err
@@ -275,10 +273,10 @@ func importOrder(ctx context.Context, tx pgx.Tx, shape schema) ([]string, error)
 		if err = rows.Scan(&name, &parent); err != nil {
 			break
 		}
-		if !slices.Contains(businessTables, name) {
+		if !slices.Contains(tables, name) {
 			continue
 		}
-		if !slices.Contains(businessTables, parent) {
+		if !slices.Contains(tables, parent) {
 			err = ErrSchema
 			break
 		}
@@ -295,9 +293,9 @@ func importOrder(ctx context.Context, tx pgx.Tx, shape schema) ([]string, error)
 	}
 	result := []string{}
 	seen := map[string]bool{}
-	for len(result) < len(businessTables) {
+	for len(result) < len(tables) {
 		progress := false
-		for _, name := range businessTables {
+		for _, name := range tables {
 			if seen[name] {
 				continue
 			}
@@ -348,26 +346,11 @@ func (s *Service) replace(ctx context.Context, conn *pgxpool.Conn, shape schema,
 	if _, err = tx.Exec(ctx, `TRUNCATE TABLE `+strings.Join(all, ",")); err != nil {
 		return err
 	}
-	for _, name := range order {
-		columns := columnSQL(names(shape.Tables[name].Columns))
-		if _, err = tx.Exec(ctx, `INSERT INTO `+shape.table(name)+` (`+columns+`) OVERRIDING SYSTEM VALUE SELECT `+columns+` FROM `+tempTable(name)); err != nil {
-			return err
-		}
+	if err = copyArchiveRows(ctx, tx, shape, order, tempTable, shape.table); err != nil {
+		return err
 	}
-	for _, seq := range footer.Sequences {
-		var name string
-		for _, c := range shape.Tables[seq.Table].Columns {
-			if c.Name == seq.Column && c.Sequence != nil {
-				name = c.Sequence.Name
-			}
-		}
-		if name == "" {
-			return ErrSchema
-		}
-		// Native ALTER SEQUENCE is transactional; a failed replacement cannot consume the old sequence.
-		if _, err = tx.Exec(ctx, `ALTER SEQUENCE `+ident(shape.Namespace, name)+` RESTART WITH `+seq.Next); err != nil {
-			return err
-		}
+	if err = restartSequences(ctx, tx, shape, footer.Sequences); err != nil {
+		return err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE connection_config SET revision=revision+1,diagnostic=NULL,reverification_required=(secret IS NOT NULL),saved_at=clock_timestamp(); UPDATE monitoring_config SET enabled=false,usage_enabled=false,revision=revision+1,saved_at=clock_timestamp(); UPDATE usage_day_jobs SET state=CASE WHEN scheduled THEN 'queued' ELSE 'blocked' END,reason='RESTORE_INVALIDATED',revision=revision+1 WHERE state<>'complete'; UPDATE notification_config SET enabled=false,financial_enabled=false,native_source_id=NULL,revision=revision+1,saved_at=clock_timestamp(); UPDATE monitoring_worker SET heartbeat_at=NULL,setup_state='complete',background_results='{}'::jsonb; UPDATE auth_api_keys SET revoked_at=COALESCE(revoked_at,GREATEST(clock_timestamp(),created_at)),revision=revision+1; UPDATE maintenance_plans SET state='expired',reason='RESTORE_INVALIDATED',finished_at=clock_timestamp() WHERE state='ready'`); err != nil {
 		return err

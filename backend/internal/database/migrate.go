@@ -112,12 +112,47 @@ func apply(ctx context.Context, pool *pgxpool.Pool, source fs.FS) error {
 	if err != nil {
 		return err
 	}
+	if err = applyMigrationFiles(ctx, tx, files, known, true); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// ReplayMigrations applies an exact embedded prefix in the current session's temporary schema.
+func ReplayMigrations(ctx context.Context, tx pgx.Tx, target map[string]string) error {
+	files, known, err := readMigrations(migrations)
+	if err != nil {
+		return err
+	}
+	if len(target) == 0 || len(target) > len(files) {
+		return ErrMigrationMismatch
+	}
+	files = files[:len(target)]
+	for _, file := range files {
+		if target[file.name] != known[file.name] {
+			return ErrMigrationMismatch
+		}
+	}
+	var isolated bool
+	if err = tx.QueryRow(ctx, `SELECT current_setting('search_path')='pg_temp'`).Scan(&isolated); err != nil {
+		return err
+	}
+	if !isolated {
+		return errors.New("migration replay requires an isolated search path")
+	}
+	if _, err = tx.Exec(ctx, `CREATE TEMP TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, digest text NOT NULL) ON COMMIT DROP`); err != nil {
+		return err
+	}
+	return applyMigrationFiles(ctx, tx, files, target, false)
+}
+
+func applyMigrationFiles(ctx context.Context, tx pgx.Tx, files []migrationFile, known map[string]string, live bool) error {
 	var upgrading, projectionUpgradeChecked bool
 	for _, file := range files {
 		name := file.name
 		digest := known[name]
 		var applied string
-		err = tx.QueryRow(ctx, `SELECT digest FROM schema_migrations WHERE name=$1`, name).Scan(&applied)
+		err := tx.QueryRow(ctx, `SELECT digest FROM schema_migrations WHERE name=$1`, name).Scan(&applied)
 		if err == nil {
 			upgrading = true
 			if applied != digest {
@@ -129,7 +164,7 @@ func apply(ctx context.Context, pool *pgxpool.Pool, source fs.FS) error {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		if upgrading && !projectionUpgradeChecked &&
+		if live && upgrading && !projectionUpgradeChecked &&
 			(name == "migrations/043_usage_fact_projection.sql" || name == "migrations/044_weekly_observation_projection.sql") {
 			if err := checkProjectionUpgrade(ctx, tx); err != nil {
 				return err
@@ -144,14 +179,14 @@ func apply(ctx context.Context, pool *pgxpool.Pool, source fs.FS) error {
 			return err
 		}
 	}
-	if err = checkMigrations(ctx, tx, known); err != nil {
+	if err := checkMigrations(ctx, tx, known); err != nil {
 		if errors.Is(err, ErrMigrationMismatch) {
 			telemetry.Error(ctx, "migration_version", ErrMigrationMismatch)
 			return errors.New("database migration version is newer than this service")
 		}
 		return err
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func checkProjectionUpgrade(ctx context.Context, tx pgx.Tx) error {

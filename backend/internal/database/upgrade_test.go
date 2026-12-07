@@ -7,6 +7,7 @@ import (
 	"testing/fstest"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"sub-pool/backend/internal/testdb"
 )
 
@@ -56,6 +57,45 @@ func TestBackgroundAuthorityMigrationCopiesCurrentRevision(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT revision,background_min_revision FROM auth_users WHERE id=$1`, admin).
 		Scan(&revision, &minimum); err != nil || revision != 8 || minimum != 7 {
 		t.Fatal("migration repeat changed the existing authority boundary", revision, minimum, err)
+	}
+}
+
+func TestProjectionUpgradeKeepsItsLiveRuntimeGuard(t *testing.T) {
+	for _, next := range []string{"043_usage_fact_projection.sql", "044_weekly_observation_projection.sql"} {
+		t.Run(next, func(t *testing.T) {
+			ctx := t.Context()
+			pool := testdb.Open(t)
+			prefix := migrationsBefore(t, next)
+			if err := apply(ctx, pool, prefix); err != nil {
+				t.Fatal(err)
+			}
+			otherConfig := pool.Config()
+			otherConfig.ConnConfig.RuntimeParams["application_name"] = "sub-pool-projection-guard-fixture"
+			other, err := pgxpool.NewWithConfig(ctx, otherConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+			runtime, err := NewRuntime(ctx, other)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer runtime.Close()
+			if err = Migrate(ctx, pool); !errors.Is(err, ErrRuntimeBusy) {
+				t.Fatal("projection upgrade proceeded with another runtime present", err)
+			}
+			_, known, err := readMigrations(prefix)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = CheckMigrations(ctx, pool, known); err != nil {
+				t.Fatal("denied upgrade changed the live ledger", err)
+			}
+			runtime.Close()
+			if err = Migrate(ctx, pool); err != nil {
+				t.Fatal("projection upgrade was blocked after the runtime closed", err)
+			}
+		})
 	}
 }
 

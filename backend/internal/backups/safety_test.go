@@ -18,10 +18,10 @@ func TestFailedReplacementKeepsEveryCurrentRowAndSequence(t *testing.T) {
 	seedEveryBusinessTable(t, f)
 	// Force the replacement to fail after restoring rows and restarting sequences.
 	exec(t, f.pool, `UPDATE auth_api_keys SET revision=9223372036854775807`)
-	archive := export(t, f, true)
+	raw := historicalStream(t, f, 47)
 	exec(t, f.pool, `UPDATE system_settings SET timezone='Asia/Taipei';
 		ALTER SEQUENCE usage_captures_id_seq RESTART WITH 9007199254741000`)
-	p := preflight(t, f, downloadBytes(t, f, archive.ID, ""))
+	p := preflight(t, f, raw)
 	before := currentSnapshot(t, f)
 	out, err := f.s.Apply(context.Background(), f.token, ApplyInput{p.ID, p.TargetBasis, true})
 	if err != nil || out.State != "failed" || out.Reason != "RESTORE_FAILED" {

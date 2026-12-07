@@ -76,11 +76,12 @@ func (s *Service) loadArchiveCandidate(ctx context.Context, tx pgx.Tx, shape sch
 		if err != nil {
 			return streamFooter{}, err
 		}
-		candidate, err := validateLegacyCandidate(ctx, tx, shape, data)
-		if err != nil {
-			return streamFooter{}, err
-		}
-		return streamFooter{Manifest: manifest(data), Sequences: candidate.Sequences}, nil
+		return prepareArchiveCandidate(ctx, tx, shape, data.SchemaFingerprint, data.Format, data.Migrations, func(source schema) (streamFooter, error) {
+			if err := validateRows(ctx, tx, source, data); err != nil {
+				return streamFooter{}, err
+			}
+			return streamFooter{Manifest: manifest(data), Sequences: data.Sequences}, nil
+		})
 	default:
 		if strings.HasPrefix(string(header), "SUB-POOL-PG-BACKUP/") {
 			return streamFooter{}, ErrSchema

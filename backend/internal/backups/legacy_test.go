@@ -10,17 +10,22 @@ import (
 	"sub-pool/backend/internal/secretbox"
 )
 
-func storeLegacyArchive(t *testing.T, f fixture, kind string, data snapshot) (string, []byte) {
+func encodeLegacyForTest(t *testing.T, s *Service, data snapshot) []byte {
 	t.Helper()
 	body, err := json.Marshal(data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealed, err := secretbox.Seal(f.s.aead, body, []byte(fileHeader))
+	sealed, err := secretbox.Seal(s.aead, body, []byte(fileHeader))
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := fileHeader + base64.StdEncoding.EncodeToString(sealed) + "\n"
+	return []byte(fileHeader + base64.StdEncoding.EncodeToString(sealed) + "\n")
+}
+
+func storeLegacyArchive(t *testing.T, f fixture, kind string, data snapshot) (string, []byte) {
+	t.Helper()
+	raw := encodeLegacyForTest(t, f.s, data)
 	metadata, err := json.Marshal(manifest(data))
 	if err != nil {
 		t.Fatal(err)
@@ -29,8 +34,8 @@ func storeLegacyArchive(t *testing.T, f fixture, kind string, data snapshot) (st
 	exec(t, f.pool, `INSERT INTO backup_archives
 		(id,kind,created_at,actor_id,actor_username,include_secrets,source_cutoff,file_sha256,file,manifest)
 		VALUES($1,$2,clock_timestamp(),$3,$4,$5,$6,$7,$8,$9)`,
-		archiveID, kind, f.admin.ID, f.admin.Username, data.IncludeSecrets, data.CreatedAt, hash([]byte(raw)), raw, metadata)
-	return archiveID, []byte(raw)
+		archiveID, kind, f.admin.ID, f.admin.Username, data.IncludeSecrets, data.CreatedAt, hash(raw), string(raw), metadata)
+	return archiveID, raw
 }
 
 func TestStoredV1ArchiveAndReadyPlanRemainUsable(t *testing.T) {

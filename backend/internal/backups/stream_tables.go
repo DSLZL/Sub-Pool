@@ -205,35 +205,27 @@ func (s *Service) loadStreamCandidate(ctx context.Context, tx pgx.Tx, shape sche
 	if json.Unmarshal(header, &meta) != nil {
 		return footer, ErrInvalid
 	}
-	sourceShape := shape
-	for _, previous := range []func(schema) (schema, error){schemaBeforeWeeklyCycleResolutions, schemaBeforeWeeklyCalibration, schemaBeforeScheduledWallets, schemaBeforeUsageSegments, schemaBeforeReadProjections, schemaBeforeBackgroundWorkers, schemaBeforeBackgroundMonitoring, schemaBeforeBackgroundAuthority, schemaBeforeWeeklyIssuance, schemaBeforeSourceExpiry} {
-		if meta.SchemaFingerprint == sourceShape.Fingerprint && reflect.DeepEqual(meta.Migrations, sourceShape.Migrations) {
-			break
-		}
-		sourceShape, err = previous(sourceShape)
-		if err != nil {
-			return footer, err
-		}
-	}
-	if meta.SchemaFingerprint != sourceShape.Fingerprint || !reflect.DeepEqual(meta.Migrations, sourceShape.Migrations) {
-		return footer, ErrSchema
-	}
 	canonical, _ := json.Marshal(meta)
 	if !bytes.Equal(canonical, header) {
 		return footer, ErrInvalid
 	}
+	return prepareArchiveCandidate(ctx, tx, shape, meta.SchemaFingerprint, streamFormat, meta.Migrations, func(source schema) (streamFooter, error) {
+		return loadStreamRows(ctx, tx, source, decoder, body, func() string { return hex.EncodeToString(digest.Sum(nil)) }, maxBytes)
+	})
+}
 
+func loadStreamRows(ctx context.Context, tx pgx.Tx, shape schema, decoder *streamDecoder, body io.Reader, digest func() string, maxBytes int64) (streamFooter, error) {
+	var footer streamFooter
 	counts := []TableCount{}
 	var total int64
-	for _, name := range businessTables {
-		if err = createCandidate(ctx, tx, shape, name); err != nil {
+	for _, name := range archiveBusinessTables(shape) {
+		if err := createCandidate(ctx, tx, shape, name); err != nil {
 			return footer, err
 		}
-		sourceTable, exists := sourceShape.Tables[name]
-		if !exists || !included(decoder.scope, name) {
+		if !included(decoder.scope, name) {
 			continue
 		}
-		count, err := readCandidateTable(ctx, tx, shape, name, names(sourceTable.Columns), body, maxBytes)
+		count, err := readCandidateTable(ctx, tx, shape, name, names(shape.Tables[name].Columns), body, maxBytes)
 		if err != nil {
 			return footer, err
 		}
@@ -244,16 +236,16 @@ func (s *Service) loadStreamCandidate(ctx context.Context, tx pgx.Tx, shape sche
 		counts = append(counts, TableCount{Name: name, Rows: strconv.FormatInt(count, 10)})
 	}
 
-	footer, err = decoder.finish()
+	footer, err := decoder.finish()
 	if err != nil {
 		return footer, err
 	}
 	m := footer.Manifest
-	if m.Format != streamFormat || m.Scope != decoder.scope || m.SchemaFingerprint != meta.SchemaFingerprint ||
-		!reflect.DeepEqual(footer.Migrations, meta.Migrations) || !reflect.DeepEqual(m.Excluded, archiveExclusions(sourceShape)) ||
+	if m.Format != streamFormat || m.Scope != decoder.scope || m.SchemaFingerprint != shape.Fingerprint ||
+		!reflect.DeepEqual(footer.Migrations, shape.Migrations) || !reflect.DeepEqual(m.Excluded, archiveExclusions(shape)) ||
 		m.Rows != strconv.FormatInt(total, 10) || !reflect.DeepEqual(m.Tables, counts) ||
 		m.SourceCutoff.Location() != time.UTC || m.SourceCutoff.Year() < 1970 || m.SourceCutoff.Year() > 9998 ||
-		footer.BodySHA256 != hex.EncodeToString(digest.Sum(nil)) || footer.Pending == nil ||
+		footer.BodySHA256 != digest() || footer.Pending == nil ||
 		m.Scope == fullScope && len(footer.Pending) != 0 || footer.Sequences == nil {
 		return footer, ErrInvalid
 	}
@@ -267,18 +259,9 @@ func (s *Service) loadStreamCandidate(ctx context.Context, tx pgx.Tx, shape sche
 			return footer, ErrInvalid
 		}
 	}
-	sequences, err := completeSequences(sourceShape, m.Scope, footer.Sequences)
+	sequences, err := completeSequences(shape, m.Scope, footer.Sequences)
 	if err != nil {
 		return footer, err
-	}
-	if _, exists := sourceShape.Tables["weekly_wallet_issuances"]; !exists {
-		sequence := shape.Tables["weekly_wallet_issuances"].Columns[0].Sequence
-		sequences = append(sequences, sequenceNext{Table: "weekly_wallet_issuances", Column: "id", Next: sequence.Start})
-	}
-	if shape.Migrations[backgroundAuthorityMigration] != "" && sourceShape.Migrations[backgroundAuthorityMigration] == "" {
-		if _, err = tx.Exec(ctx, `UPDATE `+tempTable("auth_users")+` SET background_min_revision=revision`); err != nil {
-			return footer, err
-		}
 	}
 	if err = validateCandidate(ctx, tx, shape, m.IncludeSecrets, sequences); err != nil {
 		return footer, err

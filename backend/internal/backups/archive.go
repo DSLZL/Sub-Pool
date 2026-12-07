@@ -229,7 +229,7 @@ func basis(data snapshot) string {
 
 func validateSequences(ctx context.Context, tx pgx.Tx, shape schema, data snapshot) error {
 	i := 0
-	for _, name := range businessTables {
+	for _, name := range archiveBusinessTables(shape) {
 		for _, c := range shape.Tables[name].Columns {
 			if c.Sequence == nil {
 				continue
