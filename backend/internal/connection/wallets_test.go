@@ -463,38 +463,6 @@ func TestWalletConcurrentExpectedHeadAndReadLockExpiry(t *testing.T) {
 	}
 }
 
-func TestWalletBasisExpiryAndEvidenceLimitNeverCreateMoney(t *testing.T) {
-	now := time.Date(2026, 11, 7, 8, 0, 0, 0, time.UTC)
-	source, binding := "source", "1"
-	sourceAt, oldest := now.Add(-10*time.Second), now.Add(-20*time.Second)
-	e := &EstimateSnapshot{
-		Configuration:  EstimateConfiguration{Revision: "1", Assumptions: &EstimateAssumptions{SourceID: source, ConnectionRevision: "1", AccountRevision: "1", SourceMode: "passive"}},
-		PolicyRevision: "1", ManagementRevision: "1", ObservationHead: "1", CaptureHead: "0", State: "evidence_incomplete",
-		Windows: []EstimateWindow{{SourceAt: &sourceAt, OldestSampleAt: &oldest, Period: &ObservationPeriod{EndAt: now.Add(30 * time.Second)}}},
-	}
-	b := walletBasis{ParticipantRevision: "1", BindingID: binding, SourceID: source, Enabled: true, CurrentSource: &source, ConnectionRevision: "1", PolicyRevision: "1", StaleAfterSeconds: 60,
-		Sources: []walletSource{{AccountID: "account", Revision: "1", SourceID: source, SourceMode: "passive", IdentityState: "verified", ReadState: "available", ObservedConnection: "1", EstimateRevision: "1", ManagementRevision: "1", ObservationHead: "1", CaptureHead: "0", Estimate: e,
-			Contract: &walletContract{ID: "1", SourceID: source, ConnectionRevision: "1", BindingID: &binding, Enabled: true}}}}
-	fresh := walletRecommendation(b, "member", now)
-	if fresh.ExpiresAt == nil || !fresh.ExpiresAt.Equal(now.Add(30*time.Second)) || fresh.Contributions[0].EstimateState != "evidence_incomplete" || fresh.Target != nil || fresh.Complete || fresh.Applicable {
-		t.Fatal("unqualified inputs created money or lost earliest expiry", fresh)
-	}
-	stale := walletRecommendation(b, "member", now.Add(61*time.Second))
-	if stale.BasisHash != fresh.BasisHash || stale.ExpiresAt != nil || stale.Contributions[0].EstimateState != "source_stale" || stale.Target != nil {
-		t.Fatal("time expiry rewrote provenance or retained current evidence", stale)
-	}
-	b.Sources[0].CaptureHead = "2"
-	changed := walletRecommendation(b, "member", now)
-	if changed.BasisHash == fresh.BasisHash || changed.Contributions[0].EstimateState != "recalculation_required" {
-		t.Fatal("new capture did not invalidate the saved estimate", changed)
-	}
-	b.Sources = make([]walletSource, 10001)
-	limited := walletRecommendation(b, "member", now)
-	if limited.Global.State != "evidence_limit" || limited.Global.SourceCount != 10001 || len(limited.Contributions) != 0 || limited.Target != nil || limited.Applicable {
-		t.Fatal("source overflow did not return an unknown target", limited.Global)
-	}
-}
-
 func TestWalletBasisRetainsSessionJITAfterCommitAndRollback(t *testing.T) {
 	for _, commit := range []bool{false, true} {
 		t.Run(strconv.FormatBool(commit), func(t *testing.T) {

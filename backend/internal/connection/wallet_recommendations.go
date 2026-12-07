@@ -2,16 +2,12 @@ package connection
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"sub-pool/backend/internal/allocation"
-
 	"sub-pool/backend/internal/auth"
 	"sub-pool/backend/internal/estimation"
 )
@@ -47,6 +43,7 @@ type walletSource struct {
 	Estimate            *EstimateSnapshot `json:"estimate"`
 }
 
+// Preserve the JSON layout used to hash historical recommendation inputs.
 type walletBasis struct {
 	ParticipantRevision string         `json:"participant_revision"`
 	BindingID           string         `json:"binding_id"`
@@ -80,11 +77,11 @@ const walletBasisSQL = `WITH subject AS MATERIALIZED (SELECT p.id,b.source_id,b.
 	'temporary_head',jsonb_build_array(
 	 (SELECT COALESCE(jsonb_agg(jsonb_build_array(r.id,e.exited_at) ORDER BY r.started_at,r.id),'[]'::jsonb) FROM temporary_rounds r LEFT JOIN temporary_exits e ON e.round_id=r.id WHERE EXISTS(SELECT 1 FROM jsonb_array_elements(r.snapshot->'scope'->'accounts') x WHERE x->>'account_id'=a.id)),
 	 (SELECT COALESCE(max(id),0)::text FROM temporary_events WHERE account_id=a.id))::text,
-	'member_head',COALESCE($4::jsonb->>a.id,(SELECT CASE WHEN members>$3 THEN '` + memberHeadLimit + `'
+	'member_head',(SELECT CASE WHEN members>$3 THEN '` + memberHeadLimit + `'
 	 WHEN members<=500 THEN head ELSE 'sha256:'||encode(sha256(convert_to(head,'UTF8')),'hex') END
 	 FROM (SELECT count(*) AS members,COALESCE(jsonb_agg(jsonb_build_array(ref.participant_id,mp.revision::text,mp.enabled,mp.deleted_at,mb.id::text,mb.ended_at) ORDER BY ref.participant_id,ref.binding_id),'[]'::jsonb)::text AS head
 	 FROM (SELECT DISTINCT cp.participant_id,cp.binding_id FROM pool_contract_accounts ca JOIN pool_contract_participants cp ON cp.contract_id=ca.contract_id WHERE ca.account_id=a.id ORDER BY cp.participant_id,cp.binding_id LIMIT ($3::integer+1)) ref
-	 JOIN participants mp ON mp.id=ref.participant_id JOIN participant_bindings mb ON mb.id=ref.binding_id) h)),
+	 JOIN participants mp ON mp.id=ref.participant_id JOIN participant_bindings mb ON mb.id=ref.binding_id) h),
 	'collection_available',COALESCE((SELECT state='succeeded' AND read_check->>'state'='available' FROM collection_jobs WHERE account_id=a.id AND started_at IS NOT NULL ORDER BY collection_jobs.id DESC LIMIT 1),false),
  'source_mode',a.source_mode,'identity_state',a.identity_state,'observed_connection',COALESCE(a.observed_connection_revision,0)::text,
  'read_state',COALESCE(a.read_check->>'state','unverified'),
@@ -167,16 +164,12 @@ type WalletRecommendation struct {
 }
 
 func (s *Service) walletBasis(ctx context.Context, tx pgx.Tx, id string) (walletBasis, error) {
-	return s.readWalletBasis(ctx, tx, id, nil)
-}
-
-func (s *Service) readWalletBasis(ctx context.Context, tx pgx.Tx, id string, memberHeads map[string]string) (walletBasis, error) {
 	// Correlated snapshot subplans can trigger costly JIT compilation on small, unanalyzed databases.
 	if _, err := tx.Exec(ctx, "SET LOCAL jit = off"); err != nil {
 		return walletBasis{}, err
 	}
 	var basis walletBasis
-	rows, err := tx.Query(ctx, walletBasisSQL, id, allocation.SourceLimit+1, allocation.MemberLimit, memberHeads)
+	rows, err := tx.Query(ctx, walletBasisSQL, id, allocation.SourceLimit+1, allocation.MemberLimit)
 	if err != nil {
 		return basis, err
 	}
@@ -197,9 +190,6 @@ func (s *Service) readWalletBasis(ctx context.Context, tx pgx.Tx, id string, mem
 			if err := json.Unmarshal(source, &item); err != nil {
 				return basis, err
 			}
-			if memberHeads != nil && strings.HasPrefix(item.MemberHead, "sha256:") {
-				memberHeads[item.AccountID] = item.MemberHead
-			}
 			basis.Sources = append(basis.Sources, item)
 		}
 	}
@@ -210,80 +200,6 @@ func (s *Service) readWalletBasis(ctx context.Context, tx pgx.Tx, id string, mem
 		return basis, auth.ErrNotFound
 	}
 	return basis, temporaryWalletBasisHead(ctx, tx, &basis)
-}
-
-func walletRecommendation(b walletBasis, participant string, now time.Time) WalletRecommendationSnapshot {
-	body, _ := json.Marshal(b)
-	hash := sha256.Sum256(body)
-	out := WalletRecommendationSnapshot{RulesVersion: estimation.Rules, ParticipantRevision: b.ParticipantRevision, BasisHash: hex.EncodeToString(hash[:]), Contributions: []WalletContribution{}, Global: WalletGlobal{State: "evidence_incomplete", SourceCount: len(b.Sources), Limitations: []string{
-		"WALLET_DEDUCTION_UNVERIFIED", "FULL_USAGE_COVERAGE_UNVERIFIED", "FULL_WALLET_OWNERSHIP_UNVERIFIED", "FREEZE_CONCURRENCY_UNVERIFIED", "NATIVE_PRECISION_UNVERIFIED", "FINANCIAL_APPLICATION_NOT_IMPLEMENTED",
-	}}}
-	if len(b.Sources) == 0 {
-		out.Global.State = "no_recorded_sources"
-	}
-	if b.CurrentSource == nil || b.SourceID != *b.CurrentSource || !b.Enabled {
-		out.Global.State = "condition_changed"
-	}
-	if len(b.Sources) > allocation.SourceLimit {
-		out.Global.State = "evidence_limit"
-		return out
-	}
-	results := make([]allocation.Result, 0, len(b.Sources))
-	for _, a := range b.Sources {
-		c := WalletContribution{AccountID: a.AccountID, AccountRevision: a.Revision, HistoricalContractHead: a.ContractHead, EstimateID: a.EstimateID, EstimateState: "not_configured", ObservationHead: a.ObservationHead, CaptureHead: a.CaptureHead, State: "evidence_incomplete"}
-		if a.Contract != nil {
-			c.CurrentContractID = &a.Contract.ID
-			if a.Contract.ShareUnits != nil {
-				v := sharePercent(*a.Contract.ShareUnits)
-				c.SharePercent = &v
-			}
-		}
-		if a.SourceID != b.SourceID || a.IdentityState != "verified" || a.ReadState != "available" || a.ObservedConnection != b.ConnectionRevision {
-			c.State = "source_unavailable"
-		}
-		if a.Contract == nil || !a.Contract.Enabled || a.Contract.SourceID != b.SourceID || a.Contract.ConnectionRevision != b.ConnectionRevision || a.Contract.BindingID == nil || *a.Contract.BindingID != b.BindingID {
-			c.State = "contract_unavailable"
-		}
-		if e := a.Estimate; e != nil {
-			c.EstimateState = e.State
-			if e.Configuration.Assumptions == nil || e.Configuration.Revision != a.EstimateRevision || e.PolicyRevision != b.PolicyRevision || e.ObservationHead != a.ObservationHead || e.CaptureHead != a.CaptureHead || e.ManagementRevision != a.ManagementRevision {
-				c.EstimateState = "recalculation_required"
-			} else if cfg := e.Configuration.Assumptions; cfg.AccountRevision != a.Revision || cfg.ConnectionRevision != b.ConnectionRevision || cfg.SourceID != a.SourceID || cfg.SourceMode != a.SourceMode {
-				c.EstimateState = "condition_changed"
-			}
-			for _, w := range e.Windows {
-				for _, at := range []*time.Time{w.SourceAt, w.OldestSampleAt} {
-					if at == nil {
-						continue
-					}
-					expires := at.Add(time.Duration(b.StaleAfterSeconds) * time.Second)
-					if at.After(now) || !now.Before(expires) {
-						c.EstimateState = "source_stale"
-					}
-					if expires.After(now) && (out.ExpiresAt == nil || expires.Before(*out.ExpiresAt)) {
-						out.ExpiresAt = &expires
-					}
-				}
-				if w.Period != nil {
-					expires := w.Period.EndAt
-					if !now.Before(expires) {
-						c.EstimateState = "source_stale"
-					} else if out.ExpiresAt == nil || expires.Before(*out.ExpiresAt) {
-						out.ExpiresAt = &expires
-					}
-				}
-			}
-		}
-		if a.MemberHead == memberHeadLimit {
-			c.State, out.Global.State = "evidence_limit", "evidence_limit"
-		}
-		// shortcut: native wallet-unit spending/coverage is unqualified; require native evidence before supplying allocation inputs.
-		result := allocation.Evaluate(allocation.Input{Complete: false, CostBasis: "unknown"})
-		results = append(results, result)
-		out.Contributions = append(out.Contributions, c)
-	}
-	out.Target = allocation.Global(results, participant)
-	return out
 }
 
 const walletRecommendationColumns = `id::text,participant_id,binding_id::text,generated_at,snapshot`

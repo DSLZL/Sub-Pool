@@ -69,6 +69,26 @@ func (s *Service) prepareNativeWalletApplication(ctx context.Context, tx pgx.Tx,
 	if blocked {
 		return auth.ErrConflict
 	}
+	in := out.Details.Input
+	basisHash, err := requestDigest(struct {
+		WalletExpected
+		UpstreamUserID   string `json:"upstream_user_id"`
+		RecommendationID string `json:"recommendation_id"`
+		NativeDelta      string `json:"native_delta"`
+		Balance          string `json:"balance"`
+		FrozenBalance    string `json:"frozen_balance"`
+	}{
+		WalletExpected:   in.WalletExpected,
+		UpstreamUserID:   read.UpstreamUserID,
+		RecommendationID: in.RecommendationID,
+		NativeDelta:      in.NativeDelta,
+		Balance:          *read.Balance.Value,
+		FrozenBalance:    *read.FrozenBalance.Value,
+	})
+	if err != nil {
+		return err
+	}
+	out.Details.EvaluatedBasisHash = basisHash
 	out.State, out.DispatchState, out.Reason = "pending", "pending", "NATIVE_WALLET_ADJUST_PENDING"
 	out.UpdatedAt = &out.AttemptedAt
 	out.Details.Reasons = []string{out.Reason}

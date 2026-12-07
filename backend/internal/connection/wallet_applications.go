@@ -333,27 +333,16 @@ func (s *Service) RequestWalletApplication(ctx context.Context, token string, in
 	if walletReadID(read) != in.LatestID || head != in.RecommendationID {
 		return WalletApplication{}, auth.ErrConflict
 	}
-	basis, err := s.walletBasis(ctx, tx, p.ID)
-	if err != nil {
-		return WalletApplication{}, err
-	}
-	out := WalletApplication{ParticipantID: p.ID, AttemptedAt: time.Now().UTC().Truncate(time.Microsecond), Visibility: "administrator"}
-	current := walletRecommendation(basis, p.ID, out.AttemptedAt)
 	details := &WalletApplicationDetails{ActorID: actor.ID, ActorAPIKeyID: auth.APIKeyActor(ctx), Input: walletApplicationReceiptInput{WalletApplicationInput: in},
-		UpstreamUserID: p.Binding.UpstreamUserID, EvaluatedBasisHash: current.BasisHash, Reasons: append([]string{}, current.Global.Limitations...)}
-	details.Reasons = append(details.Reasons, "WALLET_WRITE_CAPABILITY_UNVERIFIED", "TARGET_UNAVAILABLE")
-	if recommendation == nil {
-		details.Reasons = append(details.Reasons, "RECOMMENDATION_NOT_GENERATED")
-	} else {
+		UpstreamUserID: p.Binding.UpstreamUserID}
+	if recommendation != nil {
 		details.RecommendationBasisHash = &recommendation.BasisHash
-		if recommendation.BasisHash != current.BasisHash || recommendation.ExpiresAt != nil && !out.AttemptedAt.Before(*recommendation.ExpiresAt) {
-			details.Reasons = append(details.Reasons, "RECOMMENDATION_STALE")
-		}
 	}
-	// A recommendation alone does not authorize an adjustment to a native wallet.
-	out.WalletApplicationSnapshot = WalletApplicationSnapshot{ParticipantName: p.Name, State: "rejected", DispatchState: "not_dispatched", Reason: "FINANCIAL_APPLICATION_UNAVAILABLE", Unit: "native_wallet", Details: details}
+	out := WalletApplication{ParticipantID: p.ID, Visibility: "administrator",
+		WalletApplicationSnapshot: WalletApplicationSnapshot{ParticipantName: p.Name, Unit: "native_wallet", Details: details}}
 	var grantID string
 	if native {
+		out.AttemptedAt = time.Now().UTC().Truncate(time.Microsecond)
 		if err = s.prepareNativeWalletApplication(ctx, tx, c, p, read, &out); err != nil {
 			return WalletApplication{}, err
 		}
@@ -366,6 +355,28 @@ func (s *Service) RequestWalletApplication(ctx context.Context, token string, in
 			out.State, out.DispatchState, out.Reason = "rejected", "not_dispatched", reason
 			out.Details.Reasons = []string{reason}
 		}
+	} else {
+		basis, err := s.walletBasis(ctx, tx, p.ID)
+		if err != nil {
+			return WalletApplication{}, err
+		}
+		out.AttemptedAt = time.Now().UTC().Truncate(time.Microsecond)
+		details.EvaluatedBasisHash, err = requestDigest(basis)
+		if err != nil {
+			return WalletApplication{}, err
+		}
+		details.Reasons = []string{
+			"WALLET_DEDUCTION_UNVERIFIED", "FULL_USAGE_COVERAGE_UNVERIFIED", "FULL_WALLET_OWNERSHIP_UNVERIFIED",
+			"FREEZE_CONCURRENCY_UNVERIFIED", "NATIVE_PRECISION_UNVERIFIED", "FINANCIAL_APPLICATION_NOT_IMPLEMENTED",
+			"WALLET_WRITE_CAPABILITY_UNVERIFIED", "TARGET_UNAVAILABLE",
+		}
+		if recommendation == nil {
+			details.Reasons = append(details.Reasons, "RECOMMENDATION_NOT_GENERATED")
+		} else if recommendation.BasisHash != details.EvaluatedBasisHash || recommendation.ExpiresAt != nil && !out.AttemptedAt.Before(*recommendation.ExpiresAt) {
+			details.Reasons = append(details.Reasons, "RECOMMENDATION_STALE")
+		}
+		// A recommendation alone does not authorize an adjustment to a native wallet.
+		out.State, out.DispatchState, out.Reason = "rejected", "not_dispatched", "FINANCIAL_APPLICATION_UNAVAILABLE"
 	}
 	body, err := json.Marshal(out.WalletApplicationSnapshot)
 	if err == nil {

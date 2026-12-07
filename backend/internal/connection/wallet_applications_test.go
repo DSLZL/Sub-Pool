@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/netip"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"sub-pool/backend/internal/auth"
+	"sub-pool/backend/internal/estimation"
 )
 
 func applicationInput(f *walletFixture, key byte) WalletApplicationInput {
@@ -296,8 +298,17 @@ func TestWalletApplicationRecordsStaleBasisAndRejectsCrossParticipantKey(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
+	body, err := json.Marshal(basis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(body)
 	generated := time.Now().UTC().Truncate(time.Microsecond)
-	archived := walletRecommendation(basis, f.p.ID, generated)
+	archived := WalletRecommendationSnapshot{
+		RulesVersion: estimation.Rules, Trigger: "manual_recompute", ParticipantRevision: f.p.Revision,
+		BasisHash: hex.EncodeToString(digest[:]), Contributions: []WalletContribution{},
+		Global: WalletGlobal{State: "no_recorded_sources", Limitations: []string{"WALLET_DEDUCTION_UNVERIFIED", "FINANCIAL_APPLICATION_NOT_IMPLEMENTED"}},
+	}
 	if _, err = tx.Exec(ctx, `INSERT INTO wallet_recommendations(participant_id,binding_id,generated_at,snapshot) VALUES($1,$2,$3,$4)`, f.p.ID, f.p.Binding.ID, generated, archived); err != nil {
 		t.Fatal(err)
 	}
@@ -311,8 +322,9 @@ func TestWalletApplicationRecordsStaleBasisAndRejectsCrossParticipantKey(t *test
 	in := applicationInput(f, 1)
 	in.LatestID, in.RecommendationID = read.ID, view.LatestRecommendation.ID
 	fresh, err := f.s.RequestWalletApplication(ctx, f.token, in)
-	if err != nil || slices.Contains(fresh.Details.Reasons, "RECOMMENDATION_STALE") {
-		t.Fatal("current recommendation marked stale", fresh, err)
+	if err != nil || fresh.State != "rejected" || fresh.DispatchState != "not_dispatched" || fresh.Target != nil ||
+		fresh.Details == nil || fresh.Details.EvaluatedBasisHash != archived.BasisHash || slices.Contains(fresh.Details.Reasons, "RECOMMENDATION_STALE") {
+		t.Fatal("unchanged historical basis was rewritten or authorized a write", fresh, err)
 	}
 	edit := participantEdit(f.p, f.c)
 	edit.Name = "Changed after recommendation"
@@ -333,8 +345,22 @@ func TestWalletApplicationRecordsStaleBasisAndRejectsCrossParticipantKey(t *test
 	if r, err := f.s.RequestWalletApplication(ctx, f.token, in); !errors.Is(err, auth.ErrConflict) || r.ID != "" {
 		t.Fatal("actor request key was reused for another participant", r, err)
 	}
+	expiredAt := generated.Add(-time.Minute)
+	archived.ParticipantRevision = changed.Participant.Revision
+	archived.BasisHash, archived.ExpiresAt = stale.Details.EvaluatedBasisHash, &expiredAt
+	in = applicationInput(f, 3)
+	in.WalletExpected = walletExpected(*changed.Participant, f.c, read.ID)
+	err = f.db.QueryRow(ctx, `INSERT INTO wallet_recommendations(participant_id,binding_id,generated_at,snapshot) VALUES($1,$2,$3,$4) RETURNING id::text`,
+		f.p.ID, f.p.Binding.ID, expiredAt.Add(-time.Minute), archived).Scan(&in.RecommendationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, err := f.s.RequestWalletApplication(ctx, f.token, in)
+	if err != nil || expired.Details == nil || expired.Details.EvaluatedBasisHash != archived.BasisHash || !slices.Contains(expired.Details.Reasons, "RECOMMENDATION_STALE") {
+		t.Fatal("expiry must mark an otherwise matching historical basis stale", expired, err)
+	}
 	var count int
-	if err = f.db.QueryRow(ctx, `SELECT count(*) FROM wallet_application_requests`).Scan(&count); err != nil || count != 2 {
+	if err = f.db.QueryRow(ctx, `SELECT count(*) FROM wallet_application_requests`).Scan(&count); err != nil || count != 3 {
 		t.Fatal("conflicting key created another receipt", count, err)
 	}
 }

@@ -21,6 +21,7 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 	var mu sync.Mutex
 	var requests int
 	var ledgerShown bool
+	ledgerID := 7
 	balance, ledgerValue, marker := json.Number("0"), json.Number("0"), ""
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -42,16 +43,28 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 				Operation string
 				Notes     string
 			}
-			if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Balance != "0.25" || in.Operation != "add" || in.Notes == "" || in.Notes != r.Header.Get("Idempotency-Key") {
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Notes == "" || in.Notes != r.Header.Get("Idempotency-Key") {
 				t.Error("unexpected original Sub2API adjustment request")
 			}
 			requests++
-			balance, ledgerValue, marker = json.Number("0.25"), in.Balance, in.Notes
-			http.Error(w, "upstream reply lost", http.StatusBadGateway)
+			marker = in.Notes
+			if requests == 1 {
+				if in.Balance != "0.25" || in.Operation != "add" {
+					t.Error("unexpected credit amount or operation", in.Balance, in.Operation)
+				}
+				balance, ledgerValue = "0.25", in.Balance
+				http.Error(w, "upstream reply lost", http.StatusBadGateway)
+				return
+			}
+			if requests != 2 || in.Balance != "0.10" || in.Operation != "subtract" {
+				t.Error("unexpected debit dispatch", requests, in.Balance, in.Operation)
+			}
+			balance, ledgerValue, ledgerID = "0.273456781", "-0.10", 8
+			respond(w, map[string]any{"balance": balance})
 		case r.Method == http.MethodGet && r.URL.Path == user+"/balance-history":
 			rows := []map[string]any{}
 			if ledgerShown {
-				rows = append(rows, map[string]any{"id": 7, "used_by": 21, "type": "admin_balance", "status": "used", "notes": marker, "value": ledgerValue})
+				rows = append(rows, map[string]any{"id": ledgerID, "used_by": 21, "type": "admin_balance", "status": "used", "notes": marker, "value": ledgerValue})
 			}
 			respond(w, map[string]any{"items": rows, "total": len(rows), "page": 1, "page_size": 100})
 		default:
@@ -77,6 +90,11 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 	}
 	input := WalletApplicationInput{WalletExpected: walletExpected(p, c, read.ID), RequestID: "AAAAAAAAAAAAAAAAAAAAAQ",
 		RecommendationID: "0", NativeDelta: "0.25"}
+	stale := input
+	stale.LatestID = "0"
+	if _, err = s.RequestWalletApplication(ctx, token, stale); !errors.Is(err, auth.ErrConflict) {
+		t.Fatal("native request accepted a stale wallet read", err)
+	}
 	blocked := input
 	blocked.RequestID = "BBBBBBBBBBBBBBBBBBBBBA"
 	denied, err := s.RequestWalletApplication(ctx, token, blocked)
@@ -90,15 +108,20 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 		t.Fatal("new wallet adjustment accepted more than two decimal places", err)
 	}
 	repeatDenied, err := s.RequestWalletApplication(ctx, token, blocked)
-	if err != nil || repeatDenied.ID != denied.ID || repeatDenied.DispatchState != "not_dispatched" {
+	if err != nil || repeatDenied.ID != denied.ID || repeatDenied.DispatchState != "not_dispatched" || repeatDenied.Details.EvaluatedBasisHash != denied.Details.EvaluatedBasisHash {
 		t.Fatal("grant reactivated a denied request", repeatDenied, err)
 	}
 	out, err := s.RequestWalletApplication(ctx, token, input)
 	if err != nil || out.State != "unknown" || out.Details.NativeAdjustment.LedgerID != "" {
 		t.Fatal("lost reply must remain unknown", out, err)
 	}
+	basisHash := out.Details.EvaluatedBasisHash
+	decoded, err := hex.DecodeString(basisHash)
+	if err != nil || len(decoded) != sha256.Size || basisHash != denied.Details.EvaluatedBasisHash {
+		t.Fatal("the same wallet and amount must have the same basis across request keys", basisHash, err)
+	}
 	repeat, err := s.RequestWalletApplication(ctx, token, input)
-	if err != nil || repeat.ID != out.ID || repeat.State != "unknown" {
+	if err != nil || repeat.ID != out.ID || repeat.State != "unknown" || repeat.Details.EvaluatedBasisHash != basisHash {
 		t.Fatal("same key did not read back the unknown adjustment", repeat, err)
 	}
 	another := input
@@ -112,13 +135,13 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 	setTestWriteGrant(t, s, token, writeWallet, false)
 	reconciled, err := s.ReconcileWalletApplication(ctx, token, out.ID)
 	if err != nil || reconciled.State != "applied" || reconciled.Details.NativeAdjustment.LedgerID != "7" ||
-		reconciled.Details.NativeAdjustment.BalanceAfter == nil || *reconciled.Details.NativeAdjustment.BalanceAfter != "0.25" {
+		reconciled.Details.NativeAdjustment.BalanceAfter == nil || *reconciled.Details.NativeAdjustment.BalanceAfter != "0.25" || reconciled.Details.EvaluatedBasisHash != basisHash {
 		t.Fatal("stock history and user read did not prove the exact request", reconciled, err)
 	}
 	another.NativeDelta = "-0.26"
 	setTestWriteGrant(t, s, token, writeWallet, true)
 	rejected, err := s.RequestWalletApplication(ctx, token, another)
-	if err != nil || rejected.DispatchState != "not_dispatched" || rejected.Reason != "NATIVE_WALLET_INSUFFICIENT_BALANCE" {
+	if err != nil || rejected.DispatchState != "not_dispatched" || rejected.Reason != "NATIVE_WALLET_INSUFFICIENT_BALANCE" || rejected.Details.EvaluatedBasisHash == basisHash {
 		t.Fatal("insufficient debit must stop before dispatch", rejected, err)
 	}
 
@@ -126,6 +149,7 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 	legacy := out
 	details := *out.Details
 	details.Input.WalletApplicationInput = legacyInput
+	details.EvaluatedBasisHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	legacyBefore := "0.250000001"
 	details.NativeAdjustment = &nativeWalletAdjustment{BalanceBefore: &legacyBefore}
 	legacy.Details = &details
@@ -145,7 +169,7 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 		t.Fatal(err)
 	}
 	replayed, err := s.RequestWalletApplication(ctx, token, legacyInput)
-	if err != nil || replayed.ID != legacy.ID || replayed.State != "unknown" {
+	if err != nil || replayed.ID != legacy.ID || replayed.State != "unknown" || replayed.Details.EvaluatedBasisHash != details.EvaluatedBasisHash {
 		t.Fatal("historical request did not retain idempotency", replayed, err)
 	}
 	mu.Lock()
@@ -153,7 +177,7 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 	mu.Unlock()
 	proven, err := s.ReconcileWalletApplication(ctx, token, legacy.ID)
 	if err != nil || proven.State != "applied" || proven.Details.Input.NativeDelta != legacyInput.NativeDelta ||
-		proven.Details.NativeAdjustment.BalanceAfter == nil || *proven.Details.NativeAdjustment.BalanceAfter != "0.373456781" {
+		proven.Details.NativeAdjustment.BalanceAfter == nil || *proven.Details.NativeAdjustment.BalanceAfter != "0.373456781" || proven.Details.EvaluatedBasisHash != details.EvaluatedBasisHash {
 		t.Fatal("legacy wallet readback lost the recorded precision", proven, err)
 	}
 	mu.Lock()
@@ -161,6 +185,24 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 	mu.Unlock()
 	if count != 1 {
 		t.Fatal("native adjustment was dispatched more than once", count)
+	}
+	latest, err := s.RefreshWallet(ctx, token, walletExpected(p, c, read.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	debit := WalletApplicationInput{WalletExpected: walletExpected(p, c, latest.ID), RequestID: "DDDDDDDDDDDDDDDDDDDDDA",
+		RecommendationID: "0", NativeDelta: "-0.10"}
+	debited, err := s.RequestWalletApplication(ctx, token, debit)
+	if err != nil || debited.State != "applied" || debited.DispatchState != "confirmed" {
+		t.Fatal("native debit did not produce a confirmed receipt", debited, err)
+	}
+	adjustment := debited.Details.NativeAdjustment
+	if adjustment.LedgerID != "8" || adjustment.BalanceBefore == nil || *adjustment.BalanceBefore != "0.373456781" ||
+		adjustment.BalanceAfter == nil || *adjustment.BalanceAfter != "0.273456781" {
+		t.Fatal("native debit receipt does not match its wallet and ledger", adjustment)
+	}
+	if replayed, err = s.RequestWalletApplication(ctx, token, debit); err != nil || replayed.ID != debited.ID || replayed.Details.EvaluatedBasisHash != debited.Details.EvaluatedBasisHash {
+		t.Fatal("native debit retry did not retain its receipt", replayed, err)
 	}
 	if receipt, err := s.ReconcileWalletApplication(ctx, token, archived); err != nil || receipt.State != "unknown" || receipt.Unit != "simulated_wallet_usd" {
 		t.Fatal("native adjustment changed the archived simulation", receipt, err)
