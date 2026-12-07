@@ -9,7 +9,7 @@ type Client = ReturnType<typeof createMaintenanceClient>;
 export class MaintenanceReadError extends Error {}
 
 export function maintenanceRange(account_id: string, kind: MaintenanceInput["kind"], from: string, until: string, now = Date.now()): MaintenanceInput {
-  const input = maintenanceInput.safeParse({ account_id, kind, from, until, rules_version: kind === "cycles" ? maintenanceRulesVersion : maintenanceHistoryRulesVersion });
+  const input = maintenanceInput.safeParse({ account_id, kind, from, until, rules_version: kind === "upgrade" ? maintenanceHistoryRulesVersion : maintenanceRulesVersion });
   if (!input.success) throw new MaintenanceReadError("选账号、UTC 区间。");
   const end = usageNanos(input.data.until);
   if (end === null || end > BigInt(now) * 1000000n) throw new MaintenanceReadError("区间含未来时间。");

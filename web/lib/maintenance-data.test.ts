@@ -24,8 +24,10 @@ function applied(): MaintenancePlan {
 
 test("maintenance UTC range preserves exact saved bounds and a one-nanosecond half-open interval", () => {
   const now = Date.parse("2026-10-03T12:00:00.123Z"), from = "2026-10-01T00:00:00.123456789Z", until = "2026-10-01T00:00:00.123456790Z";
-  assert.deepEqual(maintenanceRange(account, "cycles", from, until, now), { account_id: account, kind: "cycles", from, until, rules_version: maintenanceRulesVersion });
-  for (const kind of ["rebuild", "upgrade"] as const) assert.equal(maintenanceRange(account, kind, from, until, now).rules_version, maintenanceHistoryRulesVersion);
+  for (const kind of ["rebuild", "cycles"] as const) {
+    assert.deepEqual(maintenanceRange(account, kind, from, until, now), { account_id: account, kind, from, until, rules_version: maintenanceRulesVersion });
+  }
+  assert.deepEqual(maintenanceRange(account, "upgrade", from, until, now), { account_id: account, kind: "upgrade", from, until, rules_version: maintenanceHistoryRulesVersion });
   const value = fixture();
   checkMaintenancePreflight(maintenanceRange(account, value.kind, value.scope.from, value.scope.until, now), value, actor);
   assert.equal(maintenanceRange(account, "rebuild", "2024-02-29T00:00:00Z", "2024-03-01T00:00:00Z", now).from, "2024-02-29T00:00:00Z");
@@ -121,7 +123,7 @@ test("maintenance immutable receipt, actual lifecycle and expiry cannot manufact
   assert.match(maintenanceIssue({ code: "ESTIMATE_EVIDENCE_MISSING", blocking: true, observation_id: null, window_kind: null, estimate_id: "9007199254740993" }).description, /缺观测或费用.*估算 9007199254740993/);
 });
 
-test("maintenance applied messages distinguish retained conditional values, preserved past amounts and unapplied work", () => {
+test("maintenance saved historical plans retain their rules, basis and financial results", async () => {
   const historical = maintenancePlan.parse({ ...applied(), kind: "rebuild", rules_version: maintenanceHistoryRulesVersion,
     preview: { ...applied().preview, financial: { calculation_rules: "gate-003-rules-v1", currency: "USD", scan_complete: true, records: 1,
       results: [{ estimate_id: "1", generated_at: "2026-10-01T12:00:00Z", original_rules: "gate-003-rules-v1", original_state: "non_identifying_delta", original_remaining: null,
@@ -129,8 +131,35 @@ test("maintenance applied messages distinguish retained conditional values, pres
     difference: { ...applied().difference, financial: { added: 1, removed: 0, changed: 0 } },
     limitations: ["RETAINED_RECEIPTS_ONLY", "PERIOD_COVERAGE_NOT_CERTIFIED", "ESTIMATE_HISTORY_UNCHANGED", "NO_UPSTREAM_WRITES_OR_NOTIFICATIONS", "CONDITIONAL_SIMULATION_ONLY", "NOT_PAST_EXECUTED_AMOUNT", "MODEL_NOT_CALIBRATED", "ESTIMATE_REFERENCES_INCLUDED"],
   });
-  assert.match(maintenanceResultText(historical), /已保存复算 #10/);
-  assert.doesNotMatch(maintenanceResultText(historical), /历史金额没有重算|0 USD/);
+  for (const kind of ["rebuild", "upgrade"] as const) {
+    const saved = maintenancePlan.parse({ ...historical, kind });
+    const ready = maintenancePlan.parse({
+      ...saved, state: "ready", reason: "READY", validity: "valid",
+      requested_by: null, queued_at: null, started_at: null, finished_at: null, result_id: null,
+    });
+    let current = ready;
+    const client = createMaintenanceClient(config.publicOrigin, async (input, init) => {
+      const request = new Request(input, init);
+      if (new URL(request.url).pathname.endsWith("/apply")) {
+        assert.deepEqual(await request.json(), { id: ready.id, basis: ready.basis.fingerprint, confirmation: true });
+        current = saved;
+      } else {
+        assert.equal(new URL(request.url).pathname, "/api/v1/maintenance/plan");
+        assert.deepEqual(await request.json(), { id: ready.id });
+      }
+      return Response.json(current);
+    });
+    const opened = await client.plan({ id: ready.id });
+    assert.deepEqual(opened, ready);
+    assert.equal(opened.rules_version, maintenanceHistoryRulesVersion);
+    const receipt = await client.apply({ id: opened.id, basis: opened.basis.fingerprint, confirmation: true });
+    checkMaintenanceReceipt(opened, receipt);
+    const readback = await client.plan({ id: opened.id });
+    checkMaintenanceReceipt(opened, readback);
+    assert.deepEqual(readback, saved);
+    assert.match(maintenanceResultText(readback), /已保存复算 #10/);
+    assert.doesNotMatch(maintenanceResultText(readback), /历史金额没有重算|0 USD/);
+  }
   assert.match(maintenanceResultText(applied()), /索引版本.*10.*沿用历史金额/);
   assert.match(maintenanceResultText(queued()), /进度已更新/);
 });

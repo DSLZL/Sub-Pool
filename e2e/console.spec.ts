@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { expect, test, type APIResponse, type Page, type Request, type Response } from "@playwright/test";
+import type { MaintenancePlan } from "../contracts/maintenance";
 import type { MonitoringBackground } from "../contracts/monitoring";
 import { participantsOutputs } from "../contracts/participants";
 import { fixtureBearer, fixtureKey, startServices } from "./services";
@@ -1348,6 +1349,69 @@ test("AC7 export, restore the saved data and sign in again", async ({ page, brow
   } finally {
     await readerContext.close();
   }
+});
+
+test("原生观测可从控制台重建索引并回读计划", async ({ page }) => {
+  const post = async <T>(route: string, data: object) => json<T>(await page.request.post(
+    app.origin + "/api/v1/" + route, { headers: { origin: app.origin }, data },
+  ));
+  const responseFor = (route: string) => page.waitForResponse(response =>
+    response.url().endsWith("/api/v1/" + route) && response.request().method() === "POST");
+  await app.browserEvent({ kind: "reset_weekly_data" });
+  await firstLogin(page);
+  const config = await json<{ revision: string }>(await page.request.get(app.origin + "/api/v1/connection"));
+  const { configuration } = await post<{ configuration: { revision: string; source_id: string } }>("connection/save", {
+    revision: config.revision, base_url: app.fixtureOrigin, credential_action: "replace", credential: fixtureKey, confirmation: "",
+  });
+  const { saved_at: _, ...policy } = await json<Record<string, unknown>>(await page.request.get(app.origin + "/api/v1/monitoring/config"));
+  await post("monitoring/config/update", { ...policy, enabled: false, usage_enabled: false });
+  const source = { source_id: configuration.source_id, connection_revision: configuration.revision };
+  const { account: adopted } = await post<{ account: { id: string } }>("accounts/adopt", {
+    ...source, upstream_id: "1", name: account, monitoring: true, source_mode: "passive",
+  });
+  const at = Date.now() - 3000, from = new Date(at - 60_000).toISOString();
+  await app.browserEvent({
+    kind: "observe", used_percent: 20, at: new Date(at).toISOString(), reset_at: new Date(at + 3_600_000).toISOString(),
+  });
+  const run = await post<{ id: string }>("monitoring/collect", { ...source, all: false, account_ids: [adopted.id] });
+  await expect.poll(() => post("monitoring/runs/get", { id: run.id, after: "0", limit: 10 }), { timeout: 20_000 })
+    .toMatchObject({ jobs: [expect.objectContaining({ state: "succeeded", reason: "VERIFIED_PASSIVE_SNAPSHOT" })] });
+  const history = await post("estimates/history", { account_id: adopted.id, after: "0", limit: 1, window_kind: "all", period_end_at: "" });
+  expect(history).toMatchObject({ account_id: adopted.id, records: [] });
+  const until = new Date().toISOString();
+
+  await page.goto(app.origin + "/console/maintenance");
+  await button(page, "新建预检").click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("combobox").filter({ has: page.locator('option[value="rebuild"]') }).selectOption("rebuild");
+  await dialog.getByRole("combobox").filter({ has: page.locator("option").filter({ hasText: account }) }).selectOption(adopted.id);
+  for (const [label, value] of [["开始（含）", from], ["结束（不含）", until]]) {
+    await dialog.getByRole("button", { name: label + "：高级时间设置", exact: true }).click();
+    await dialog.getByLabel(label, { exact: true }).fill(value);
+  }
+  const [preview] = await Promise.all([responseFor("maintenance/preflight"), button(page, "开始预检").click()]);
+  expect(preview.request().postDataJSON()).toEqual({ account_id: adopted.id, from, until, kind: "rebuild", rules_version: "native-period-index-v1" });
+  const plan = await json<MaintenancePlan>(preview);
+  expect(plan).toMatchObject({ state: "ready", validity: "valid", kind: "rebuild", rules_version: "native-period-index-v1", result_id: null });
+  expect(plan.preview.periods.length).toBeGreaterThan(0);
+  expect(plan.preview.financial).toBeUndefined();
+  const drawer = page.getByRole("dialog").filter({
+    has: page.getByRole("heading", { name: `维护计划 ${plan.id}`, exact: true }),
+  });
+  await drawer.getByRole("checkbox", { name: "确认重建。", exact: true }).check();
+  const [apply] = await Promise.all([responseFor("maintenance/apply"), button(page, "应用计划").click()]);
+  expect(apply.request().postDataJSON()).toEqual({ id: plan.id, basis: plan.basis.fingerprint, confirmation: true });
+  expect(await json(apply)).toMatchObject({ id: plan.id, state: "queued" });
+  await expect(drawer.getByText("已应用", { exact: true })).toBeVisible({ timeout: 30_000 });
+
+  await page.goto(app.origin + "/console/maintenance");
+  const [opened] = await Promise.all([responseFor("maintenance/plan"), row(page, plan.id).click()]);
+  expect(opened.request().postDataJSON()).toEqual({ id: plan.id });
+  const readback = await json<MaintenancePlan>(opened);
+  expect(readback).toMatchObject({ id: plan.id, rules_version: plan.rules_version, state: "applied", result_id: plan.id });
+  expect(readback.basis).toEqual(plan.basis);
+  expect(readback.preview).toEqual(plan.preview);
+  await expect(drawer.locator('[title="native-period-index-v1"]')).toBeVisible();
 });
 
 test("周额度原生链路从可信估算到次周预发", async ({ page }) => {
