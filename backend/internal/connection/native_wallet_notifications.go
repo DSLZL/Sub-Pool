@@ -189,8 +189,14 @@ func (s *Service) nativeWalletFinancialBasis(ctx context.Context, tx pgx.Tx, env
 					return nativeWalletFinancialSnapshot{}, err
 				}
 				if item != nil && item.EstimateID != nil {
-					input[1] = *item.EstimateID
-					proposal.Contributions = append(proposal.Contributions, *item)
+					pending, _, err := readWeeklyAdvanceDebt(ctx, tx, env, *item, account, book)
+					if err != nil {
+						return nativeWalletFinancialSnapshot{}, err
+					}
+					if pending == "" {
+						input[1] = *item.EstimateID
+						proposal.Contributions = append(proposal.Contributions, *item)
+					}
 				}
 				out.AdviceInputs = append(out.AdviceInputs, input)
 			}

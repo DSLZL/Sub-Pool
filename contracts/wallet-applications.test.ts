@@ -55,6 +55,16 @@ test("positive weekly receipts can confirm a matching ledger while balance readb
   })).success, false);
 });
 
+test("a busy upstream leaves the formal reclaim receipt readable and undispatched", () => {
+  const busy = {
+    ...receipt, updated_at: receipt.attempted_at, state: "rejected", dispatch_state: "not_dispatched", reason: "UPSTREAM_BUSY",
+    details: { ...receipt.details, reasons: ["UPSTREAM_BUSY"], input: { ...input, native_delta: "-5" },
+      native_adjustment: { weekly_issuance: true, balance_before: "40", balance_after: null, weekly_target: "20", weekly_reclaim: "5" } },
+  };
+  assert.deepEqual(walletApplicationsOutputs.get.parse(busy), busy);
+  assert.equal(walletApplicationsOutputs.get.safeParse({ ...busy, dispatch_state: "confirmed" }).success, false);
+});
+
 test("application client validates before dispatch and never retries an uncertain local commit", async () => {
   let calls = 0;
   const client = createWalletApplicationsClient("https://example.test", async (input, init) => {

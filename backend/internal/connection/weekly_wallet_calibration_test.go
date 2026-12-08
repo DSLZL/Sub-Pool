@@ -1,10 +1,88 @@
 package connection
 
 import (
+	"context"
 	"math/big"
 	"testing"
 	"time"
 )
+
+func TestWeeklyWalletCalibratesConfirmedAdvanceSurplus(t *testing.T) {
+	f := newWalletFixture(t, false)
+	ctx := context.Background()
+	managed := passiveManaged(t, f.s, f.token, f.c, 8)
+	tx, err := f.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	config, err := f.s.config(ctx, tx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	account, err := readManaged(ctx, tx, managed.ID, config, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -2)
+	posted, cutoff := day.Add(time.Hour), day.Add(8*time.Hour)
+	confirmed := posted.Add(time.Minute)
+	key := weeklyWalletAccountKey{"pool", account.ID}
+	cycle := weeklyWalletCycle{weeklyWalletAccountKey: key, Start: day, End: day.Add(nativeWeek)}
+	cost, user := "80", f.p.Binding.UpstreamUserID
+	fact := UsageFact{ID: "1", CreatedAt: posted.Add(time.Hour), UserID: &user, Model: "gpt-5",
+		BillingCandidate: "wallet", Metrics: map[string]*string{"actual_cost": &cost}}
+	job := usageDayJob{day: day}
+	checkpoint := usageDayCheckpoint{Version: 1, Coverage: []usageDayRange{{Start: day, End: cutoff}}, Stored: 1}
+	if err := saveUsageDayCapture(ctx, tx, &job, account, config,
+		usageDayBatch{checkpoint: checkpoint, facts: []UsageFact{fact}, state: "complete"}, cutoff, cutoff); err != nil {
+		t.Fatal(err)
+	}
+	exec(t, tx, `INSERT INTO usage_day_jobs(source_id,account_id,day,connection_revision,fingerprint,scheduled,state,published_capture_id,checkpoint)
+		VALUES($1,$2,$3,$4,$5,true,'complete',$6,$7)`, account.SourceID, account.ID, day, config.Revision, account.fingerprint, job.workCapture, checkpoint)
+
+	env := weeklyWalletGroupEnvironment{config: config, member: f.p}
+	for _, tc := range []struct {
+		name, balance, frozen, recovered, want string
+		includeSurplus, missingProof           bool
+	}{
+		{"confirmed unused surplus", "40", "0", "0", "20", true, false},
+		{"outside funds stay in wallet", "440", "0", "0", "20", true, false},
+		{"freeze leaves five available", "40", "15", "0", "5", true, false},
+		{"already recovered part", "35", "0", "5", "15", true, false},
+		{"no current recovery candidate", "40", "0", "0", "0", false, false},
+		{"unverified usage", "440", "0", "0", "0", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			credit := weeklyIssuancePosition{
+				weeklyIssuanceContribution: weeklyIssuanceContribution{weeklyWalletCycle: cycle, Phase: "advance", Amount: "120"},
+				origin:                     "issuance:1:0", ledgerID: "42", recordedAt: posted, confirmedAt: &confirmed,
+				recovered: weeklyWalletAmount(tc.recovered),
+			}
+			cal := &weeklyCalibration{
+				scope:    weeklyCalibrationScope{Active: []weeklyWalletCycle{cycle}},
+				accounts: map[weeklyWalletAccountKey]storedAccount{key: account},
+				book:     weeklyIssuanceBook{credit},
+			}
+			if tc.includeSurplus {
+				basisCutoff := cutoff
+				if tc.missingProof {
+					basisCutoff = cutoff.Add(time.Minute)
+				}
+				cal.surpluses = map[string]weeklyAdvanceSurplus{credit.origin: {amount: "20", cutoff: basisCutoff}}
+			}
+			proof, err := cal.readProtection(ctx, tx, env, cutoff.Add(2*time.Minute))
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := weeklyIssuancePlan{Amount: "0", Balance: &tc.balance, Frozen: &tc.frozen}
+			if !plan.applyReclaim(cal, proof, nil) || proof.Amount != tc.want ||
+				tc.want != "0" && (len(proof.Recoveries) != 1 || proof.Recoveries[0].Origin != credit.origin || len(proof.Credits[0].Captures) != 1) {
+				t.Fatalf("recovery plan: %+v proof: %+v", plan, proof)
+			}
+		})
+	}
+}
 
 func TestWeeklyWalletCalibrationAmounts(t *testing.T) {
 	cases := []struct {
@@ -48,7 +126,7 @@ func TestWeeklyWalletCalibrationSettlesOveradvance(t *testing.T) {
 			cal := &weeklyCalibration{}
 			if unused.Sign() > 0 {
 				book[0].heldDebt = unused
-				cal.repayable = []weeklyIssuanceOffset{{"old", old, usageDecimal(unused)}}
+				cal.repayable = []weeklyIssuanceOffset{{Origin: "old", Cycle: old, Amount: usageDecimal(unused)}}
 			}
 			zero := "0"
 			plan := weeklyIssuancePlan{Balance: &row.remaining, Frozen: &zero, Contributions: []weeklyIssuanceContribution{

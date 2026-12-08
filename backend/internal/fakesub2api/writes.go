@@ -116,6 +116,9 @@ func (f *fixture) adjustBalance(r *http.Request, _ int) result {
 		"id": id, "used_by": 21, "type": "admin_balance", "status": "used",
 		"value": decimal(amount), "notes": body.Notes, "created_at": at, "used_at": at,
 	})
+	if f.delayBalanceProof {
+		f.delayBalanceProof, f.hideBalanceProof = false, true
+	}
 	user := f.user()
 	if key != "" {
 		f.applied[key] = appliedBalance{input: input, user: user}
@@ -156,6 +159,9 @@ func (f *fixture) listBalanceHistory(r *http.Request, delta int) result {
 	}
 	f.mu.Lock()
 	history := slices.Clone(f.history)
+	if f.hideBalanceProof && len(history) != 0 {
+		history = history[:len(history)-1]
+	}
 	f.mu.Unlock()
 	slices.Reverse(history)
 	result := listing(r, history, delta)

@@ -17,8 +17,9 @@ export default async function prepareStandalone() {
 }
 
 type BrowserEvent =
-  | { kind: "reset_weekly_data" | "lose_balance_reply" }
+  | { kind: "reset_weekly_data" | "lose_balance_reply" | "delay_balance_proof" | "release_balance_proof" }
   | { kind: "observe"; at: string; reset_at: string; used_percent: number; total_cost?: number; actual_cost?: number }
+  | { kind: "spend"; actual_cost: number }
   | { kind: "freeze"; frozen_balance: number };
 
 async function loopbackPort() {

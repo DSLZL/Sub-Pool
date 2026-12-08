@@ -203,6 +203,9 @@ func (s *Service) computeWeeklyWalletRecommendation(ctx context.Context, tx pgx.
 		return out, err
 	}
 	entry, issues := candidate.entry, candidate.issues
+	if err := queueWeeklySettlementDemands(ctx, tx, env.config, entry); err != nil {
+		return out, err
+	}
 	out.Result.State, out.Result.Issues = entry.State, issues
 	if entry.Issuance == nil {
 		if entry.State == "waiting_estimate" || entry.State == "waiting_actual_cost" || entry.State == "cycle_conflict" {

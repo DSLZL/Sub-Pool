@@ -62,6 +62,12 @@ type weeklyCalibration struct {
 	book      weeklyIssuanceBook
 	repayable []weeklyIssuanceOffset
 	disputed  big.Rat
+	surpluses map[string]weeklyAdvanceSurplus
+}
+
+type weeklyAdvanceSurplus struct {
+	amount string
+	cutoff time.Time
 }
 
 func weeklyCycleIssued(book weeklyIssuanceBook, cycle weeklyWalletCycle) (*big.Rat, bool) {
@@ -166,6 +172,11 @@ func (s *Service) weeklyCalibrationScope(ctx context.Context, tx pgx.Tx, env wee
 
 func (cal *weeklyCalibration) prepareDebt(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, book weeklyIssuanceBook, now time.Time) error {
 	debts := book.debtBalances()
+	for _, item := range book {
+		if item.advanceDebt != nil {
+			delete(debts, item.origin)
+		}
+	}
 	if len(debts) == 0 {
 		return nil
 	}
@@ -199,7 +210,7 @@ func (cal *weeklyCalibration) prepareDebt(ctx context.Context, tx pgx.Tx, env we
 		unused := minWeeklyAmount(available, debt)
 		if unused.Sign() > 0 {
 			item.heldDebt = unused
-			cal.repayable = append(cal.repayable, weeklyIssuanceOffset{item.origin, item.weeklyWalletCycle, usageDecimal(item.heldDebt)})
+			cal.repayable = append(cal.repayable, weeklyIssuanceOffset{Origin: item.origin, Cycle: item.weeklyWalletCycle, Amount: usageDecimal(item.heldDebt)})
 		}
 	}
 	return nil
@@ -225,15 +236,17 @@ func sameWeeklyRecoveries(a, b []weeklyIssuanceOffset) bool {
 }
 
 type weeklyReclaimCredit struct {
-	Origin    string            `json:"origin"`
-	Cycle     weeklyWalletCycle `json:"cycle"`
-	LedgerID  string            `json:"ledger_id,omitempty"`
-	Issued    string            `json:"issued"`
-	Spent     string            `json:"spent"`
-	Recovered string            `json:"recovered"`
-	Limit     string            `json:"limit"`
-	Captures  []string          `json:"captures"`
-	Complete  bool              `json:"complete"`
+	Origin         string            `json:"origin"`
+	Cycle          weeklyWalletCycle `json:"cycle"`
+	LedgerID       string            `json:"ledger_id,omitempty"`
+	Issued         string            `json:"issued"`
+	Spent          string            `json:"spent"`
+	Recovered      string            `json:"recovered"`
+	Limit          string            `json:"limit"`
+	Captures       []string          `json:"captures"`
+	Complete       bool              `json:"complete"`
+	AdvanceSurplus string            `json:"advance_surplus,omitempty"`
+	cutoff         time.Time
 }
 
 func allocateWeeklyCreditUses(credits []weeklyIssuancePosition, usage []weeklyWalletUse, remaining map[string]*big.Rat) ([]big.Rat, bool) {
@@ -302,6 +315,15 @@ func (cal *weeklyCalibration) readProtection(ctx context.Context, tx pgx.Tx, env
 		if cycle.End.Before(end) {
 			end = cycle.End
 		}
+		active := cutoff.Before(cycle.End)
+		if active {
+			for _, credit := range credits {
+				surplus := cal.surpluses[credit.origin]
+				if !surplus.cutoff.IsZero() && surplus.cutoff.Before(end) {
+					end = surplus.cutoff
+				}
+			}
+		}
 		cutoffProven := !start.Before(end)
 		if start.Before(end) {
 			req := weeklyWalletUsageRequest{weeklyWalletUsageKey{cycle.weeklyWalletAccountKey, usageDayRange{Start: start, End: end}}, account}
@@ -322,7 +344,6 @@ func (cal *weeklyCalibration) readProtection(ctx context.Context, tx pgx.Tx, env
 		captures := append([]string{}, use.references()...)
 		row := weeklyProtectedCycle{weeklyWalletCycle: cycle, Name: account.Name, Cutoff: end, Captures: captures, Complete: cutoffProven && ordered}
 		var issued, consumed big.Rat
-		active := cutoff.Before(cycle.End)
 		for i, item := range credits {
 			amount := weeklyWalletAmount(item.Amount)
 			issued.Add(&issued, amount)
@@ -338,17 +359,29 @@ func (cal *weeklyCalibration) readProtection(ctx context.Context, tx pgx.Tx, env
 			}
 			complete := row.Complete && item.confirmedAt != nil && !item.confirmedAt.After(end) && !item.recoveryUnverified && item.ledgerID != ""
 			out.Conservative = out.Conservative || !complete
+			var surplus weeklyAdvanceSurplus
 			if active {
 				protected.Add(protected, leftover)
-				continue
+				surplus = cal.surpluses[item.origin]
+				if surplus.amount == "" {
+					continue
+				}
+				complete = complete && !surplus.cutoff.IsZero()
+				remaining := new(big.Rat).Sub(weeklyWalletAmount(surplus.amount), recovered)
+				leftover = minWeeklyAmount(leftover, remaining)
+				if leftover.Sign() < 0 {
+					leftover.SetInt64(0)
+				}
 			}
 			if !complete {
 				leftover.SetInt64(0)
+				out.Conservative = true
 			}
 			out.Credits = append(out.Credits, weeklyReclaimCredit{
 				Origin: item.origin, Cycle: cycle, LedgerID: item.ledgerID,
 				Issued: item.Amount, Spent: usageDecimal(&spent[i]), Recovered: usageDecimal(recovered),
 				Limit: usageDecimal(leftover), Captures: captures, Complete: complete,
+				AdvanceSurplus: surplus.amount, cutoff: end,
 			})
 		}
 		if active {
@@ -382,8 +415,11 @@ func (cal *weeklyCalibration) readProtection(ctx context.Context, tx pgx.Tx, env
 		}
 		for i := range out.Credits {
 			credit := &out.Credits[i]
-			if outside || latestSpend != nil && *latestSpend >= credit.Cycle.End.Unix() {
+			if outside || latestSpend != nil && !time.Unix(*latestSpend, 0).Before(credit.cutoff) {
 				credit.Complete, credit.Limit, out.Conservative = false, "0", true
+			}
+			if credit.AdvanceSurplus != "" {
+				protected.Sub(protected, weeklyWalletAmount(credit.Limit))
 			}
 		}
 	}
@@ -438,6 +474,9 @@ func (s *Service) verifyWeeklyReclaimLedger(ctx context.Context, tx pgx.Tx, c st
 		credit := &proof.Credits[i]
 		id, _ := strconv.ParseInt(credit.LedgerID, 10, 64)
 		if credit.Limit != "0" && (!valid || !seen[id] || lastUnattributedDebit > id) {
+			if credit.AdvanceSurplus != "" {
+				proof.Protected = usageDecimal(new(big.Rat).Add(weeklyWalletAmount(proof.Protected), weeklyWalletAmount(credit.Limit)))
+			}
 			credit.Limit, credit.Complete, proof.Conservative = "0", false, true
 		}
 	}
@@ -490,7 +529,7 @@ func (plan *weeklyIssuancePlan) applyReclaim(cal *weeklyCalibration, reclaim *we
 		if take.Sign() <= 0 {
 			continue
 		}
-		entry := weeklyIssuanceOffset{credit.Origin, credit.Cycle, usageDecimal(take)}
+		entry := weeklyIssuanceOffset{Origin: credit.Origin, Cycle: credit.Cycle, Amount: usageDecimal(take)}
 		reclaim.Recoveries = append(reclaim.Recoveries, entry)
 		key := reclaimCycleKey(credit.Cycle)
 		if recovered[key] == nil {

@@ -15,9 +15,18 @@ import (
 )
 
 type weeklyIssuanceOffset struct {
-	Origin string            `json:"origin"`
-	Cycle  weeklyWalletCycle `json:"cycle"`
-	Amount string            `json:"amount"`
+	Origin       string              `json:"origin"`
+	Cycle        weeklyWalletCycle   `json:"cycle"`
+	Amount       string              `json:"amount"`
+	AdvanceUsage *weeklyAdvanceUsage `json:"advance_usage,omitempty"`
+}
+
+type weeklyAdvanceUsage struct {
+	AdvanceOrigin string   `json:"advance_origin"`
+	LedgerID      string   `json:"ledger_id"`
+	Spent         string   `json:"spent"`
+	Recovered     string   `json:"recovered"`
+	Captures      []string `json:"captures"`
 }
 
 type weeklyIssuanceUsage struct {
@@ -35,22 +44,30 @@ type weeklyIssuanceIssue struct {
 
 type weeklyIssuanceContribution struct {
 	weeklyWalletCycle
-	Name       string                 `json:"name"`
-	Phase      string                 `json:"phase"`
-	ContractID string                 `json:"contract_id"`
-	EstimateID *string                `json:"estimate_id"`
-	Share      string                 `json:"share_percent"`
-	Gross      string                 `json:"gross"`
-	Prior      string                 `json:"prior_issued"`
-	Amount     string                 `json:"amount"`
-	Debt       string                 `json:"debt"`
-	Tail       string                 `json:"tail"`
-	Offsets    []weeklyIssuanceOffset `json:"offsets"`
-	Advance    string                 `json:"advance_origin,omitempty"`
-	Usage      *weeklyIssuanceUsage   `json:"usage,omitempty"`
-	conflict   *weeklyWalletCycleConflict
+	Name           string                 `json:"name"`
+	Phase          string                 `json:"phase"`
+	ContractID     string                 `json:"contract_id"`
+	EstimateID     *string                `json:"estimate_id"`
+	Share          string                 `json:"share_percent"`
+	Gross          string                 `json:"gross"`
+	Prior          string                 `json:"prior_issued"`
+	Amount         string                 `json:"amount"`
+	Debt           string                 `json:"debt"`
+	Tail           string                 `json:"tail"`
+	Offsets        []weeklyIssuanceOffset `json:"offsets"`
+	Advance        string                 `json:"advance_origin,omitempty"`
+	AdvanceSurplus string                 `json:"advance_surplus,omitempty"`
+	Usage          *weeklyIssuanceUsage   `json:"usage,omitempty"`
+	conflict       *weeklyWalletCycleConflict
 
+	bindingID       string
 	settlementUsage *weeklySettlementUsage
+}
+
+func (item weeklyIssuanceContribution) follows(previous weeklyIssuanceContribution) bool {
+	gap := item.Start.Sub(previous.End)
+	return item.bindingID == previous.bindingID && item.weeklyWalletAccountKey == previous.weeklyWalletAccountKey &&
+		gap >= 0 && gap <= nativeResetDrift
 }
 
 type weeklyIssuancePlan struct {
@@ -104,6 +121,7 @@ type weeklyIssuancePosition struct {
 	ledgerID           string
 	recovered          *big.Rat
 	recoveryUnverified bool
+	advanceDebt        *weeklyIssuanceOffset
 }
 
 type weeklyIssuanceBook []weeklyIssuancePosition
@@ -114,7 +132,11 @@ func (book weeklyIssuanceBook) debtBalances() map[string]*big.Rat {
 		if position.retry {
 			continue
 		}
-		if debt := weeklyWalletAmount(position.Debt); debt != nil && debt.Sign() > 0 {
+		debt := weeklyWalletAmount(position.Debt)
+		if position.advanceDebt != nil {
+			debt = weeklyWalletAmount(position.advanceDebt.Amount)
+		}
+		if debt != nil && debt.Sign() > 0 {
 			if position.repaid != nil {
 				debt.Sub(debt, position.repaid)
 			}
@@ -160,7 +182,8 @@ func (book weeklyIssuanceBook) apply(plan *weeklyIssuancePlan) []weeklyIssuanceI
 	for _, item := range plan.Contributions {
 		item.Prior, item.Debt, item.Tail = "0", "0", "0"
 		item.Offsets = []weeklyIssuanceOffset{}
-		net := weeklyWalletAmount(item.Gross)
+		gross := weeklyWalletAmount(item.Gross)
+		net := new(big.Rat).Set(gross)
 		var advance *weeklyIssuancePosition
 		for _, position := range book {
 			if position.retry || item.Phase != "settlement" || position.Phase != "advance" || position.weeklyWalletAccountKey != item.weeklyWalletAccountKey || !position.phaseEnd().Equal(item.phaseEnd()) {
@@ -173,8 +196,14 @@ func (book weeklyIssuanceBook) apply(plan *weeklyIssuancePlan) []weeklyIssuanceI
 				net.Sub(net, weeklyWalletAmount(previous.Amount))
 			}
 		}
+		if advance != nil && advance.bindingID == item.bindingID && !advance.ambiguous && !advance.recoveryUnverified &&
+			advance.confirmedAt != nil && validRevision(advance.ledgerID) {
+			surplus := new(big.Rat).Sub(weeklyWalletAmount(advance.Amount), gross)
+			if surplus.Sign() > 0 {
+				item.AdvanceSurplus = usageDecimal(surplus)
+			}
+		}
 		if net.Sign() < 0 {
-			item.Debt = usageDecimal(new(big.Rat).Neg(net))
 			net.SetInt64(0)
 		}
 		if usage := item.settlementUsage; usage != nil {
@@ -198,11 +227,19 @@ func (book weeklyIssuanceBook) apply(plan *weeklyIssuancePlan) []weeklyIssuanceI
 			if net.Sign() == 0 || debt == nil || debt.Sign() <= 0 || position.End.After(item.Start) {
 				continue
 			}
+			term := weeklyIssuanceOffset{Origin: position.origin, Cycle: position.weeklyWalletCycle}
+			if position.advanceDebt != nil {
+				if !item.follows(position.weeklyIssuanceContribution) {
+					continue
+				}
+				term.AdvanceUsage = position.advanceDebt.AdvanceUsage
+			}
 			offset := net
 			if net.Cmp(debt) > 0 {
 				offset = debt
 			}
-			item.Offsets = append(item.Offsets, weeklyIssuanceOffset{position.origin, position.weeklyWalletCycle, usageDecimal(offset)})
+			term.Amount = usageDecimal(offset)
+			item.Offsets = append(item.Offsets, term)
 			net.Sub(net, offset)
 		}
 		minor := estimation.TruncateMoney(net)
@@ -228,7 +265,7 @@ func readWeeklyIssuanceBook(ctx context.Context, tx pgx.Tx, member Participant) 
 	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.Query(ctx, `SELECT w.id::text,w.snapshot,w.recorded_at,
+	rows, err := tx.Query(ctx, `SELECT w.id::text,w.snapshot,w.recorded_at,w.binding_id::text,
 	 COALESCE(`+walletApplicationSnapshotSQL+` #>> '{details,native_adjustment,ledger_id}',''),
 	 CASE WHEN w.application_id IS NULL THEN w.recorded_at ELSE
 	  (SELECT x.recorded_at FROM wallet_application_results x WHERE x.application_id=w.application_id ORDER BY x.id DESC LIMIT 1) END,COALESCE(
@@ -252,12 +289,12 @@ func readWeeklyIssuanceBook(ctx context.Context, tx pgx.Tx, member Participant) 
 	repayments := make(map[string]*big.Rat)
 	recoveries := make(map[string]*big.Rat)
 	for rows.Next() {
-		var id, ledgerID string
+		var id, bindingID, ledgerID string
 		var plan weeklyIssuancePlan
 		var proven, retry bool
 		var recordedAt time.Time
 		var confirmedAt *time.Time
-		if err = rows.Scan(&id, &plan, &recordedAt, &ledgerID, &confirmedAt, &proven, &retry); err != nil {
+		if err = rows.Scan(&id, &plan, &recordedAt, &bindingID, &ledgerID, &confirmedAt, &proven, &retry); err != nil {
 			return nil, err
 		}
 		if proven && plan.Reclaim != nil {
@@ -319,6 +356,7 @@ func readWeeklyIssuanceBook(ctx context.Context, tx pgx.Tx, member Participant) 
 			}
 		}
 		for i, item := range plan.Contributions {
+			item.bindingID = bindingID
 			if !proven {
 				item.Amount, item.Debt, item.Offsets = "0", "0", nil
 			}

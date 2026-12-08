@@ -151,6 +151,15 @@ func TestWeeklyWalletCalibrationVerifiableExpiry(t *testing.T) {
 	testWeeklyWalletSettlement(t, true, "0.2.23", "expiry")
 }
 
+func TestWeeklyWalletFormalSurplusRecoveryReconcilesWithoutReplay(t *testing.T) {
+	t.Run("with calibration", func(t *testing.T) { testWeeklyWalletSettlement(t, true, "0.2.23", "surplus") })
+	t.Run("without calibration", func(t *testing.T) { testWeeklyWalletSettlement(t, true, "0.2.23", "surplus-off") })
+}
+
+func TestWeeklyWalletLeavesFrozenSurplusForExpiry(t *testing.T) {
+	testWeeklyWalletSettlement(t, true, "0.2.23", "surplus-frozen")
+}
+
 func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario string) {
 	s, db, token := setup(t)
 	ctx := context.Background()
@@ -199,6 +208,10 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 	}
 	if scenario == "review" {
 		share, cost = "50", json.Number("109.0192")
+	}
+	surplus := strings.HasPrefix(scenario, "surplus")
+	if surplus {
+		share, cost = "100", json.Number("8")
 	}
 	nativeAmount := func(value int) json.Number {
 		return json.Number(usageDecimal(big.NewRat(int64(value), int64(walletScale))))
@@ -289,8 +302,12 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 				items = items[:0]
 			}
 			if !lateWalletUse.IsZero() && date == lateWalletUse.Format(weeklyDate) {
+				lateCost := 13
+				if surplus {
+					lateCost = 80
+				}
 				items = append(items, map[string]any{"id": 4, "account_id": 8, "user_id": 21, "model": "gpt-5",
-					"created_at": lateWalletUse, "total_cost": 13, "actual_cost": 13, "billing_type": 0})
+					"created_at": lateWalletUse, "total_cost": lateCost, "actual_cost": lateCost, "billing_type": 0})
 			}
 			size, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
 			total := len(items)
@@ -425,6 +442,157 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 	}
 	if out := status(); !out.CalibrateBalance || out.Enabled || out.AutoAllocate {
 		t.Fatal("unexpected initial control", out)
+	}
+	if surplus {
+		point, percent = start.Add(time.Minute), 0
+		collectObservation(t, s, db, token, c, a)
+		setTestWriteGrant(t, s, token, writeWallet, true)
+		firstCapacity = &map[string]string{a.ID: "240"}
+		setCalibration := func(enabled, calibrate bool) {
+			t.Helper()
+			control := status()
+			_, err := s.ConfigureWeeklyWallet(ctx, token, WeeklyWalletInput{ID: pool.PoolID, PoolRevision: control.PoolRevision,
+				Revision: control.Revision, Enabled: enabled, FirstWeekCapacity: firstCapacity, CalibrateBalance: &calibrate})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		setCalibration(true, false)
+		if _, err := s.processWeeklyWallet(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		before := status().Issuances
+		if len(before) != 1 || before[0].Issuance.Amount != "120" || before[0].State != "applied" {
+			t.Fatalf("prepaid credit not confirmed: %+v", before)
+		}
+		var confirmed time.Time
+		if err := db.QueryRow(ctx, "SELECT recorded_at FROM wallet_application_results WHERE application_id=$1 ORDER BY id DESC LIMIT 1", before[0].ApplicationID).Scan(&confirmed); err != nil {
+			t.Fatal(err)
+		}
+		for i, used := range []int{8, 16, 24} {
+			point, percent = start.Add(time.Duration(i+1)*time.Hour), used
+			collectObservation(t, s, db, token, c, a)
+			for range 4 {
+				collectWeeklyTestRound(t, s, ctx, "")
+			}
+		}
+		lateWalletUse, balance = confirmed.Add(time.Microsecond), 40
+		now := s.monitoringNow().Truncate(time.Microsecond).Add(time.Minute)
+		s.clock = func() time.Time { return now }
+		settlementDay := now.UTC().Truncate(24 * time.Hour)
+		var capture string
+		snapshot := UsageCapture{AccountID: a.ID, SourceID: a.SourceID, ConnectionRevision: c.Revision, UpstreamAccountID: a.UpstreamID, State: "exhausted"}
+		if err := db.QueryRow(ctx, `INSERT INTO usage_captures(account_id,captured_at,snapshot,collection_day)
+			VALUES($1,$2,$3,$4) RETURNING id::text`, a.ID, now, snapshot, settlementDay).Scan(&capture); err != nil {
+			t.Fatal(err)
+		}
+		exec(t, db, `INSERT INTO usage_day_jobs(source_id,account_id,connection_revision,fingerprint,day,scheduled,state,published_capture_id)
+			SELECT source_id,id,$2,resource_fingerprint,$3,true,'complete',$4 FROM managed_accounts WHERE id=$1
+			ON CONFLICT(source_id,account_id,day) DO UPDATE SET state='complete',published_capture_id=excluded.published_capture_id,checkpoint='{}'`,
+			a.ID, c.Revision, settlementDay, capture)
+		cost, billing := "80", int8(0)
+		fact := UsageFact{ID: "4", UserID: &member.Binding.UpstreamUserID, BillingType: &billing, BillingCandidate: "wallet",
+			CreatedAt: lateWalletUse, Metrics: map[string]*string{"actual_cost": &cost}}
+		exec(t, db, `INSERT INTO usage_capture_facts(capture_id,upstream_id,fact) VALUES($1,4,$2)`, capture, fact)
+		if ok, err := s.processScheduledWallet(ctx); err != nil || !ok {
+			t.Fatal("the wallet balance was not sampled", err)
+		}
+		quote, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
+		if err != nil || quote.Proposal == nil || quote.Proposal.Basis == nil || quote.Proposal.Delta != "0" ||
+			quote.Proposal.Issuance.Amount != "0" || quote.Proposal.Issuance.Contributions[0].AdvanceSurplus != "20" || quote.Proposal.Issuance.Reclaim != nil {
+			t.Fatalf("calibration off changed the formal surplus: %+v, %v", quote, err)
+		}
+		input := WeeklyWalletApplyInput{PoolID: pool.PoolID, ParticipantID: member.ID, Basis: *quote.Proposal.Basis}
+		if scenario == "surplus-off" {
+			settled, err := s.ApplyWeeklyWallet(ctx, token, input)
+			if err != nil || settled.ID == "" || settled.State != "applied" || settled.ApplicationID != nil ||
+				settled.Issuance.nativeDelta() != "0" || writes != 1 || balance != 40 || len(status().Issuances) != 2 {
+				t.Fatalf("zero settlement did not keep its receipt: %+v, writes=%d balance=%d, %v", settled, writes, balance, err)
+			}
+			return
+		}
+		setCalibration(false, true)
+		_, err = s.ApplyWeeklyWallet(ctx, token, input)
+		requireWeeklyIssuanceBlock(t, err, "BASIS_CHANGED")
+		quote, err = recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
+		if err != nil || quote.Proposal == nil || quote.Proposal.Basis == nil || quote.Proposal.Delta != "-20" || quote.Proposal.ReclaimConfirmation == "" {
+			got, _ := json.Marshal(quote)
+			t.Fatalf("formal preview omitted the current reclaim: %s, %v", got, err)
+		}
+		input.Basis, input.ReclaimConfirmation = *quote.Proposal.Basis, quote.Proposal.ReclaimConfirmation
+		releaseBudget, err := s.EnableUpstreamLimits(ctx, db, "weekly-surplus-reclaim", 4, 15)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer releaseBudget()
+		wantRecovery := 20
+		if scenario == "surplus-frozen" {
+			frozen, wantRecovery = 15, 5
+		}
+		hideAfterWrite = true
+		settled, err := s.ApplyWeeklyWallet(ctx, token, input)
+		if err != nil || settled.State != "unknown" || settled.ApplicationID == nil || settled.Issuance.Reclaim == nil ||
+			settled.Issuance.Reclaim.Amount != strconv.Itoa(wantRecovery) ||
+			len(settled.Issuance.Reclaim.Recoveries) != 1 || settled.Issuance.Reclaim.Recoveries[0].Origin != "issuance:"+before[0].ID+":0" {
+			t.Fatalf("formal debit lost the pending receipt or its prepayment: %+v, %v", settled, err)
+		}
+		_, err = s.ApplyWeeklyWallet(ctx, token, input)
+		requireWeeklyIssuanceBlock(t, err, "PENDING_ADJUSTMENT")
+		hideProof = false
+		resolved, err := s.ReconcileWalletApplication(ctx, token, *settled.ApplicationID)
+		if err != nil || resolved.State != "applied" || resolved.ID != *settled.ApplicationID || writes != 2 || balance != 40-wantRecovery {
+			t.Fatalf("recovery was not reconciled once: %+v writes=%d balance=%d, %v", resolved, writes, balance, err)
+		}
+		if scenario == "surplus-frozen" {
+			frozen = 0
+			if _, err := s.processWeeklyWallet(ctx, ""); err != nil || writes != 2 || len(status().Issuances) != 2 {
+				t.Fatalf("unfreezing within the cycle caused another adjustment: writes=%d %v", writes, err)
+			}
+			extraUsageAt := now.Add(time.Minute)
+			for day := settlementDay; day.Before(reset); day = day.AddDate(0, 0, 1) {
+				dayCapture := capture
+				if !day.Equal(settlementDay) {
+					if err := db.QueryRow(ctx, `INSERT INTO usage_captures(account_id,captured_at,snapshot,collection_day)
+						VALUES($1,$2,$3,$4) RETURNING id::text`, a.ID, reset, snapshot, day).Scan(&dayCapture); err != nil {
+						t.Fatal(err)
+					}
+					exec(t, db, `INSERT INTO usage_day_jobs(source_id,account_id,connection_revision,fingerprint,day,scheduled,state,published_capture_id)
+						SELECT source_id,id,$2,resource_fingerprint,$3,true,'complete',$4 FROM managed_accounts WHERE id=$1`,
+						a.ID, c.Revision, day, dayCapture)
+				}
+				if usageCalendarDay(day).contains(extraUsageAt) {
+					extra := "20"
+					fact.ID, fact.CreatedAt, fact.Metrics = "5", extraUsageAt, map[string]*string{"actual_cost": &extra}
+					exec(t, db, `INSERT INTO usage_capture_facts(capture_id,upstream_id,fact) VALUES($1,5,$2)`, dayCapture, fact)
+				}
+			}
+			tx, err := db.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx)
+			config, err := s.config(ctx, tx, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			account, err := readManaged(ctx, tx, a.ID, config, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			book, err := readWeeklyIssuanceBook(ctx, tx, member)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cycle := before[0].Issuance.Contributions[0].weeklyWalletCycle
+			cal := weeklyCalibration{book: book, pools: []string{pool.PoolID}, scope: weeklyCalibrationScope{Expired: []weeklyWalletCycle{cycle}},
+				accounts: map[weeklyWalletAccountKey]storedAccount{cycle.weeklyWalletAccountKey: account}}
+			proof, err := cal.readProtection(ctx, tx, weeklyWalletGroupEnvironment{config: config, member: member}, reset)
+			if err != nil || len(proof.Credits) != 1 || proof.Credits[0].Origin != settled.Issuance.Reclaim.Recoveries[0].Origin ||
+				proof.Credits[0].Spent != "100" || proof.Credits[0].Recovered != "5" || proof.Credits[0].Limit != "15" {
+				t.Fatalf("expiry lost the balance or original receipt: %+v, %v", proof, err)
+			}
+		}
+		return
 	}
 	if scenario == "external" {
 		balance, point, percent = 50, start.Add(time.Minute), 0

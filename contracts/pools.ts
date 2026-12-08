@@ -131,23 +131,33 @@ const issuanceTicks = (value: string) => {
   return BigInt(whole! + fraction.padEnd(8, "0"));
 };
 const signedIssuanceTicks = (value: string) => value.startsWith("-") ? -issuanceTicks(value.slice(1)) : issuanceTicks(value);
-const issuanceOffset = z.strictObject({ origin: issuanceOrigin, cycle: weeklyWalletCycle, amount: groupMoney });
+const advanceUsage = z.strictObject({
+  advance_origin: issuanceOrigin, ledger_id: revision, spent: groupMoney, recovered: groupMoney,
+  captures: z.array(z.string().max(128)).min(1).max(32),
+});
+const advanceSurplus = groupMoney.refine(amount => /[1-9]/.test(amount));
+const issuanceOffset = z.strictObject({
+  origin: issuanceOrigin, cycle: weeklyWalletCycle, amount: groupMoney, advance_usage: advanceUsage.optional(),
+});
 const issuanceUsage = z.strictObject({
   observed_at: timestamp, rows: z.number().int().positive(), unattributed_rows: z.number().int().nonnegative(), cost_issue_rows: z.number().int().nonnegative(),
 }).refine(value => value.unattributed_rows <= value.rows && value.cost_issue_rows <= value.rows);
 const issuanceContribution = weeklyWalletCycle.extend({
   name, phase: weeklyWalletEntryFields.phase, contract_id: revision, estimate_id: revision.nullable(), share_percent: sharePercent,
   gross: groupMoney, prior_issued: groupMoney, amount: issuanceAmount, debt: groupMoney, tail: groupMoney, advance_origin: issuanceOrigin.optional(),
+  advance_surplus: advanceSurplus.optional(),
   offsets: z.array(issuanceOffset),
   usage: issuanceUsage.optional(),
 }).strict().refine(value => usageNanos(value.period_start)! < usageNanos(value.period_end)!
   && (value.phase === "settlement") === (value.estimate_id !== null)
-  && (value.advance_origin === undefined ? value.prior_issued === "0" : value.phase === "settlement"));
+  && (value.advance_origin === undefined ? value.prior_issued === "0" : value.phase === "settlement")
+  && (value.advance_surplus === undefined || value.advance_origin !== undefined && issuanceTicks(value.amount) === 0n));
 const weeklyProtectedCycle = weeklyWalletCycle.extend({
   name, issued: groupMoney, spent: groupMoney, usage_cutoff: timestamp, captures: z.array(z.string().max(128)).max(32), complete: z.boolean(),
 }).strict();
 const weeklyReclaimCredit = issuanceOffset.pick({ origin: true, cycle: true }).extend({
   issued: groupMoney, spent: groupMoney, recovered: groupMoney, limit: groupMoney,
+  advance_surplus: advanceSurplus.optional(),
   ledger_id: revision.optional(), captures: z.array(z.string().max(128)).max(32), complete: z.boolean(),
 }).strict();
 const weeklyReclaim = z.strictObject({

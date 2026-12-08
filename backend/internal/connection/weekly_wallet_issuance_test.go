@@ -24,7 +24,7 @@ func TestWeeklyIssuanceWaitingStatePriority(t *testing.T) {
 	}
 }
 
-func TestWeeklyIssuanceUsesConfirmedCreditAndCarriesExcessOnce(t *testing.T) {
+func TestWeeklyIssuanceKeepsHistoricalDebtAndCredit(t *testing.T) {
 	start := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	key := weeklyWalletAccountKey{"pool", "account"}
 	cycle := weeklyWalletCycle{weeklyWalletAccountKey: key, Start: start, End: start.Add(nativeWeek)}
@@ -33,12 +33,15 @@ func TestWeeklyIssuanceUsesConfirmedCreditAndCarriesExcessOnce(t *testing.T) {
 		weeklyIssuanceContribution: weeklyIssuanceContribution{weeklyWalletCycle: cycle, Phase: "advance", Gross: "50", Amount: "50"},
 		origin:                     "issuance:1:0",
 	}
-	formal := weeklyIssuancePlan{Contributions: []weeklyIssuanceContribution{{weeklyWalletCycle: cycle, Phase: "settlement", Gross: "30"}}}
-	if issues := (weeklyIssuanceBook{advance}).apply(&formal); len(issues) != 0 || formal.Amount != "0" ||
-		formal.Contributions[0].Debt != "20" || formal.Contributions[0].Prior != "50" {
-		t.Fatalf("expected no subtraction and debt 20: %+v %v", formal, issues)
+	var old weeklyIssuanceContribution
+	if err := json.Unmarshal([]byte(`{"phase":"settlement","gross":"30","prior_issued":"50","amount":"0","debt":"20","tail":"0","offsets":[]}`), &old); err != nil {
+		t.Fatal(err)
 	}
-	book := weeklyIssuanceBook{advance, {weeklyIssuanceContribution: formal.Contributions[0], origin: "issuance:2:0"}}
+	old.weeklyWalletCycle = cycle
+	if old.AdvanceSurplus != "" || old.Debt != "20" {
+		t.Fatalf("legacy settlement acquired new surplus semantics: %+v", old)
+	}
+	book := weeklyIssuanceBook{advance, {weeklyIssuanceContribution: old, origin: "issuance:2:0"}}
 	prepay := weeklyIssuancePlan{Contributions: []weeklyIssuanceContribution{{weeklyWalletCycle: next, Phase: "advance", Gross: "50"}}}
 	if issues := book.apply(&prepay); len(issues) != 0 || prepay.Amount != "30" || len(prepay.Contributions[0].Offsets) != 1 ||
 		prepay.Contributions[0].Offsets[0].Origin != "issuance:2:0" || prepay.Contributions[0].Offsets[0].Amount != "20" {
@@ -74,6 +77,39 @@ func TestWeeklyIssuanceUsesConfirmedCreditAndCarriesExcessOnce(t *testing.T) {
 	}
 }
 
+func TestWeeklyIssuanceRecordsConfirmedAdvanceSurplus(t *testing.T) {
+	start := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	cycle := weeklyWalletCycle{weeklyWalletAccountKey: weeklyWalletAccountKey{"pool", "account"}, Start: start, End: start.Add(nativeWeek)}
+	confirmed := start.Add(time.Hour)
+	advance := weeklyIssuancePosition{
+		weeklyIssuanceContribution: weeklyIssuanceContribution{weeklyWalletCycle: cycle, Phase: "advance", Gross: "120", Amount: "120", bindingID: "1"},
+		origin:                     "issuance:1:0", confirmedAt: &confirmed, ledgerID: "42",
+	}
+	for _, tc := range []struct {
+		name, binding, account, wantAmount, wantSurplus string
+		unverified                                      bool
+	}{
+		{"same cycle and binding", "1", "account", "0", "20", false},
+		{"different binding", "2", "account", "0", "", false},
+		{"different account", "1", "other", "100", "", false},
+		{"unverified credit", "1", "account", "0", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			term := weeklyIssuanceContribution{weeklyWalletCycle: cycle, Phase: "settlement", Gross: "100", bindingID: tc.binding}
+			term.AccountID = tc.account
+			plan := weeklyIssuancePlan{Contributions: []weeklyIssuanceContribution{term}}
+			credit := advance
+			credit.ambiguous = tc.unverified
+			issues := (weeklyIssuanceBook{credit}).apply(&plan)
+			item := plan.Contributions[0]
+			if len(issues) != 0 || plan.Amount != tc.wantAmount || item.AdvanceSurplus != tc.wantSurplus || item.Debt != "0" ||
+				tc.wantSurplus != "" && item.Advance != advance.origin {
+				t.Fatalf("wrong settlement terms: %+v, issues=%v", item, issues)
+			}
+		})
+	}
+}
+
 func TestWeeklyIssuancePrecisionLeavesTheTail(t *testing.T) {
 	plan := weeklyIssuancePlan{Contributions: []weeklyIssuanceContribution{
 		{weeklyWalletCycle: weeklyWalletCycle{weeklyWalletAccountKey: weeklyWalletAccountKey{"pool", "a"}}, Gross: "0.009"},
@@ -95,14 +131,14 @@ func TestWeeklyIssuanceDeductsUncoveredSettlementUsage(t *testing.T) {
 	cycle := weeklyWalletCycle{weeklyWalletAccountKey: key, Start: start, End: start.Add(nativeWeek)}
 	posted, confirmed := start.Add(time.Hour), start.Add(2*time.Hour)
 	for _, tc := range []struct {
-		name, advance, before, after, historical, want, covered, debt, tail string
+		name, advance, before, after, historical, want, covered, surplus, tail string
 	}{
-		{"no prepay", "", "20", "0", "", "80", "0", "0", "0"},
-		{"covered by prepay", "50", "0", "20", "", "50", "20", "0", "0"},
-		{"before and after prepay", "50", "20", "10", "", "30", "10", "0", "0"},
-		{"use exceeds the confirmed prepay", "50", "0", "70", "", "30", "50", "0", "0"},
-		{"no new credit or historical debt", "50", "60", "15", "", "0", "15", "0", "0"},
-		{"historical offset and tail", "", "20.005", "0", "5", "74.99", "0", "0", "0.005"},
+		{"no prepay", "", "20", "0", "", "80", "0", "", "0"},
+		{"covered by prepay", "50", "0", "20", "", "50", "20", "", "0"},
+		{"before and after prepay", "50", "20", "10", "", "30", "10", "", "0"},
+		{"use exceeds the confirmed prepay", "50", "0", "70", "", "30", "50", "", "0"},
+		{"no new credit or historical debt", "50", "60", "15", "", "0", "15", "", "0"},
+		{"historical offset and tail", "", "20.005", "0", "5", "74.99", "0", "", "0.005"},
 		{"confirmed advance exceeds gross", "110", "20", "0", "", "0", "0", "10", "0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,7 +146,7 @@ func TestWeeklyIssuanceDeductsUncoveredSettlementUsage(t *testing.T) {
 			if tc.advance != "" {
 				book = append(book, weeklyIssuancePosition{
 					weeklyIssuanceContribution: weeklyIssuanceContribution{weeklyWalletCycle: cycle, Phase: "advance", Amount: tc.advance},
-					origin:                     "issuance:1:0", recordedAt: posted, confirmedAt: &confirmed,
+					origin:                     "issuance:1:0", recordedAt: posted, confirmedAt: &confirmed, ledgerID: "42",
 				})
 			}
 			if tc.historical != "" {
@@ -133,8 +169,8 @@ func TestWeeklyIssuanceDeductsUncoveredSettlementUsage(t *testing.T) {
 				t.Fatalf("settlement not ready: %+v, %+v", plan, issues)
 			}
 			item := plan.Contributions[0]
-			if plan.Amount != tc.want || usage.AdvanceSpent != tc.covered || item.Debt != tc.debt || item.Tail != tc.tail {
-				t.Fatalf("got amount %s, prepay coverage %s, debt %s, tail %s", plan.Amount, usage.AdvanceSpent, item.Debt, item.Tail)
+			if plan.Amount != tc.want || usage.AdvanceSpent != tc.covered || item.AdvanceSurplus != tc.surplus || item.Debt != "0" || item.Tail != tc.tail {
+				t.Fatalf("got amount %s, prepay coverage %s, surplus %s, debt %s, tail %s", plan.Amount, usage.AdvanceSpent, item.AdvanceSurplus, item.Debt, item.Tail)
 			}
 		})
 	}

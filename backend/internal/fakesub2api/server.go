@@ -70,8 +70,10 @@ type fixture struct {
 	history   []map[string]any
 	applied   map[string]appliedBalance
 
-	frozenBalance    uint64
-	loseBalanceReply bool
+	frozenBalance     uint64
+	loseBalanceReply  bool
+	delayBalanceProof bool
+	hideBalanceProof  bool
 }
 
 type result struct {
@@ -161,8 +163,19 @@ func (f *fixture) applyBrowserEvent(event BrowserEvent) (time.Time, error) {
 		f.setBrowserQuota(event.At, event.ResetAt, event.UsedPercent)
 	case "freeze":
 		f.frozenBalance = event.FrozenBalance
+	case "spend":
+		amount, ok := positiveAmount(json.RawMessage(event.ActualCost))
+		if !ok || f.balance.Cmp(amount) < 0 {
+			return time.Time{}, errors.New("invalid wallet consumption")
+		}
+		f.balance.Sub(f.balance, amount)
+		f.appendBrowserUsage(time.Now().UTC(), event.ActualCost, event.ActualCost)
 	case "lose_balance_reply":
 		f.loseBalanceReply = true
+	case "delay_balance_proof":
+		f.loseBalanceReply, f.delayBalanceProof = true, true
+	case "release_balance_proof":
+		f.hideBalanceProof = false
 	default:
 		return time.Time{}, errors.New("unknown browser event")
 	}

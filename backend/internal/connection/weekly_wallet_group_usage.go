@@ -35,6 +35,7 @@ type weeklySettlementDemand struct {
 	weeklyWalletUsageRequest
 	expires time.Time
 	stale   bool
+	cutoff  *time.Time
 }
 
 type weeklySettlementUsage struct {
@@ -90,7 +91,7 @@ func readWeeklySettlementUsage(ctx context.Context, tx pgx.Tx, env weeklyWalletG
 		if stale {
 			expires = estimate.view.Period.EndAt
 		}
-		return nil, &weeklySettlementDemand{request, expires, stale}, nil
+		return nil, &weeklySettlementDemand{request, expires, stale, &request.Key.Range.End}, nil
 	}
 	if fixed && request.Key.Range.End.After(cutoff) && !slices.ContainsFunc(usage.Uses, func(use weeklyWalletUse) bool {
 		return !use.At.Before(cutoff)
@@ -108,6 +109,68 @@ func readWeeklySettlementUsage(ctx context.Context, tx pgx.Tx, env weeklyWalletG
 		weeklyWalletAccountKey: cycle.weeklyWalletAccountKey, Cutoff: request.Key.Range.End.UTC(), Captures: usage.references(),
 		Spent: usageDecimal(&spent), AdvanceSpent: "0", uses: usage.Uses,
 	}, nil, nil
+}
+
+func readWeeklyAdvanceDebt(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, item weeklyIssuanceContribution,
+	account storedAccount, book weeklyIssuanceBook) (string, *weeklySettlementDemand, error) {
+	index := slices.IndexFunc(book, func(previous weeklyIssuancePosition) bool {
+		return previous.Phase == "settlement" && !previous.retry && previous.AdvanceSurplus != "" && item.follows(previous.weeklyIssuanceContribution)
+	})
+	if index < 0 {
+		return "", nil, nil
+	}
+	previous := &book[index]
+	creditIndex := slices.IndexFunc(book, func(advance weeklyIssuancePosition) bool {
+		return advance.origin == previous.Advance && advance.Phase == "advance" && !advance.retry &&
+			advance.bindingID == previous.bindingID && advance.weeklyWalletAccountKey == previous.weeklyWalletAccountKey &&
+			advance.phaseEnd().Equal(previous.phaseEnd())
+	})
+	surplus, gross := weeklyWalletAmount(previous.AdvanceSurplus), weeklyWalletAmount(previous.Gross)
+	if previous.ambiguous || creditIndex < 0 || surplus == nil || gross == nil {
+		return "legacy_credit_unverified", nil, nil
+	}
+	credit := book[creditIndex]
+	if credit.ambiguous || credit.recoveryUnverified || credit.confirmedAt == nil || !validRevision(credit.ledgerID) ||
+		!credit.recordedAt.Before(previous.End) || !credit.confirmedAt.Before(previous.End) {
+		return "legacy_credit_unverified", nil, nil
+	}
+	recovered := new(big.Rat)
+	if credit.recovered != nil {
+		recovered.Set(credit.recovered)
+	}
+	remaining := new(big.Rat).Sub(surplus, recovered)
+	if remaining.Sign() <= 0 {
+		return "", nil, nil
+	}
+	request := weeklyWalletUsageRequest{weeklyWalletUsageKey{previous.weeklyWalletAccountKey, usageDayRange{credit.recordedAt, previous.End}}, account}
+	use, err := readWeeklyWalletSettlementUsage(ctx, tx, env, request)
+	if err != nil {
+		return "", nil, err
+	}
+	if !use.Ready {
+		return "usage_unavailable", &weeklySettlementDemand{weeklyWalletUsageRequest: request, expires: item.End}, nil
+	}
+	spent, certain := allocateWeeklyCreditUses([]weeklyIssuancePosition{credit}, use.Uses, make(map[string]*big.Rat))
+	if !certain {
+		return "usage_conflict", nil, nil
+	}
+	debt := minWeeklyAmount(new(big.Rat).Sub(&spent[0], gross), remaining)
+	if debt.Sign() > 0 {
+		previous.advanceDebt = &weeklyIssuanceOffset{Amount: usageDecimal(debt), AdvanceUsage: &weeklyAdvanceUsage{
+			AdvanceOrigin: credit.origin, LedgerID: credit.ledgerID, Spent: usageDecimal(&spent[0]),
+			Recovered: usageDecimal(recovered), Captures: use.references(),
+		}}
+	}
+	return "", nil, nil
+}
+
+func queueWeeklySettlementDemands(ctx context.Context, tx pgx.Tx, c storedConfig, entry weeklyWalletEntry) error {
+	for _, demand := range entry.settlementDemands {
+		if err := queueWeeklyUsage(ctx, tx, c, demand.Account, demand.Key.Range, entry.RecordedAt, demand.expires, true, demand.stale, demand.cutoff); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r weeklyWalletUsageResult) references() []string {

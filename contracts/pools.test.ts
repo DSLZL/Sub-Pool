@@ -170,6 +170,37 @@ test("manual and automatic reclaim receipts identify the original credit", () =>
   }
 });
 
+test("formal surplus, current reclaim and next-cycle offsets preserve their receipt evidence", () => {
+  const cycle = { pool_id: id(5), account_id: id(2), period_start: stamp, period_end: "2026-11-08T00:00:00Z" };
+  const origin = "issuance:13:0", captures = ["2026-11-02:capture:9"];
+  const surplus = {
+    ...cycle, name: "Prepaid account", phase: "settlement", contract_id: "2", estimate_id: "7",
+    share_percent: "100", gross: "100", prior_issued: "120", amount: "0", debt: "0", tail: "0",
+    advance_origin: origin, advance_surplus: "20", offsets: [],
+  };
+  const topup = {
+    ...cycle, account_id: id(8), name: "Another account", phase: "settlement", contract_id: "2", estimate_id: "8",
+    share_percent: "100", gross: "45", prior_issued: "0", amount: "30", debt: "0", tail: "0",
+    offsets: [{ origin: "issuance:12:0", cycle: { ...cycle, account_id: id(8), period_start: "2026-10-25T00:00:00Z", period_end: stamp }, amount: "15",
+      advance_usage: { advance_origin: "issuance:11:0", ledger_id: "4", spent: "115", recovered: "5", captures: ["2026-10-31:capture:8"] } }],
+  };
+  const reclaim = {
+    balance_before: "40", protected: "20", amount: "20", usage_cutoff: "2026-11-03T00:00:00Z", cycles: [], pools: [id(5)],
+    credits: [{ origin, cycle, ledger_id: "5", issued: "120", spent: "80", recovered: "0", limit: "20", advance_surplus: "20",
+      captures, complete: true }],
+    recoveries: [{ origin, cycle, amount: "20" }], conservative: false,
+  };
+  const issuance = { amount: "30", balance: "40", frozen: "0", outstanding_debt: "0", contributions: [surplus, topup],
+    reclaim, target: "50", delta: "10" };
+  const receipt = { id: "14", participant_id: id(3), name: "Member", phase: "settlement", period_end: cycle.period_end,
+    recorded_at: "2026-11-03T00:00:00Z", state: "applied", application_id: "3", issuance };
+  assert.deepEqual(poolsOutputs.weeklyWalletSettlement.parse(receipt), receipt);
+  assert.equal(poolsOutputs.weeklyWalletSettlement.safeParse({ ...receipt, issuance: { ...issuance, delta: "30", target: "70" } }).success, false);
+  assert.equal(poolsOutputs.weeklyWalletSettlement.safeParse({
+    ...receipt, issuance: { ...issuance, contributions: [{ ...surplus, advance_surplus: "0" }, topup] },
+  }).success, false);
+});
+
 test("pool writes validate locally and never replay a lost acknowledgement", async () => {
   let calls = 0;
   const client = createPoolsClient("http://127.0.0.1:3000", (async () => { calls++; throw new TypeError("lost reply"); }) as typeof fetch);

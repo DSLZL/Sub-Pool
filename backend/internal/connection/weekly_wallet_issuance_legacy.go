@@ -23,7 +23,7 @@ type weeklyLegacyDebt struct {
 }
 
 func readLegacyWeeklyIssuanceBook(ctx context.Context, tx pgx.Tx, member Participant) (weeklyIssuanceBook, error) {
-	rows, err := tx.Query(ctx, `SELECT w.origin,w.pool_id,w.account_id,w.period_end,w.phase,w.recorded_at,w.snapshot,r.snapshot,`+walletApplicationSnapshotSQL+`,
+	rows, err := tx.Query(ctx, `SELECT w.origin,w.pool_id,w.account_id,w.period_end,w.phase,w.recorded_at,w.binding_id::text,w.snapshot,r.snapshot,`+walletApplicationSnapshotSQL+`,
 		(SELECT x.recorded_at FROM wallet_application_results x WHERE x.application_id=w.application_id ORDER BY x.id DESC LIMIT 1),
 		w.application_id IS NOT NULL AND count(*) OVER (PARTITION BY w.application_id)>1
 	 FROM (
@@ -51,13 +51,13 @@ func readLegacyWeeklyIssuanceBook(ctx context.Context, tx pgx.Tx, member Partici
 		}
 	}
 	for rows.Next() {
-		var origin, phase string
+		var origin, phase, bindingID string
 		var pool, account *string
 		var end, recorded time.Time
 		var raw, request, result []byte
 		var confirmed *time.Time
 		var sharedReceipt bool
-		if err = rows.Scan(&origin, &pool, &account, &end, &phase, &recorded, &raw, &request, &result, &confirmed, &sharedReceipt); err != nil {
+		if err = rows.Scan(&origin, &pool, &account, &end, &phase, &recorded, &bindingID, &raw, &request, &result, &confirmed, &sharedReceipt); err != nil {
 			return nil, err
 		}
 		credited, ledgerID, proven := legacyWeeklyCredit(request, result, member)
@@ -69,7 +69,7 @@ func readLegacyWeeklyIssuanceBook(ctx context.Context, tx pgx.Tx, member Partici
 			}
 			cycle := weeklyWalletCycle{weeklyWalletAccountKey: weeklyWalletAccountKey{*pool, *account}, Start: end.UTC().Add(-nativeWeek), End: end.UTC()}
 			position := weeklyIssuancePosition{weeklyIssuanceContribution: weeklyIssuanceContribution{
-				weeklyWalletCycle: cycle, Phase: phase, Gross: old.Gross, Amount: credited,
+				weeklyWalletCycle: cycle, Phase: phase, Gross: old.Gross, Amount: credited, bindingID: bindingID,
 			}, origin: origin, ambiguous: !proven, recordedAt: recorded, confirmedAt: confirmed, ledgerID: ledgerID}
 			key := weeklyLegacyPhase{cycle.weeklyWalletAccountKey, cycle.End, phase}
 			used := weeklyWalletAmount(old.OpeningDebt)
@@ -103,7 +103,7 @@ func readLegacyWeeklyIssuanceBook(ctx context.Context, tx pgx.Tx, member Partici
 			index, found := phases[key]
 			if !found {
 				position := weeklyIssuancePosition{weeklyIssuanceContribution: weeklyIssuanceContribution{
-					weeklyWalletCycle: cycle, Phase: item.Phase, Gross: item.Gross, Amount: "0",
+					weeklyWalletCycle: cycle, Phase: item.Phase, Gross: item.Gross, Amount: "0", bindingID: bindingID,
 				}, origin: fmt.Sprintf("%s:%d", origin, ordinal), recordedAt: recorded}
 				if proven && len(group.Contributions) == 1 && len(group.Closed) == 0 {
 					position.Amount = credited

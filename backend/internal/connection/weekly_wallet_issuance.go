@@ -113,10 +113,8 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 		if reason != "" {
 			statusConfig, started = env.config, time.Now().UTC()
 		}
-		for _, demand := range entry.settlementDemands {
-			if err = queueWeeklyUsage(ctx, tx, env.config, demand.Account, demand.Key.Range, entry.RecordedAt, demand.expires, true, demand.stale, &demand.Key.Range.End); err != nil {
-				return entry, err
-			}
+		if err = queueWeeklySettlementDemands(ctx, tx, env.config, entry); err != nil {
+			return entry, err
 		}
 	}
 	if manual == nil && entry.State != "ready" && entry.State != "reclaim_ready" {
@@ -141,6 +139,9 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 			return entry, err
 		}
 		if entry.State == "reclaim_ready" && !protection.hasRecoverableCredit() {
+			if manual == nil && len(entry.settlementDemands) != 0 {
+				return entry, tx.Commit(ctx)
+			}
 			return entry, weeklyIssuanceBlock("ISSUANCE_PLAN_UNAVAILABLE")
 		}
 	}
@@ -382,6 +383,39 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 						return false, err
 					}
 				}
+				if entry.Issuance.Reclaim != nil {
+					if entry.Issuance.Reclaim.Amount != "0" {
+						check := candidate.entry
+						if check.calibration == nil {
+							return false, nil
+						}
+						balance, frozen, verified := s.nativeWalletFields(allowUpstreamWait(ctx), env.config, kind, secret, env.member.Binding.UpstreamUserID)
+						if !verified {
+							return false, nil
+						}
+						proof, err := check.calibration.readProtection(ctx, dispatch, env, s.monitoringNow().Truncate(time.Microsecond))
+						if err != nil {
+							return false, err
+						}
+						if err = s.verifyWeeklyReclaimLedger(ctx, dispatch, env.config, kind, secret, env.member, proof); err != nil {
+							return false, err
+						}
+						check.Issuance.Balance, check.Issuance.Frozen = balance, frozen
+						cap := weeklyWalletAmount(entry.Issuance.Reclaim.Amount)
+						if !check.Issuance.applyReclaim(check.calibration, proof, cap) || check.Issuance.nativeDelta() != entry.Issuance.nativeDelta() ||
+							!sameWeeklyRecoveries(check.Issuance.Reclaim.Recoveries, entry.Issuance.Reclaim.Recoveries) {
+							return false, nil
+						}
+						// The final wallet and ledger reads consume upstream request slots.
+						wait, cancel := context.WithTimeout(ctx, s.upstream.readTimeout)
+						err = s.upstream.waitToWrite(wait, env.config.BaseURL)
+						cancel()
+						if err != nil {
+							intent.Reason = "UPSTREAM_BUSY"
+							return false, nil
+						}
+					}
+				}
 				now := time.Now()
 				for _, usage := range entry.issuanceRecord.SettlementUsage {
 					if s.monitoringNow().After(usage.Cutoff.Add(time.Duration(env.policy.StaleAfterSeconds) * time.Second)) {
@@ -396,28 +430,6 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 				if entry.Issuance.Reclaim != nil {
 					for _, cycle := range entry.Issuance.Reclaim.Cycles {
 						if !now.Before(cycle.End) {
-							return false, nil
-						}
-					}
-					if entry.Issuance.Reclaim.Amount != "0" {
-						if current.calibration == nil {
-							return false, nil
-						}
-						balance, frozen, verified := s.nativeWalletFields(allowUpstreamWait(ctx), env.config, kind, secret, env.member.Binding.UpstreamUserID)
-						if !verified {
-							return false, nil
-						}
-						proof, err := current.calibration.readProtection(ctx, dispatch, env, s.monitoringNow().Truncate(time.Microsecond))
-						if err != nil {
-							return false, err
-						}
-						if err = s.verifyWeeklyReclaimLedger(ctx, dispatch, env.config, kind, secret, env.member, proof); err != nil {
-							return false, err
-						}
-						current.Issuance.Balance, current.Issuance.Frozen = balance, frozen
-						cap := weeklyWalletAmount(entry.Issuance.Reclaim.Amount)
-						if !current.Issuance.applyReclaim(current.calibration, proof, cap) || current.Issuance.nativeDelta() != entry.Issuance.nativeDelta() ||
-							!sameWeeklyRecoveries(current.Issuance.Reclaim.Recoveries, entry.Issuance.Reclaim.Recoveries) {
 							return false, nil
 						}
 					}

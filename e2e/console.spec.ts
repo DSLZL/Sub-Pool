@@ -59,7 +59,11 @@ async function firstLogin(page: Page) {
 }
 
 async function setSchedule(page: Page, enabled: boolean) {
-  await tab(page, "采集设置").click();
+  const collection = tab(page, "采集设置");
+  await expect(async () => {
+    await collection.click();
+    await expect(collection).toHaveAttribute("aria-selected", "true", { timeout: 1000 });
+  }).toPass({ timeout: 10_000 });
   const schedule = page.getByRole("switch", { name: "定时采集", exact: true });
   const usage = page.getByRole("switch", { name: /^定时采集用量/ });
   const save = button(page, "保存");
@@ -1414,13 +1418,8 @@ test("原生观测可从控制台重建索引并回读计划", async ({ page }) 
   await expect(drawer.locator('[title="native-period-index-v1"]')).toBeVisible();
 });
 
-test("周额度原生链路从可信估算到次周预发", async ({ page }) => {
-  test.setTimeout(240_000);
-
-  const post = async <T>(route: string, data: object) => json<T>(await page.request.post(
-    app.origin + "/api/v1/" + route, { headers: { origin: app.origin }, data },
-  ));
-  const contract = await test.step("通过控制台接入来源、纳管、绑定参与者并授权", async () => {
+async function prepareBrowserWeeklyWallet(page: Page) {
+  return test.step("通过控制台接入来源、纳管、绑定参与者并授权", async () => {
     await app.browserEvent({ kind: "reset_weekly_data" });
     await firstLogin(page);
     await page.goto(app.origin + "/console/connection");
@@ -1470,7 +1469,15 @@ test("周额度原生链路从可信估算到次周预发", async ({ page }) => 
     return json<{ id: string; pool_id: string; source_id: string; connection_revision: string;
       accounts: { id: string }[]; participants: { id: string; share_percent: string }[] }>(saved);
   });
+}
 
+test("周额度原生链路从可信估算到次周预发", async ({ page }) => {
+  test.setTimeout(240_000);
+
+  const post = async <T>(route: string, data: object) => json<T>(await page.request.post(
+    app.origin + "/api/v1/" + route, { headers: { origin: app.origin }, data },
+  ));
+  const contract = await prepareBrowserWeeklyWallet(page);
   await test.step("账号详情读取已保存的状态，立即刷新单独请求", async () => {
     const reads: string[] = [];
     const record = (request: { url(): string }) => {
@@ -1868,5 +1875,146 @@ test("周额度原生链路从可信估算到次周预发", async ({ page }) => 
     await expect(dialog.getByRole("button", { name: "回收过期余额", exact: true })).toHaveCount(0);
     expect(await user()).toMatchObject({ balance: 23 });
     expect(await ledger()).toEqual([expect.objectContaining({ value: 5, notes: "C6 top-up with calibration enabled" }), ...previous]);
+  });
+});
+
+test("正式结算回收预发超额并核对次周实际超用", async ({ page }) => {
+  test.setTimeout(240_000);
+  const contract = await prepareBrowserWeeklyWallet(page);
+  const accountId = contract.accounts[0].id, participantId = contract.participants[0].id;
+  const post = async <T>(route: string, data: object) => json<T>(await page.request.post(
+    app.origin + "/api/v1/" + route, { headers: { origin: app.origin }, data },
+  ));
+  type Issued = {
+    id: string; state: string; phase: string; application_id: string;
+    recorded_at: string; issuance: { amount: string };
+  };
+  const status = () => post<{ revision: string; pool_revision: string; issuances: Issued[] }>("pools/weekly-wallet", { id: contract.pool_id });
+  const configure = async (calibrate_balance: boolean) => {
+    const { revision, pool_revision } = await status();
+    expect(await post("pools/weekly-wallet/configure", {
+      id: contract.pool_id, revision, pool_revision, enabled: true, auto_allocate: false, calibrate_balance,
+      first_week_capacity: { [accountId]: "600" },
+    })).toMatchObject({ enabled: true, auto_allocate: false, calibrate_balance });
+  };
+  const observe = async (used_percent: number, at: number, reset: number, actual_cost?: number) => {
+    await app.browserEvent({ kind: "observe", used_percent, at: new Date(at).toISOString(), reset_at: new Date(reset).toISOString(),
+      ...(actual_cost === undefined ? {} : { total_cost: actual_cost, actual_cost }) });
+  };
+  const collect = async (percent: number, at: number, reset: number, cost?: number) => {
+    await observe(percent, at, reset, cost);
+    await app.advanceCollectionCooldown(accountId);
+    await post("monitoring/collect", { source_id: contract.source_id, connection_revision: contract.connection_revision, all: false, account_ids: [accountId] });
+    await expect.poll(async () => {
+      const evidence = await post<{ native_weekly: { observation: { used_percent: string; source_at: string } | null } | null }>(
+        "estimates/current", { account_id: accountId });
+      return evidence.native_weekly?.observation?.used_percent;
+    }, { timeout: 18_000 }).toBe(String(percent));
+  };
+  const queueUsage = async (start_at: string, end: number) => {
+    const { account, connection_revision } = await post<{ account: { revision: string }; connection_revision: string }>(
+      "accounts/get", { id: accountId },
+    );
+    return post("usage/days/queue", { id: accountId, revision: account.revision, source_id: contract.source_id,
+      connection_revision, start_at, end_at: new Date(end).toISOString() });
+  };
+  const recommendation = () => post<{ recalculation_queued: boolean; proposal: { delta: string } | null }>(
+    "pools/weekly-wallet/recommendation", { id: participantId },
+  );
+  const recalculate = async (expected: { state: string; proposal: { delta: string; [field: string]: unknown } }) => {
+    const wallet = await post<{ participant_revision: string; binding_id: string; source_id: string; connection_revision: string; latest_read: { id: string } | null }>(
+      "wallets/get", { participant_id: participantId });
+    await post("wallets/refresh", {
+      participant_id: participantId, participant_revision: wallet.participant_revision, binding_id: wallet.binding_id,
+      source_id: wallet.source_id, connection_revision: wallet.connection_revision, latest_id: wallet.latest_read?.id ?? "0",
+    });
+    await post("pools/weekly-wallet/recommendation/recalculate", { id: participantId });
+    await expect.poll(async () => {
+      const current = await recommendation();
+      if (!current.recalculation_queued && current.proposal?.delta !== expected.proposal.delta) {
+        await post("pools/weekly-wallet/recommendation/recalculate", { id: participantId });
+      }
+      return current;
+    }, { timeout: 25_000, intervals: [1000, 2000] }).toMatchObject({ recalculation_queued: false, ...expected });
+  };
+
+  await configure(false);
+  const now = Date.now(), reset = now + 105_000, week = 7 * 86_400_000;
+  await observe(0, now - 120_000, reset);
+  await page.goto(app.origin + "/console/connection");
+  await setSchedule(page, true);
+  const advance = await test.step("按 240 的成员容量预发 120", async () => {
+    await expect.poll(async () => (await status()).issuances, { timeout: 35_000 }).toEqual(expect.arrayContaining([
+      expect.objectContaining({ phase: "advance", state: "applied", issuance: expect.objectContaining({ amount: "120" }) }),
+    ]));
+    return (await status()).issuances[0]!;
+  });
+  for (const [i, percent] of [8, 16, 24].entries()) {
+    await collect(percent, now - (6 - i) * 10_000, reset, 20);
+  }
+  await expect.poll(() => post("estimates/current", { account_id: accountId }), { timeout: 35_000 }).toMatchObject({
+    native_weekly: { state: "ready", latest: { cumulative: { confidence: "trusted" } } },
+  });
+  await app.browserEvent({ kind: "spend", actual_cost: 80 });
+  await queueUsage(advance.recorded_at, Date.now());
+  await recalculate({ state: "ready", proposal: { delta: "0", issuance: {
+    contributions: [{ gross: "100", prior_issued: "120", advance_surplus: "20" }],
+  } } });
+  await page.goto(app.origin + "/console/balances");
+  let dialog = page.getByRole("dialog");
+  await row(page, member).getByRole("button", { name: "周额度建议", exact: true }).click();
+  await expect(dialog.getByText("本期多发 20.00", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("本次回收 0.00 · 钱包净变动 0.00", { exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+
+  const settled = await test.step("校准开启时手动回收 5，按原回执确认丢失的响应", async () => {
+    await configure(true);
+    await app.browserEvent({ kind: "freeze", frozen_balance: 15 });
+    await recalculate({ state: "ready", proposal: { delta: "-5", reclaim_confirmation: expect.any(String) } });
+    await row(page, member).getByRole("button", { name: "周额度建议", exact: true }).click();
+    dialog = page.getByRole("dialog");
+    await expect(dialog.getByText("可回收 5.00", { exact: true })).toBeVisible();
+    await expect(dialog.getByText(/钱包净变动 -5\.00/)).toBeVisible();
+    const submit = dialog.getByRole("button", { name: "确认结算", exact: true });
+    await expect(submit).toBeDisabled();
+    await dialog.getByRole("checkbox", { name: "确认专用钱包" }).check();
+    await app.browserEvent({ kind: "delay_balance_proof" });
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith("/api/v1/pools/weekly-wallet/apply") && r.request().method() === "POST"),
+      submit.click(),
+    ]);
+    const receipt = await json<Issued>(response);
+    if (receipt.state === "rejected") {
+      const adjustment = await post<{ reason: string }>("wallet-applications/get", { id: receipt.application_id });
+      throw new Error("正式回收未派发，回执原因 " + adjustment.reason);
+    }
+    expect(receipt).toMatchObject({
+      phase: "settlement", state: "unknown", application_id: expect.any(String),
+      issuance: { delta: "-5", reclaim: { amount: "5", recoveries: [{ origin: "issuance:" + advance.id + ":0", amount: "5" }] } },
+    });
+    await app.browserEvent({ kind: "release_balance_proof" });
+    expect(await post("wallet-applications/reconcile", { id: receipt.application_id })).toMatchObject({ id: receipt.application_id, state: "applied" });
+    return receipt;
+  });
+  await test.step("期末核实已用 115，下期 50 只抵扣 15 并发放 35", async () => {
+    await app.browserEvent({ kind: "freeze", frozen_balance: 0 });
+    await app.browserEvent({ kind: "spend", actual_cost: 35 });
+    await expect.poll(Date.now, { timeout: 115_000 }).toBeGreaterThan(reset + 1000);
+    await collect(0, reset + 100, reset + week);
+    await expect.poll(async () => (await status()).issuances, { timeout: 40_000 }).toEqual(expect.arrayContaining([
+      expect.objectContaining({ phase: "advance", state: "applied", issuance: expect.objectContaining({
+        amount: "35", contributions: [expect.objectContaining({ gross: "50", offsets: [expect.objectContaining({
+          origin: "issuance:" + settled.id + ":0", amount: "15", advance_usage: expect.objectContaining({
+            advance_origin: "issuance:" + advance.id + ":0", ledger_id: expect.stringMatching(/^\d+$/),
+            spent: "115", recovered: "5", captures: expect.arrayContaining([expect.stringContaining(":capture:")]),
+          }),
+        })] })],
+      }) }),
+    ]));
+    const history = (await fixtureRead<{ data: { items: Array<{ value: number; notes: string }> } }>(
+      "users/21/balance-history?page=1&page_size=20",
+    )).data.items;
+    expect(history.map(item => item.value).sort((a, b) => a - b)).toEqual([-5, 35, 120]);
+    expect(new Set(history.map(item => item.notes)).size).toBe(3);
   });
 });
