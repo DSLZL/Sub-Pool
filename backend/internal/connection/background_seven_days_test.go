@@ -226,9 +226,11 @@ func TestBackgroundSevenDaysAfterAPILogout(t *testing.T) {
 				AND NOT EXISTS(SELECT 1 FROM weekly_wallet_recommendation_queue WHERE binding_id=$1)`, member.Binding.ID, at)
 		})
 		if day == 6 {
-			waitFor("native estimate and automatic issuance", func() bool {
+			// Keep the simulated cycle open until the worker confirms the adjustment.
+			waitFor("native estimate and confirmed automatic issuance", func() bool {
 				return check(`SELECT EXISTS(SELECT 1 FROM native_weekly_estimates WHERE account_id=$1 AND work->>'wallet_capacity' IS NOT NULL)
-					AND EXISTS(SELECT 1 FROM weekly_wallet_issuances WHERE binding_id=$2)`, account.ID, member.Binding.ID)
+					AND EXISTS(SELECT 1 FROM weekly_wallet_issuances w JOIN wallet_application_requests r ON r.id=w.application_id
+					WHERE w.binding_id=$2 AND `+walletApplicationSnapshotSQL+`->>'state'='applied')`, account.ID, member.Binding.ID)
 			})
 		}
 	}
