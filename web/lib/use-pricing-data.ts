@@ -2,11 +2,11 @@
 
 import { glossary, uiCopy } from "@/lib/glossary";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { requestFailureText } from "./request-id";
+import { failureText, randomRequestID } from "./request-id";
 import { createConnectionClient, createPricingClient } from "@sub-pool/contracts/client";
 import type { PricingChange, PricingControl, PricingOperation, PricingDefault } from "@sub-pool/contracts/pricing";
 import { connectionFailure } from "./connection-data";
-import { checkPricingReceipt, pricingActionAllowed, pricingOperationText, pricingRequestID, PricingReadError, readPricingDefault, readPricingGroup, readPricingGroups } from "./pricing-data";
+import { checkPricingReceipt, pricingActionAllowed, pricingOperationText, PricingReadError, readPricingDefault, readPricingGroup, readPricingGroups } from "./pricing-data";
 import { useApp, useFocusRefresh } from "./store";
 import { usePricingHistory } from "./use-pricing-history";
 
@@ -30,7 +30,7 @@ export function usePricingData() {
   const failure = useCallback((error: unknown) => {
     const safe = connectionFailure(error);
     if ([401, 403, 404].includes(safe.status)) void refreshSession();
-    return error instanceof PricingReadError ? error.message : safe.status === 0 ? requestFailureText(safe.text, uiCopy.readFailed) : safe.text;
+    return error instanceof PricingReadError ? error.message : failureText(safe, uiCopy.readFailed);
   }, [refreshSession]);
   useFocusRefresh(() => setRefresh(value => value + 1));
   useEffect(() => {
@@ -114,13 +114,13 @@ export function usePricingData() {
   };
   const apply = (changes: PricingChange[], fingerprint: string) => {
     if (!data || !visibleControl?.can_apply || visibleControl.fingerprint !== fingerprint || !changes.length) return Promise.resolve(false);
-    const input = { source_id: data.sourceID, revision: data.revision, group_id: groupID, request_id: pricingRequestID(), expected_fingerprint: fingerprint, acknowledge_shared_impact: true as const, changes };
+    const input = { source_id: data.sourceID, revision: data.revision, group_id: groupID, request_id: randomRequestID(), expected_fingerprint: fingerprint, acknowledge_shared_impact: true as const, changes };
     return perform(() => createPricingClient(window.location.origin).apply(input), { ...input, connection_revision: input.revision }, "已确认写入");
   };
   const act = (kind: "revert" | "retry" | "review", operation: PricingOperation) => {
     if (!pricingActionAllowed(kind, operation, data) || !operations?.some(item => item.id === operation.id && item.revision === operation.revision && item.source_id === operation.source_id)) return Promise.resolve(false);
     const client = createPricingClient(window.location.origin), input = { id: operation.id, revision: operation.revision, acknowledge_shared_impact: true as const };
-    const requestID = kind === "retry" ? pricingRequestID() : operation.request_id;
+    const requestID = kind === "retry" ? randomRequestID() : operation.request_id;
     return perform(() => kind === "revert" ? client.revert(input) : kind === "retry" ? client.retry({ ...input, request_id: requestID }) : client.review({ id: operation.id, revision: operation.revision, acknowledge_result_unknown: true }), { ...operation, request_id: requestID }, kind === "revert" ? "已确认撤回" : "重试已确认");
   };
   return { allowed, owner, key, detailKey, groups, groupID, targets: data, detail: visible ? detail.data : null, control: visibleControl, operations, busy, apply, act,

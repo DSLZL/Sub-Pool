@@ -41,7 +41,6 @@ test("daily reads discard a different account, authority, settings, timezone, sc
   await assert.rejects(readDailyObservationHistory(input, expected, async () => { throw new Error("late read failed"); }), /late read failed/);
 });
 
-
 function first<T>(values: T[]): T { const value = values[0]; assert.ok(value !== undefined); return value; }
 function metadata(value: UsageHistory) { assert.ok(value.history); return value.history; }
 function currentPair(value: DailyObservationHistory) { assert.ok(value.current); return value.current; }
@@ -88,7 +87,6 @@ test("month reads retain server amounts, exact selections and clipped query boun
   assert.equal(value.grain, "month");
   assert.equal(value.history?.selections[0]?.id, captureID);
 });
-
 
 test("account summaries reject changed authority, account, capture, scope, calendar or nanosecond range", async () => {
   const changes: ((value: UsageHistory) => void)[] = [

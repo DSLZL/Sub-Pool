@@ -6,6 +6,7 @@ import { useState } from "react";
 import type { DispatchPause } from "@sub-pool/contracts/dispatch";
 import { PauseCircle, Clock, Lock } from "lucide-react";
 import { Badge, Button, Callout, Card, Checkbox, Field, Input, Modal, Mono, Outcome, PageHeader, Select, Table } from "@/components/ui";
+import { randomRequestID } from "@/lib/request-id";
 import { useApp } from "@/lib/store";
 import { UpstreamWriteConditions } from "@/components/upstream-write-conditions";
 import { dispatchObservationText } from "@/lib/dispatch-data";
@@ -57,9 +58,8 @@ export default function DispatchPage() {
       else if (dialog.action === "restore") result = await control.restore(input);
       else if (restoreAt) result = await control.reschedule({ ...input, restore_at: restoreAt });
     } else if (data.observation && restoreAt) {
-      const requestID = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16)))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
       result = await control.pause({ id: data.observation.id, revision: data.observation.revision, source_id: data.observation.source_id,
-        connection_revision: data.observation.connection_revision, request_id: requestID, restore_at: restoreAt, acknowledge_account_wide: true });
+        connection_revision: data.observation.connection_revision, request_id: randomRequestID(), restore_at: restoreAt, acknowledge_account_wide: true });
     }
     data.reload();
     if (result) close();

@@ -2,7 +2,7 @@
 
 import { uiCopy } from "@/lib/glossary";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { requestFailureText } from "./request-id";
+import { failureText } from "./request-id";
 import { createParticipantsClient } from "@sub-pool/contracts/client";
 import { connectionFailure } from "@/lib/connection-data";
 import { RecordedSelectionError } from "@/lib/pools-data";
@@ -41,7 +41,7 @@ export function useUsageData(scope: ReturnType<typeof useScope>, days: 7 | 14, a
       } catch (error) {
         if (!alive) return;
         const failure = connectionFailure(error);
-        setState({ ...base, data: null, ready: false, error: error instanceof RecordedSelectionError ? error.message : failure.status === 0 ? requestFailureText(failure.text, "用量读取不齐。") : failure.text });
+        setState({ ...base, data: null, ready: false, error: error instanceof RecordedSelectionError ? error.message : failureText(failure, "用量读取不齐。") });
         if (error instanceof UsageReadError || [401, 403, 404].includes(failure.status)) void refreshSession();
         if (error instanceof UsageReadError) void refreshSettings();
       }

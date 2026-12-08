@@ -182,7 +182,6 @@ test("observation client uses fixed validated routes and never retries a lost mu
   assert.throws(() => createObservationsClient("https://example.test/redirect"));
 });
 
-
 test("recommendation links retain an exact immutable chain through one strict fixed read", async () => {
   const link = { observation_id: record.id, account_id: id, recommendation: { id: "9007199254740995", participant_id: otherID, estimate_id: "9007199254740994", generated_at: at } };
   let calls = 0;

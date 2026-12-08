@@ -2,7 +2,7 @@
 
 import { uiCopy } from "@/lib/glossary";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { requestFailureText } from "./request-id";
+import { failureText } from "./request-id";
 import { createObservationsClient } from "@sub-pool/contracts/client";
 import { observationReason, type Observation } from "@sub-pool/contracts/observations";
 import { connectionFailure } from "@/lib/connection-data";
@@ -63,7 +63,7 @@ export function useObservationData(scope: ReturnType<typeof useScope>, account: 
       } catch (error) {
         if (!alive) return;
         const result = connectionFailure(error);
-        setList({ key, rows: [], ready: false, error: error instanceof ObservationReadError ? error.message : result.status === 0 ? requestFailureText(result.text, "读取失败，重试。") : result.text });
+        setList({ key, rows: [], ready: false, error: error instanceof ObservationReadError ? error.message : failureText(result, "读取失败，重试。") });
         if ([401, 403, 404].includes(result.status)) void refreshSession();
       }
     })();
@@ -81,7 +81,7 @@ export function useObservationData(scope: ReturnType<typeof useScope>, account: 
       } catch (error) {
         if (!alive) return;
         const result = connectionFailure(error);
-        setDetail({ selection, data: null, error: error instanceof ObservationReadError ? error.message : result.status === 0 ? requestFailureText(result.text, "详情待核对。") : result.text });
+        setDetail({ selection, data: null, error: error instanceof ObservationReadError ? error.message : failureText(result, "详情待核对。") });
         if ([401, 403, 404].includes(result.status)) void refreshSession();
       }
     })();

@@ -3,7 +3,7 @@
 import { glossary, uiCopy } from "@/lib/glossary";
 import { Timestamp } from "@/components/timestamp";
 import { Suspense, useEffect, useRef, useState } from "react";
-import { requestFailureText } from "@/lib/request-id";
+import { failureText } from "@/lib/request-id";
 import { useSearchParams } from "next/navigation";
 import { RefreshCw } from "lucide-react";
 import { createAccountsClient, createMonitoringClient } from "@sub-pool/contracts/client";
@@ -100,7 +100,7 @@ function AccountsInner() {
       if (!current()) return;
       const failure = connectionFailure(error);
       if ([0, 404, 409].includes(failure.status)) runtimeRequest.current.locked = true;
-      setRuntimeRead({ id: account.id, pending: false, unknown: failure.status === 0, error: failure.status === 0 ? requestFailureText(failure.text, uiCopy.pendingResult) : failure.text });
+      setRuntimeRead({ id: account.id, pending: false, unknown: failure.status === 0, error: failureText(failure, uiCopy.pendingResult) });
       if ([401, 403, 404].includes(failure.status)) void refreshSession();
     } finally {
       if (runtimeRequest.current.generation === generation) {
@@ -132,7 +132,7 @@ function AccountsInner() {
       } catch (error) {
         if (!alive) return;
         const failure = connectionFailure(error);
-        setModelError(failure.status === 0 ? requestFailureText(failure.text, "模型待核对。") : failure.text);
+        setModelError(failureText(failure, "模型待核对。"));
         if (failure.status === 401 || failure.status === 403) void refreshSession();
       }
     })();
@@ -156,7 +156,7 @@ function AccountsInner() {
       } catch (error) {
         if (!alive) return;
         const failure = connectionFailure(error);
-        setRunError(failure.status === 0 ? requestFailureText(failure.text, "读取批次结果。") : failure.text);
+        setRunError(failureText(failure, "读取批次结果。"));
         if (failure.status === 401 || failure.status === 403) void refreshSession();
       }
     };

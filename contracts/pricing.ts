@@ -1,6 +1,6 @@
 import { oc } from "@orpc/contract";
 import { z } from "zod";
-import { authErrorData, session } from "./auth";
+import { authErrorData, timestamp } from "./auth";
 import { capabilityCheck, discoveredAccount } from "./connection";
 import { objectID, revision } from "./users";
 
@@ -10,37 +10,37 @@ const text = (limit: number) => z.string().min(1).max(limit).refine(value => new
 const decimal = z.string().regex(/^(0|[1-9]\d{0,37})(\.\d{1,36})?$/);
 const count = z.string().regex(/^(0|[1-9]\d{0,18})$/).refine(value => BigInt(value) <= 9223372036854775807n);
 const total = z.string().regex(/^(0|[1-9]\d*)$/).refine(value => BigInt(value) <= 214748364700n).nullable();
-const check = z.object({
+const check = z.strictObject({
   ...capabilityCheck.shape,
   id: z.enum(["run_mode", "pricing.groups.read", "pricing.group.read", "pricing.accounts.read", "pricing.default.read"]),
   reason: z.union([capabilityCheck.shape.reason, z.literal("GROUP_NOT_VERIFIED")]),
-}).strict();
+});
 const scope = { revision, source_id: objectID };
 const context = {
-  ...scope, checked_at: session.shape.created_at, run_mode: z.enum(["standard", "simple"]).nullable(), mode_read: check,
+  ...scope, checked_at: timestamp, run_mode: z.enum(["standard", "simple"]).nullable(), mode_read: check,
   can_apply: z.literal(false), write_reason: z.literal("PRICING_WRITE_UNQUALIFIED"),
 };
 const currentMode = (value: { run_mode: string | null; mode_read: z.infer<typeof check> }) => value.mode_read.id === "run_mode" && (value.run_mode !== null) === (value.mode_read.state === "available");
-export const pricingGroupsInput = z.object({ ...scope, page, search: z.union([z.literal(""), text(100)]) }).strict();
-export const pricingGroupInput = z.object({ ...scope, group_id: revision, page }).strict();
-export const pricingDefaultInput = z.object({ ...scope, model: text(256) }).strict();
-const group = z.object({ id: revision, name: text(512), status: text(64).nullable(), account_count: count.nullable() }).strict();
+export const pricingGroupsInput = z.strictObject({ ...scope, page, search: z.union([z.literal(""), text(100)]) });
+export const pricingGroupInput = z.strictObject({ ...scope, group_id: revision, page });
+export const pricingDefaultInput = z.strictObject({ ...scope, model: text(256) });
+const group = z.strictObject({ id: revision, name: text(512), status: text(64).nullable(), account_count: count.nullable() });
 const amountNames = ["input_price", "output_price", "cache_write_price", "cache_write_1h_price", "cache_read_price", "image_input_price", "image_output_price", "per_request_price", "fast_multiplier", "flex_multiplier"] as const;
-const values = z.object({
+const values = z.strictObject({
   input_price: decimal.nullable(), output_price: decimal.nullable(), cache_write_price: decimal.nullable(), cache_write_1h_price: decimal.nullable(), cache_read_price: decimal.nullable(),
   image_input_price: decimal.nullable(), image_output_price: decimal.nullable(), per_request_price: decimal.nullable(), fast_multiplier: decimal.nullable(), flex_multiplier: decimal.nullable(),
-}).strict();
+});
 const detailNames = ["intervals", "time_pricing", "reasoning_effort_multipliers"] as const;
 const nativeDetail = z.string().max(65536).refine(raw => { try { JSON.parse(raw); return true; } catch { return false; } });
-const rule = z.object({
+const rule = z.strictObject({
   models: z.array(text(256)).min(1).max(100), billing_mode: z.enum(["", "token", "per_request", "image", "video"]), values,
   unreported: z.array(z.enum(amountNames)).max(10), unprojected: z.array(z.enum(["intervals", "time_pricing", "reasoning_effort_multipliers"])).max(3),
-  native_details: z.object({ intervals: nativeDetail.optional(), time_pricing: nativeDetail.optional(), reasoning_effort_multipliers: nativeDetail.optional() }).strict().optional(),
-}).strict().refine(value => new Set(value.unreported).size === value.unreported.length && new Set(value.unprojected).size === value.unprojected.length && value.unreported.every(name => value.values[name] === null) && (!value.native_details || detailNames.every(name => value.unprojected.includes(name) !== (name in (value.native_details ?? {})))));
-const configuration = z.object({
+  native_details: z.strictObject({ intervals: nativeDetail.optional(), time_pricing: nativeDetail.optional(), reasoning_effort_multipliers: nativeDetail.optional() }).optional(),
+}).refine(value => new Set(value.unreported).size === value.unreported.length && new Set(value.unprojected).size === value.unprojected.length && value.unreported.every(name => value.values[name] === null) && (!value.native_details || detailNames.every(name => value.unprojected.includes(name) !== (name in (value.native_details ?? {})))));
+const configuration = z.strictObject({
   rate_multiplier: decimal.nullable(), force_openai_fast: z.boolean().nullable(), free_openai_fast: z.boolean().nullable(), long_context_pricing_enabled: z.boolean().nullable(), model_rules: z.array(rule).max(100).nullable(),
   unreported: z.array(z.enum(["rate_multiplier", "force_openai_fast", "free_openai_fast", "long_context_pricing_enabled", "model_pricing"])).max(5), projection: z.literal("base_fields_only"), unit: z.literal("native_config_value"),
-}).strict().refine(value => new Set(value.unreported).size === value.unreported.length && configurationFields.every(name => ((name === "model_pricing" ? value.model_rules : value[name]) === null) === value.unreported.includes(name)));
+}).refine(value => new Set(value.unreported).size === value.unreported.length && configurationFields.every(name => ((name === "model_pricing" ? value.model_rules : value[name]) === null) === value.unreported.includes(name)));
 const configurationFields = ["rate_multiplier", "force_openai_fast", "free_openai_fast", "long_context_pricing_enabled", "model_pricing"] as const;
 const pagination = { page, total, next_page: page.nullable() };
 function validPage(value: { page: number; total: string | null; next_page: number | null }, length: number, available: boolean) {
@@ -49,20 +49,20 @@ function validPage(value: { page: number; total: string | null; next_page: numbe
   const total = Number(value.total);
   return length === Math.max(0, Math.min(100, total - (value.page - 1) * 100)) && value.next_page === (value.page * 100 < total ? value.page + 1 : null);
 }
-export const pricingGroups = z.object({ ...context, ...pagination, groups: z.array(group).max(100), read: check }).strict().refine(value => currentMode(value) && value.read.id === "pricing.groups.read" && new Set(value.groups.map(group => group.id)).size === value.groups.length && validPage(value, value.groups.length, value.read.state === "available"));
-export const pricingGroup = z.object({
+export const pricingGroups = z.strictObject({ ...context, ...pagination, groups: z.array(group).max(100), read: check }).refine(value => currentMode(value) && value.read.id === "pricing.groups.read" && new Set(value.groups.map(group => group.id)).size === value.groups.length && validPage(value, value.groups.length, value.read.state === "available"));
+export const pricingGroup = z.strictObject({
   ...context, ...pagination, group_id: revision, group: group.nullable(), configuration: configuration.nullable(), read: check,
   accounts: z.array(discoveredAccount).max(100), accounts_read: check,
-}).strict().refine(value => currentMode(value) && value.read.id === "pricing.group.read" && value.accounts_read.id === "pricing.accounts.read"
+}).refine(value => currentMode(value) && value.read.id === "pricing.group.read" && value.accounts_read.id === "pricing.accounts.read"
   && (value.read.state === "available" ? value.group?.id === value.group_id && value.configuration !== null : value.group === null && value.configuration === null && value.accounts_read.state === "unverified")
   && new Set(value.accounts.map(account => account.upstream_id)).size === value.accounts.length && value.accounts.every(account => account.platform === "openai")
   && validPage(value, value.accounts.length, value.accounts_read.state === "available"));
 const defaultValues = values.omit({ per_request_price: true, fast_multiplier: true, flex_multiplier: true });
-export const pricingDefault = z.object({
+export const pricingDefault = z.strictObject({
   ...context, model: text(256), found: z.boolean().nullable(), values: defaultValues.nullable(), unreported: z.array(z.enum(amountNames.slice(0, 7))).max(7),
   unit: z.literal("USD_per_token"), projection: z.literal("base_fields_only"), unprojected: z.array(z.literal("reasoning_effort_multipliers")).max(1), read: check,
-  native_details: z.object({ reasoning_effort_multipliers: nativeDetail.optional() }).strict().optional(),
-}).strict().refine(value => currentMode(value) && value.read.id === "pricing.default.read" && (value.read.state === "available" ? value.found !== null && (value.found ? value.values !== null : value.values === null) : value.found === null && value.values === null)
+  native_details: z.strictObject({ reasoning_effort_multipliers: nativeDetail.optional() }).optional(),
+}).refine(value => currentMode(value) && value.read.id === "pricing.default.read" && (value.read.state === "available" ? value.found !== null && (value.found ? value.values !== null : value.values === null) : value.found === null && value.values === null)
   && new Set(value.unreported).size === value.unreported.length && value.unreported.every(name => value.values !== null && name in value.values && Reflect.get(value.values, name) === null)
   && (value.native_details ? value.unprojected.includes("reasoning_effort_multipliers") !== ("reasoning_effort_multipliers" in value.native_details) : value.unprojected.length === 1));
 const base = oc.errors({
@@ -83,18 +83,18 @@ const nativeAmount = decimal.refine(value => {
   return expanded === value;
 });
 export const pricingChange = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("fast"), force_fast: z.boolean(), free_fast: z.boolean(), value: z.null() }).strict(),
-  z.object({ kind: z.literal("long_context"), enabled: z.boolean(), value: z.null() }).strict(),
-  z.object({ kind: z.literal("model_price"), rule_index: z.number().int().min(0).max(99), price_field: z.enum(amountNames), value: nativeAmount.nullable() }).strict(),
+  z.strictObject({ kind: z.literal("fast"), force_fast: z.boolean(), free_fast: z.boolean(), value: z.null() }),
+  z.strictObject({ kind: z.literal("long_context"), enabled: z.boolean(), value: z.null() }),
+  z.strictObject({ kind: z.literal("model_price"), rule_index: z.number().int().min(0).max(99), price_field: z.enum(amountNames), value: nativeAmount.nullable() }),
 ]);
 const changes = z.array(pricingChange).min(1).max(30).refine(items => new Set(items.map(item => item.kind === "model_price" ? `${item.kind}:${item.rule_index}:${item.price_field}` : item.kind)).size === items.length);
-export const pricingControlInput = z.object({ ...scope, group_id: revision }).strict();
+const pricingControlInput = z.strictObject({ ...scope, group_id: revision });
 const closedWriteReasons = ["SOURCE_WRITE_GRANT_REQUIRED", "UPSTREAM_WRITES_DISABLED"] as const;
-export const pricingControl = z.object({
+export const pricingControl = z.strictObject({
   version: z.literal("pricing-control-v1"), source_id: objectID, connection_revision: revision, group_id: revision,
   can_apply: z.boolean(), reason: z.enum(["CONTROLLED_ENVIRONMENT", "CONTROL_BINDING_REQUIRED", "STANDARD_ADMIN_REQUIRED", "TRUSTED_GROUP_STATE_REQUIRED", "OWNED_CHANGE_OPEN", ...closedWriteReasons]),
-  fingerprint: fingerprint.nullable(), configuration: configuration.nullable(), owned_change_id: revision.nullable(), checked_at: session.shape.created_at,
-}).strict().refine(value => value.can_apply === (value.reason === "CONTROLLED_ENVIRONMENT")
+  fingerprint: fingerprint.nullable(), configuration: configuration.nullable(), owned_change_id: revision.nullable(), checked_at: timestamp,
+}).refine(value => value.can_apply === (value.reason === "CONTROLLED_ENVIRONMENT")
   && (value.fingerprint !== null) === ["CONTROLLED_ENVIRONMENT", "OWNED_CHANGE_OPEN"].includes(value.reason)
   && (value.configuration !== null) === (value.fingerprint !== null)
   && (value.owned_change_id !== null) === (value.reason === "OWNED_CHANGE_OPEN"));
@@ -104,20 +104,20 @@ const stateReasons = {
   rejected: ["UPSTREAM_REJECTED"], conflict: ["PRECONDITION_CHANGED", ...closedWriteReasons],
   needs_review: ["PRECONDITION_CHANGED", ...closedWriteReasons, "WRITE_RESULT_UNKNOWN", "PROCESS_INTERRUPTED_RESULT_UNKNOWN"], reviewed: ["MANUALLY_REVIEWED_RESULT_UNKNOWN"],
 } as const;
-export const pricingOperation = z.object({
+export const pricingOperation = z.strictObject({
   id: revision, revision, actor_id: objectID, request_id: objectID, source_id: objectID, connection_revision: revision, group_id: revision, group_name: text(512), changes,
   state: z.enum(["applying", "applied", "reverting", "reverted", "rejected", "conflict", "needs_review", "reviewed"]),
   reason: z.enum(["APPLY_PENDING", "APPLIED", "REVERT_PENDING", "REVERTED", "UPSTREAM_REJECTED", "REVERT_REJECTED", "PRECONDITION_CHANGED", ...closedWriteReasons, "WRITE_RESULT_UNKNOWN", "PROCESS_INTERRUPTED_RESULT_UNKNOWN", "MANUALLY_REVIEWED_RESULT_UNKNOWN"]),
-  before_fingerprint: fingerprint, after_fingerprint: fingerprint.nullable(), created_at: session.shape.created_at, updated_at: session.shape.created_at,
-}).strict().refine(value => (stateReasons[value.state] as readonly string[]).includes(value.reason)
+  before_fingerprint: fingerprint, after_fingerprint: fingerprint.nullable(), created_at: timestamp, updated_at: timestamp,
+}).refine(value => (stateReasons[value.state] as readonly string[]).includes(value.reason)
   && (!["applied", "reverting", "reverted"].includes(value.state) || value.after_fingerprint !== null)
   && (!["applying", "rejected", "conflict"].includes(value.state) || value.after_fingerprint === null)
   && Date.parse(value.created_at) <= Date.parse(value.updated_at));
-export const pricingOperationInput = z.object({ id: revision, revision, acknowledge_shared_impact: z.literal(true) }).strict();
-export const pricingRetryInput = pricingOperationInput.extend({ request_id: objectID });
-export const pricingReviewInput = z.object({ id: revision, revision, acknowledge_result_unknown: z.literal(true) }).strict();
-export const pricingHistoryInput = z.object({ source_id: z.union([z.literal(""), objectID]), group_id: z.union([z.literal(""), revision]), after: z.union([z.literal("0"), revision]), limit: z.number().int().min(1).max(100) }).strict();
-export const pricingHistory = z.object({ operations: z.array(pricingOperation).max(100), next_after: revision.nullable() }).strict().refine(value =>
+const pricingOperationInput = z.strictObject({ id: revision, revision, acknowledge_shared_impact: z.literal(true) });
+const pricingRetryInput = pricingOperationInput.extend({ request_id: objectID });
+const pricingReviewInput = z.strictObject({ id: revision, revision, acknowledge_result_unknown: z.literal(true) });
+export const pricingHistoryInput = z.strictObject({ source_id: z.union([z.literal(""), objectID]), group_id: z.union([z.literal(""), revision]), after: z.union([z.literal("0"), revision]), limit: z.number().int().min(1).max(100) });
+export const pricingHistory = z.strictObject({ operations: z.array(pricingOperation).max(100), next_after: revision.nullable() }).refine(value =>
   value.operations.every((item, index, items) => {
     const previous = items[index - 1];
     return index === 0 || previous !== undefined && BigInt(item.id) > BigInt(previous.id);
@@ -129,7 +129,7 @@ export const pricingContract = {
   default: base.route({ method: "POST", path: "/api/v1/pricing/default" }).input(pricingDefaultInput).output(pricingDefault),
   control: base.route({ method: "POST", path: "/api/v1/pricing/control" }).input(pricingControlInput).output(pricingControl),
   apply: base.route({ method: "POST", path: "/api/v1/pricing/apply" }).input(pricingApplyInput).output(pricingOperation),
-  operation: base.route({ method: "POST", path: "/api/v1/pricing/operation" }).input(z.object({ id: revision }).strict()).output(pricingOperation),
+  operation: base.route({ method: "POST", path: "/api/v1/pricing/operation" }).input(z.strictObject({ id: revision })).output(pricingOperation),
   history: base.route({ method: "POST", path: "/api/v1/pricing/history" }).input(pricingHistoryInput).output(pricingHistory),
   revert: base.route({ method: "POST", path: "/api/v1/pricing/revert" }).input(pricingOperationInput).output(pricingOperation),
   retry: base.route({ method: "POST", path: "/api/v1/pricing/retry" }).input(pricingRetryInput).output(pricingOperation),

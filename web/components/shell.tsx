@@ -35,7 +35,7 @@ import {
 import { useApp } from "@/lib/store";
 import { canAccess } from "@/lib/access";
 import { UpstreamWriteReloadContext, useUpstreamWriteAvailability } from "@/lib/use-upstream-write-availability";
-import { cx, Badge, Empty } from "@/components/ui";
+import { cx, Badge, BrandMark, Empty } from "@/components/ui";
 
 type NavItem = { href: string; label: string; icon: React.ElementType; perm: "all" | "admin" | string };
 
@@ -254,11 +254,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
 function Brand() {
   return (
     <Link href="/console" className="flex h-13 items-center gap-2 px-4">
-      <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden>
-        <rect x="2" y="2" width="20" height="20" rx="6" fill="var(--brand)" />
-        <path d="M6.5 14.5c2.2 1.6 4.4 1.6 6.6 0s3.6-1.6 4.4-.6" stroke="var(--brand-ink)" strokeWidth="1.8" fill="none" strokeLinecap="round" />
-        <path d="M6.5 10c2.2 1.6 4.4 1.6 6.6 0s3.6-1.6 4.4-.6" stroke="var(--brand-ink)" strokeWidth="1.8" fill="none" strokeLinecap="round" opacity=".55" />
-      </svg>
+      <BrandMark />
       <span className="text-[15px] font-semibold tracking-tight">Sub-Pool</span>
     </Link>
   );

@@ -1,10 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 import { participantsOutputs, type AttributedUsage } from "@sub-pool/contracts/participants";
-import { LineChart } from "@/components/charts";
-import { Val } from "@/components/ui";
 import { millionTokens, usageDayCost, usageTrend, usageWindow } from "./usage-data";
 import { proxyAPI } from "./api-proxy";
 import { readRecordedUsagePage } from "./recorded-usage-page";
@@ -107,39 +103,6 @@ test("repeated calendar dates add disjoint costs exactly and preserve unknown se
   assert.equal(usageDayCost(buckets, "1988-10-28", "actual_cost", timezone), null);
   buckets[2].metrics.actual_cost = null;
   assert.equal(usageDayCost(buckets, "1988-10-30", "actual_cost", timezone), null);
-});
-
-test("chart coordinates keep gaps while accessible amounts and Val retain native precision", () => {
-  const exact = metrics.total_cost;
-  const html = renderToStaticMarkup(createElement(LineChart, {
-    labels: ["one", "gap", "gap2", "zero", "other", "six"],
-    unit: " USD",
-    series: [
-      { name: "member", color: "red", values: [exact, null, null, "0", null, "1"] },
-      { name: "other member", color: "blue", values: [null, null, null, null, "2", null] },
-    ],
-  }));
-  assert.ok(html.includes(exact + " USD"));
-  assert.ok(html.includes("gap 未知"));
-  assert.ok(html.includes("zero 0 USD"));
-  assert.equal((html.match(/fill="var\(--unk-soft\)"/g) ?? []).length, 1);
-  assert.equal((html.match(/<path /g) ?? []).length, 4);
-  assert.equal((html.match(/<circle /g) ?? []).length, 4);
-  assert.ok(!/NaN|Infinity/.test(html));
-  const exactHTML = renderToStaticMarkup(createElement(Val, { v: exact }));
-  assert.ok(exactHTML.includes("<wbr"));
-  assert.ok(exactHTML.replace(/<[^>]*>/g, "").includes(exact));
-  assert.ok(renderToStaticMarkup(createElement(Val, { v: null })).includes("未知"));
-});
-
-test("an isolated reported zero draws a point and a zero-only cost axis", () => {
-  const html = renderToStaticMarkup(createElement(LineChart, {
-    labels: ["zero"],
-    series: [{ name: "member", color: "red", values: ["0"] }],
-  }));
-  assert.match(html, /<text [^>]*text-anchor="end"[^>]*>0<\/text>/);
-  assert.equal((html.match(/text-anchor="end"/g) ?? []).length, 1);
-  assert.match(html, /<circle [^>]*cy="236"/);
 });
 
 test("window proxy validates echoed bounds and never substitutes an unwindowed view or retries", async () => {

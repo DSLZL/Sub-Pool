@@ -4,7 +4,7 @@ import { glossary, uiCopy } from "@/lib/glossary";
 import { useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ArrowRight, Activity, Check, HeartPulse } from "lucide-react";
+import { ArrowRight, Activity, Check } from "lucide-react";
 import { Badge, Card, Grid, Money, Outcome, PageHeader, Stat, Val, Callout, KV, Button, Empty } from "@/components/ui";
 import { AccountCard } from "@/components/quota";
 import { bindObservation, compactTime, jobNote, type AccountRow } from "@/lib/accounts-data";
@@ -172,14 +172,13 @@ export default function Overview() {
 
         {isAdmin ? (
           <div className="space-y-4">
-            <Card title="系统健康" desc={` 查询于 ${time(data?.checked_at)}`}>
+            <Card title="系统健康" desc={`查询于 ${time(data?.checked_at)}`}>
               <KV cols={1} items={[
                 ["应用进程", <Badge key="a" tone={data ? "ok" : "unk"} dot>{data ? "查询正常" : "未确认"}</Badge>],
                 ["采集任务", <Badge key="c" tone={admin?.worker_recent ? "info" : "unk"} dot>{admin ? `${admin.worker_recent ? "任务活跃" : "任务待核对"} · 定时${admin.policy.enabled ? "启用" : "关闭"}` : "未读取"}</Badge>],
                 ["调度控制", <Badge key="d" tone="unk" dot className="max-w-full whitespace-normal!">{dispatchText}</Badge>],
                 ["心跳记录", time(admin?.worker_seen_at)],
               ]} />
-              <div className="mt-3 flex items-center gap-1.5 text-[11.5px] text-faint"><HeartPulse size={12} /> </div>
             </Card>
           </div>
         ) : (

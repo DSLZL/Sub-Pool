@@ -3,13 +3,11 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { usePathname } from "next/navigation";
 import { createAuthClient, createConnectionClient, createUsersClient, observePasswordChangeRequired } from "@sub-pool/contracts/client";
-import type { Session } from "@sub-pool/contracts/auth";
 import type { SystemSettings } from "@sub-pool/contracts/connection";
 import { initialAuth, SessionController, type AuthSnapshot } from "@/lib/session";
 import { useHelpData } from "@/lib/use-help-data";
 import { usageCalendar } from "@sub-pool/contracts/participants";
 
-export type Role = Session["user"]["role"];
 export type Toast = { id: number; tone: "ok" | "bad" | "warn" | "info" | "unk"; title: string; body?: string };
 
 type LocalRead = "settings" | "accounts" | "participants" | "connection" | "write-grants";
@@ -17,7 +15,6 @@ type ReadEntry = { epoch: number; abort: AbortController; storedAt: number | nul
 const focusInterval = 30_000;
 
 type AppState = {
-  role: Role;
   isAdmin: boolean;
   userName: string;
   auth: AuthSnapshot;
@@ -206,7 +203,6 @@ function SessionAppProvider({ children }: { children: React.ReactNode }) {
   const refreshSession = useCallback(() => controller.revalidateIdentity(), [controller]);
 
   const value = useMemo<AppState>(() => ({
-    role: auth.session?.user.role ?? "user",
     isAdmin: auth.status === "authenticated" && auth.session?.user.role === "admin",
     userName: auth.session?.user.username ?? "",
     auth,

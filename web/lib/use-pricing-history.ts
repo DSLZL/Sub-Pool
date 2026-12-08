@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { requestFailureText } from "./request-id";
+import { failureText } from "./request-id";
 import { createPricingClient } from "@sub-pool/contracts/client";
 import type { PricingOperation } from "@sub-pool/contracts/pricing";
 import { useApp, useFocusRefresh } from "./store";
@@ -26,7 +26,7 @@ export function usePricingHistory() {
       } catch (error) {
         if (!alive) return;
         const failure = connectionFailure(error);
-        setState({ key, operations: null, error: error instanceof PricingReadError ? error.message : failure.status === 0 ? requestFailureText(failure.text, "读取失败，重试。") : failure.text });
+        setState({ key, operations: null, error: error instanceof PricingReadError ? error.message : failureText(failure, "读取失败，重试。") });
         if ([401, 403, 404].includes(failure.status)) void refreshSession();
       }
     })();

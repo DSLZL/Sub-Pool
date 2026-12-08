@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { requestFailureText } from "./request-id";
+import { failureText } from "./request-id";
 import { createConnectionClient, createMonitoringClient } from "@sub-pool/contracts/client";
 import type { ConnectionConfiguration } from "@sub-pool/contracts/connection";
 import type { MonitoringConfig, MonitoringStatus, CollectionRun } from "@sub-pool/contracts/monitoring";
@@ -41,7 +41,7 @@ export function useAccountData() {
               setObserved({ accounts: scope.accounts, rows: [], ready: false, error: failure.text, readAt: null });
               void refreshSession(); return;
             }
-            rows.push({ account, observation: null, error: failure.status === 0 ? requestFailureText(failure.text, "观测读取失败。") : failure.text });
+            rows.push({ account, observation: null, error: failureText(failure, "观测读取失败。") });
           }
         }
       }
@@ -68,7 +68,7 @@ export function useAccountData() {
         setAdmin({ connection, config, status, runs, health: health.status === "fulfilled", error: null, checkedAt });
       } else {
         const failure = connectionFailure(business.reason);
-        setAdmin({ ...noAdminData, health: health.status === "fulfilled", checkedAt, error: failure.status === 0 ? requestFailureText(failure.text, "采集设置不全。") : failure.text });
+        setAdmin({ ...noAdminData, health: health.status === "fulfilled", checkedAt, error: failureText(failure, "采集设置不全。") });
         if (failure.status === 401 || failure.status === 403) void refreshSession();
       }
     })();

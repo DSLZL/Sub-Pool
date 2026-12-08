@@ -2,7 +2,7 @@
 
 import { glossary, uiCopy } from "@/lib/glossary";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { randomRequestID, requestFailureText } from "./request-id";
+import { failureText, randomRequestID } from "./request-id";
 import { createWalletApplicationsClient, createWalletsClient } from "@sub-pool/contracts/client";
 import type { WalletView } from "@sub-pool/contracts/wallets";
 import type { WalletApplication } from "@sub-pool/contracts/wallet-applications";
@@ -62,7 +62,7 @@ export function useWalletData(operationFilter: WalletOperationFilter | null = nu
       } catch (error) {
         if (!alive) return;
         const failure = connectionFailure(error);
-        setState({ key, data: empty, ready: false, error: error instanceof WalletReadError ? error.message : failure.status === 0 ? requestFailureText(failure.text, uiCopy.readFailed) : failure.text });
+        setState({ key, data: empty, ready: false, error: error instanceof WalletReadError ? error.message : failureText(failure, uiCopy.readFailed) });
         if ([401, 403, 404].includes(failure.status)) void refreshSession();
       }
     })();

@@ -261,7 +261,6 @@ export default function NotificationsPage() {
               ["事件原因", data.detail.row.details.event_reason], ["渠道记录", data.detail.row.details.provider_id ?? "未提供"],
             ]} />
           </Card>}
-          <Callout tone="info"></Callout>
         </>}
       </Drawer>
     </>

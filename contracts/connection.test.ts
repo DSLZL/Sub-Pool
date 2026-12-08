@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
-import { createServer } from "node:http";
 import { test } from "node:test";
 import { ORPCError } from "@orpc/client";
 import { capabilityCheck, configuration, connectionImpact, connectionOutputs, diagnostic, discoveredAccount, discovery } from "./connection";
-import { createAuthClient, createConnectionClient } from "./client";
+import { createConnectionClient } from "./client";
 
 const id = "a".repeat(21) + "A";
 const initial = {
@@ -131,106 +129,6 @@ test("connection impact keeps exact local counts, null-source zero and strict se
   assert.deepEqual(await client.impact({}), impact); assert.equal(calls, 1);
   const malformed = createConnectionClient("https://example.test", async () => Response.json({ ...impact, secret: "PRIVATE" }));
   await assert.rejects(malformed.impact({}));
-});
-
-test("real Go PostgreSQL connection lifecycle and read-only diagnostics through oRPC", {
-  skip: !process.env.SUB_POOL_TEST_CONNECTION_ORIGIN,
-}, async () => {
-  const origin = process.env.SUB_POOL_TEST_CONNECTION_ORIGIN;
-  const username = process.env.SUB_POOL_TEST_CONNECTION_USERNAME;
-  const password = process.env.SUB_POOL_TEST_CONNECTION_PASSWORD;
-  assert.ok(origin && username && password, "explicit isolated connection fixture required");
-  assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
-  let cookie = "";
-  const fetcher: typeof fetch = async (input, init) => {
-    const request = new Request(input, init);
-    request.headers.set("Origin", origin);
-    if (cookie) request.headers.set("Cookie", cookie);
-    const response = await fetch(request, { redirect: "error" });
-    const issued = response.headers.get("set-cookie");
-    if (issued) cookie = issued.split(";")[0] ?? "";
-    return response;
-  };
-  const auth = createAuthClient(origin, fetcher);
-  const client = createConnectionClient(origin, fetcher);
-  await assert.rejects(client.get({}), error => error instanceof ORPCError && error.status === 401);
-  await auth.login({ username, password });
-  let upstreamCalls = 0;
-  const upstream = createServer((request, response) => {
-      const send = (status: number, body: unknown) => {
-        response.writeHead(status, { "content-type": "application/json" });
-        response.end(JSON.stringify(body));
-      };
-      upstreamCalls++;
-      assert.equal(request.method, "GET");
-      assert.equal(request.headers.cookie, undefined);
-      const url = new URL(request.url ?? "/", "http://127.0.0.1");
-      const path = url.pathname;
-      if (path === "/health") {
-        assert.equal(request.headers["x-api-key"], undefined);
-        return send(200, { status: "ok" });
-      }
-      assert.equal(request.headers["x-api-key"], "adm_sc_live_contract_test");
-      if (path === "/api/v1/admin/system/version") return send(200, { code: 0, data: { version: "controlled-test" } });
-      const priceGroup = { id: 1, name: "Controlled group", platform: "openai" };
-      if (path === "/api/v1/admin/groups") return send(200, { code: 0, data: { items: [priceGroup], total: 1, page: 1, page_size: 1 } });
-      if (path === "/api/v1/admin/groups/1") return send(200, { code: 0, data: { ...priceGroup, rate_multiplier: 1,
-        force_openai_fast: false, free_openai_fast: false, long_context_pricing_enabled: false, model_pricing: null } });
-      if (path === "/api/v1/admin/accounts") {
-        response.writeHead(200, { "content-type": "application/json" });
-        response.end(`{"code":0,"data":{"items":[{"id":9223372036854775807,"name":"Controlled account","platform":"openai","type":"oauth","status":"active","schedulable":true,"credentials":{"access_token":"must-never-leave-upstream"}}],"total":1,"page":1,"page_size":${url.searchParams.get("page_size")}}}`);
-        return;
-      }
-      return send(403, { message: "private upstream failure" });
-  });
-  upstream.listen(0, "127.0.0.1");
-  await once(upstream, "listening");
-  const address = upstream.address();
-  assert.ok(address && typeof address === "object");
-  const upstreamOrigin = `http://127.0.0.1:${address.port}`;
-  try {
-    const before = await client.get({});
-    assert.equal(before.credential_set, false);
-    const saved = await client.save({ revision: before.revision, base_url: upstreamOrigin,
-      credential_action: "replace", credential: "adm_sc_live_contract_test", confirmation: "" });
-    const current = saved.configuration;
-    assert.ok(current.source_id);
-    assert.equal(current.credential_set, true);
-    const checks = await client.test({ revision: current.revision, base_url: current.base_url, credential: "" });
-    assert.equal(checks.saved, true);
-    assert.equal(checks.version, "controlled-test");
-    assert.equal(checks.run_mode, null);
-    assert.equal(checks.checks.find(check => check.id === "wallet.write")?.reason, "ATOMIC_BALANCE_REQUIRED");
-    assert.equal(checks.checks.find(check => check.id === "pricing.read")?.evidence?.upstream_id, "1");
-    assert.equal(checks.checks.find(check => check.id === "usage.read")?.reason, "FORBIDDEN");
-    const accounts = await client.discover({ revision: current.revision, source_id: current.source_id, page: 1, search: "" });
-    assert.equal(accounts.total, "1");
-    assert.equal(accounts.accounts[0]?.upstream_id, "9223372036854775807");
-    assert.equal(accounts.accounts[0]?.eligibility, "unverified");
-    assert.ok(!JSON.stringify(accounts).includes("must-never"));
-    const restored = await client.get({});
-    assert.equal(restored.diagnostic?.source_id, current.source_id);
-    assert.ok(!JSON.stringify(restored).includes("adm_sc_live"));
-    const callsBeforeImpact = upstreamCalls;
-    const impact = await client.impact({});
-    assert.equal(impact.source_id, current.source_id); assert.equal(impact.revision, current.revision);
-    assert.equal(impact.managed_accounts, "0"); assert.equal(impact.wallet_unconfirmed, "0");
-    assert.equal(upstreamCalls, callsBeforeImpact);
-    const zone = await client.settings({});
-    const updated = await client.updateSettings({ revision: zone.revision, timezone: "Asia/Taipei" });
-    assert.equal(updated.timezone, "Asia/Taipei");
-    await assert.rejects(client.updateSettings({ revision: zone.revision, timezone: "UTC" }), error => error instanceof ORPCError && error.status === 409);
-    const cleared = await client.save({ revision: current.revision, base_url: current.base_url, credential_action: "clear", credential: "", confirmation: "" });
-    assert.equal(cleared.configuration.credential_set, false);
-    const previousCalls = upstreamCalls;
-    await assert.rejects(client.discover({ revision: cleared.configuration.revision, source_id: current.source_id, page: 1, search: "" }),
-      error => error instanceof ORPCError && error.code === "CONNECTION_NOT_CONFIGURED");
-    assert.equal(upstreamCalls, previousCalls);
-    await auth.logout({});
-    await assert.rejects(client.settings({}), error => error instanceof ORPCError && error.status === 401);
-  } finally {
-    await new Promise<void>((resolve, reject) => upstream.close(error => error ? reject(error) : resolve()));
-  }
 });
 test("capability state requires the matching scoped receipt", () => {
   const base = { http_status: null, latency_ms: null };

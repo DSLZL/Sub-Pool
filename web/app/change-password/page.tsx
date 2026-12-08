@@ -9,14 +9,14 @@ import { useApp } from "@/lib/store";
 
 export default function ChangePasswordPage() {
   const router = useRouter();
-  const { auth, refreshSession, signOut, theme } = useApp();
+  const { auth, refreshSession, signOut } = useApp();
   useEffect(() => {
     if (auth.status === "anonymous") router.replace("/login");
     if (auth.status === "authenticated") router.replace("/console");
   }, [auth.status, router]);
 
   return (
-    <main className="flex min-h-screen items-center justify-center px-4 py-10" data-theme={theme}>
+    <main className="flex min-h-screen items-center justify-center px-4 py-10">
       <div className="w-full max-w-[380px]">
         {auth.status === "password-change-required" ? (
           <Card title="修改初始密码" desc={uiCopy.signIn}

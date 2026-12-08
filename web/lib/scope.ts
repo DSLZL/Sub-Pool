@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { requestFailureText } from "./request-id";
+import { failureText } from "./request-id";
 import { createAccountsClient, createParticipantsClient } from "@sub-pool/contracts/client";
 import type { ManagedAccount } from "@sub-pool/contracts/accounts";
 import type { Participant as RecordedParticipant } from "@sub-pool/contracts/participants";
@@ -37,7 +37,7 @@ export function useScope(active = true, includeParticipants = true) {
     } catch (error) {
       if (!current()) return;
       const failure = connectionFailure(error);
-      setCatalog({ epoch: auth.epoch, accounts: [], revision: null, ready: false, error: failure.status === 0 ? requestFailureText(failure.text, "账号读取不齐。") : failure.text });
+      setCatalog({ epoch: auth.epoch, accounts: [], revision: null, ready: false, error: failureText(failure, "账号读取不齐。") });
       if (failure.status === 401 || failure.status === 403) void refreshSession();
     }
   }, [allowed, auth.epoch, readLocal, refreshSession]);
@@ -55,7 +55,7 @@ export function useScope(active = true, includeParticipants = true) {
     } catch (error) {
       if (!current()) return;
       const failure = connectionFailure(error);
-      setMemberCatalog({ epoch: auth.epoch, items: [], ready: false, error: failure.status === 0 ? requestFailureText(failure.text, "参与者读取不全。") : failure.text });
+      setMemberCatalog({ epoch: auth.epoch, items: [], ready: false, error: failureText(failure, "参与者读取不全。") });
       if ([401, 403, 404].includes(failure.status)) void refreshSession();
     }
   }, [membersAllowed, auth.epoch, readLocal, refreshSession]);

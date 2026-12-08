@@ -80,8 +80,6 @@ export function SpendTab({ view: spend }: { view: PoolsConsole["spend"] }) {
               </li>
             ))}
           </ul>
-          <Callout tone="unk" className="mt-3">
-          </Callout>
         </Card>
       )}
     </div>

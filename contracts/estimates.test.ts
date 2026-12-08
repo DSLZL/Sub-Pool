@@ -94,7 +94,6 @@ test("estimates preserve precise identities, explicit assumptions and unavailabl
   assert.equal(estimatesOutputs.history.safeParse({ ...page, account_id: other }).success, false);
 });
 
-
 test("only a complete explicitly simulated cost proof can expose conditional amounts, including known zero", () => {
   const exact = (numerator: string, denominator = "1") => ({ numerator, denominator });
   const proof = { protocol: "sub-pool-simulator-v1", environment: "simulated", epoch: id, source_start: "2026-11-07T11:00:00Z", closed_through: "2026-11-07T12:00:00Z", ledger_revision: "17", price_version: "2", standard_rate: "1", wallet_multiplier: "0.5", billing_type: "standard_wallet", price_effective_at: "2026-11-07T11:00:00Z", intervals: [

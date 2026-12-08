@@ -16,7 +16,7 @@ export function CapabilityTab({ view }: { view: ConnectionConsole["capability"] 
               <span className="text-[13px]">紧急禁写</span>
               <Badge tone={grantView.upstream_writes_disabled ? "warn" : "muted"}>{grantView.upstream_writes_disabled ? "已开启" : "未开启"}</Badge>
             </div>
-            {grantView.upstream_writes_disabled && <Callout tone="warn">紧急禁写暂停  {glossary.sub2api}   写入。</Callout>}
+            {grantView.upstream_writes_disabled && <Callout tone="warn">紧急禁写已暂停所有 {glossary.sub2api} 写入。</Callout>}
             {!grantView.source_id && <p className="text-[13px] text-muted">请先保存 {glossary.sub2api} 连接地址。</p>}
             {grantView.grants.map(({ capability, grant }) => {
               const active = !!grant && grant.revoked_at === null;

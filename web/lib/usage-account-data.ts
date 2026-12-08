@@ -15,7 +15,6 @@ export async function readDailyObservationHistory(input: DailyObservationInput, 
   return value;
 }
 
-
 type HistoryInput = Parameters<ReturnType<typeof createParticipantsClient>["history"]>[0];
 type Selection = NonNullable<UsageHistory["history"]>["selections"][number];
 type HistoryExpected = { account: string; authority: string; settingsRevision: string; timezone: string; scope: "account" | "authorized_participants" };

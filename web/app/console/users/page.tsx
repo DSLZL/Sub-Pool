@@ -13,7 +13,7 @@ import { useApp } from "@/lib/store";
 import { useScope } from "@/lib/scope";
 import { CursorNavigation } from "@/components/cursor-navigation";
 import { useParticipantPage } from "@/lib/use-participant-page";
-import { requestFailureText } from "@/lib/request-id";
+import { failureText, requestFailureText } from "@/lib/request-id";
 import { checkUserSave } from "@/lib/users-data";
 
 type Role = UserSummary["role"];
@@ -113,7 +113,7 @@ export default function UsersPage() {
       if (!current(ticket.generation)) return;
       const result = failure(error);
       setUsers([]); setNext(null);
-      setNotice(previous => previous?.unknown ? previous : { text: result.status === 0 ? requestFailureText(result.text, uiCopy.readFailed) : result.text, unknown: false });
+      setNotice(previous => previous?.unknown ? previous : { text: failureText(result, uiCopy.readFailed), unknown: false });
       if (result.status === 401 || result.status === 403) void refreshSession();
     } finally { if (current(ticket.generation)) setLoading(false); }
   }, [after, begin, current, listRole, refreshSession, search]);
@@ -140,7 +140,7 @@ export default function UsersPage() {
     } catch (error) {
       if (!current(ticket.generation)) return;
       const result = failure(error);
-      setNotice({ text: result.status === 0 ? requestFailureText(result.text, uiCopy.readFailed) : result.text, unknown: false });
+      setNotice({ text: failureText(result, uiCopy.readFailed), unknown: false });
       if (result.status === 401 || result.status === 403) void refreshSession();
     } finally { if (current(ticket.generation)) setOpening(false); }
   };
@@ -198,7 +198,7 @@ export default function UsersPage() {
     try {
       await client().delete({ id: selected.id, revision: selected.revision, confirmation: selected.username, role: selected.role }, { signal: ticket.signal });
       if (!current(ticket.generation)) return false;
-      setDel(null); toast({ tone: "ok", title: ` 已删除 ${selected.username}` });
+      setDel(null); toast({ tone: "ok", title: `已删除 ${selected.username}` });
       request.current.submitting = false; setPending(false);
       if (auth.session?.user.id === selected.id) await refreshSession();
       if (current(ticket.generation)) await load();
@@ -373,8 +373,6 @@ export default function UsersPage() {
                     <CursorNavigation after={participantPage.after} next={participantPage.next_after} onChange={participantPage.changePage} />
                   </div>
                 </Section>
-                <Callout tone="info" className="md:col-span-2">
-                </Callout>
               </div>
             )}
           </>

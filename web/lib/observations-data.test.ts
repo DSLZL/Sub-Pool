@@ -75,23 +75,6 @@ test("observation detail binds current account, management revision and saved ma
   await assert.rejects(readObservationSelection("9", account, async () => detail(), async () => { throw new TypeError("state failed"); }, null));
 });
 
-test("estimate references bind the exact selection and distinguish no grant, absent reference and failed read", async () => {
-  const reference = observationsOutputs.estimateLink.parse({ observation_id: "9", account_id: account, estimate: { id: "9007199254740993", generated_at: "2026-11-11T12:00:00.123456Z" } });
-  const read = (estimate: (() => Promise<typeof reference>) | null) => readObservationSelection("9", account, async () => detail(), async () => management(), estimate);
-  assert.equal((await read(null)).estimate_link, null);
-  assert.deepEqual((await read(async () => reference)).estimate_link, reference);
-  assert.equal((await read(async () => ({ ...reference, estimate: null }))).estimate_link?.estimate, null);
-  for (const changed of [{ ...reference, observation_id: "10" }, { ...reference, account_id: other }]) await assert.rejects(read(async () => changed), ObservationReadError);
-  await assert.rejects(read(async () => { throw new TypeError("supplementary read failed"); }), /supplementary read failed/);
-  let resolve!: (value: typeof reference) => void;
-  let finished = false;
-  const pending = read(() => new Promise(yes => { resolve = yes; })).then(value => { finished = true; return value; });
-  await Promise.resolve();
-  assert.equal(finished, false);
-  resolve(reference);
-  assert.deepEqual((await pending).estimate_link, reference);
-});
-
 test("unknown-decision recovery requires complete account history and exact actor, version, action and reason", async () => {
   const event = observationsOutputs.events.parse({ account_id: account, next_after: null, events: [{ id: "9", account_id: account, revision: "2", action: "exclude", observation_id: "9", start_observation_id: null, end_observation_id: null,
     window_kind: null, reason: "Explicit exclusion", actor_id: account, occurred_at: "2026-11-07T12:01:00Z" }] }).events[0];
@@ -110,22 +93,28 @@ test("unknown-decision recovery requires complete account history and exact acto
   }));
 });
 
-
-test("wallet recommendation references bind the selection and wait without converting failure to absence", async () => {
-  const reference = observationsOutputs.recommendationLink.parse({ observation_id: "9", account_id: account, recommendation: { id: "9007199254740993", participant_id: other, estimate_id: "12", generated_at: "2026-11-13T12:00:00.123456Z" } });
-  const read = (recommendation: (() => Promise<typeof reference>) | null) => readObservationSelection("9", account, async () => detail(), async () => management(), null, recommendation);
-  assert.equal((await read(null)).recommendation_link, null);
-  assert.deepEqual((await read(async () => reference)).recommendation_link, reference);
-  assert.equal((await read(async () => ({ ...reference, recommendation: null }))).recommendation_link?.recommendation, null);
+// An optional supplementary link: absent without a grant, bound to the selection, awaited, and never turned from failure into absence.
+async function checkLink<T extends { observation_id: string; account_id: string }>(reference: T, empty: T, read: (link: (() => Promise<T>) | null) => Promise<T | null>) {
+  assert.equal(await read(null), null);
+  assert.deepEqual(await read(async () => reference), reference);
+  assert.deepEqual(await read(async () => empty), empty);
   for (const changed of [{ ...reference, observation_id: "10" }, { ...reference, account_id: other }]) await assert.rejects(read(async () => changed), ObservationReadError);
-  await assert.rejects(read(async () => { throw new TypeError("recommendation read failed"); }), /recommendation read failed/);
-  let resolve!: (value: typeof reference) => void;
-  let finished = false;
+  await assert.rejects(read(async () => { throw new TypeError("supplementary read failed"); }), /supplementary read failed/);
+  let resolve!: (value: T) => void, finished = false;
   const pending = read(() => new Promise(yes => { resolve = yes; })).then(value => { finished = true; return value; });
   await Promise.resolve();
   assert.equal(finished, false);
   resolve(reference);
-  assert.deepEqual((await pending).recommendation_link, reference);
+  assert.deepEqual(await pending, reference);
+}
+
+test("estimate and wallet recommendation references bind the exact selection and keep absence, failure and waiting distinct", async () => {
+  const estimate = observationsOutputs.estimateLink.parse({ observation_id: "9", account_id: account, estimate: { id: "9007199254740993", generated_at: "2026-11-11T12:00:00.123456Z" } });
+  await checkLink(estimate, { ...estimate, estimate: null },
+    async link => (await readObservationSelection("9", account, async () => detail(), async () => management(), link)).estimate_link);
+  const recommendation = observationsOutputs.recommendationLink.parse({ observation_id: "9", account_id: account, recommendation: { id: "9007199254740993", participant_id: other, estimate_id: "12", generated_at: "2026-11-13T12:00:00.123456Z" } });
+  await checkLink(recommendation, { ...recommendation, recommendation: null },
+    async link => (await readObservationSelection("9", account, async () => detail(), async () => management(), null, link)).recommendation_link);
 });
 
 test("list costs publish only complete aligned scoped pages and retain zero separately from unknown", async () => {

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { requestFailureText } from "./request-id";
+import { failureText } from "./request-id";
 import { createPoolsClient } from "@sub-pool/contracts/client";
 import type { PoolContract } from "@sub-pool/contracts/pools";
 import { useApp, useFocusRefresh } from "@/lib/store";
@@ -45,7 +45,7 @@ export function usePoolData(withHistory = true, { paged = false, active = true, 
     } catch (error) {
       if (!current()) return;
       const failure = connectionFailure(error);
-      setData({ ...empty, owner, error: failure.status === 0 ? requestFailureText(failure.text, "池记录不全。") : failure.text });
+      setData({ ...empty, owner, error: failureText(failure, "池记录不全。") });
       if ([401, 403, 404].includes(failure.status)) void refreshSession();
     }
   }, [allowed, owner, historyAfter, refreshSession, scopeRevision, withHistory, withCurrent, paged, poolAfter, search]);

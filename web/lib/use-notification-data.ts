@@ -2,7 +2,7 @@
 
 import { uiCopy } from "@/lib/glossary";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { requestFailureText } from "./request-id";
+import { randomRequestID, requestFailureText } from "./request-id";
 import { createNotificationsClient } from "@sub-pool/contracts/client";
 import type { Notification, NotificationConfiguration } from "@sub-pool/contracts/notifications";
 import { useApp, useFocusRefresh } from "./store";
@@ -118,8 +118,7 @@ export function useNotificationData(filter: NotificationFilter) {
   async function runTest() {
     if (!visible || !state.ready || !data.historyReady || !isAdmin || !actor || request.current.busy || blocked || !data.configuration) return;
     const recovering = intent.current?.owner === owner ? intent.current.value : null;
-    const key = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16)))).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-    let decision: TestIntent = recovering ?? { request_id: key, revision: data.configuration.revision, actor_id: actor };
+    let decision: TestIntent = recovering ?? { request_id: randomRequestID(), revision: data.configuration.revision, actor_id: actor };
     intent.current = { owner, value: decision }; request.current.busy = true;
     const ticket = begin(); setPending("test"); setNotice(null); setTest(null);
     try {

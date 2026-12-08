@@ -218,7 +218,7 @@ export default function ObservationsPage() {
           </>}
           <Callout tone="info">
             {action?.error ?? (action?.kind === "restore" || action?.kind === "unanchor" ? `确认缘由：${action.reason}。` : action?.kind === "anchor" ? "核对官方周期。" : "保存排除决定。")}
-            更新估算说明。 {glossary.sub2api}   保留旧账。
+            只更新估算说明，不写入 {glossary.sub2api}，旧账保留。
           </Callout>
           {action?.kind === "anchor" && <Callout tone="warn">选择结束观测。</Callout>}
         </div>

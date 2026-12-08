@@ -20,3 +20,8 @@ export function requestFailureText(error: unknown, message: string) {
   const hint = id && source.startsWith(contractMismatchMessage) && !message.startsWith(contractMismatchMessage) ? contractMismatchMessage : "";
   return appendRequestId(hint + message, id ?? null);
 }
+
+// A lost reply (status 0) gets the caller's wording plus its request ID; a server answer keeps the server's text.
+export function failureText(failure: { status: number; text: string }, unknown: string) {
+  return failure.status === 0 ? requestFailureText(failure.text, unknown) : failure.text;
+}

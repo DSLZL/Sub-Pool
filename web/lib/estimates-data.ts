@@ -11,7 +11,6 @@ export type EstimateEntry = { account: EstimateAccount; current: EstimateCurrent
 export type EstimateHistoryFilter = Pick<Parameters<Client["history"]>[0], "window_kind" | "period_end_at">;
 export class EstimateReadError extends Error {}
 
-
 export function estimateHistoryFilter(window_kind: EstimateHistoryFilter["window_kind"], period_end_at: string): EstimateHistoryFilter {
   if (!["all", "short", "seven_day"].includes(window_kind) || period_end_at !== "" && (window_kind === "all" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(period_end_at) || !session.shape.created_at.safeParse(period_end_at).success || usageNanos(period_end_at) === null || period_end_at.slice(0, 4) < "1970" || period_end_at.slice(0, 4) >= "9999")) {
     throw new EstimateReadError("选窗口、UTC 截止。");

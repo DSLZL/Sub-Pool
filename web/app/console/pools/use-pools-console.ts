@@ -9,7 +9,7 @@ import type { ManagedAccount } from "@sub-pool/contracts/accounts";
 import type { ConnectionConfiguration } from "@sub-pool/contracts/connection";
 import { connectionFailure, displayTime, readManagedPages } from "@/lib/connection-data";
 import { checkParticipantExit, checkParticipantDeletion, checkParticipantSave, checkPoolSave } from "@/lib/pools-data";
-import { requestFailureText } from "@/lib/request-id";
+import { failureText, requestFailureText } from "@/lib/request-id";
 import { useApp } from "@/lib/store";
 import { useScope } from "@/lib/scope";
 import { useGuardedMutation } from "@/lib/use-guarded-mutation";
@@ -184,7 +184,7 @@ export function usePoolsConsole() {
     }).catch(cause => {
       if (signal.aborted) return;
       const failure = connectionFailure(cause);
-      setCandidateError(failure.status === 0 ? requestFailureText(failure.text, "候选读取不齐。") : failure.text);
+      setCandidateError(failureText(failure, "候选读取不齐。"));
       if ([401, 403].includes(failure.status)) { setEditMember(null); void refreshSession(); }
     });
     return () => abort.abort();

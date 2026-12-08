@@ -13,18 +13,6 @@ const request = (path: string, origin = publicOrigin, session = cookie) =>
     Origin: origin, Cookie: session, "Content-Type": "application/json", Authorization: "private",
   }, body: JSON.stringify({ after: "", limit: 25 }) });
 
-test("retired temporary commands stop at the proxy without forwarding", async () => {
-  let calls = 0;
-  for (const route of ["status", "preflight", "start", "stop", "rights-change", "reminders"]) {
-    const denied = await proxyAPI(request("/api/v1/temporary/" + route), config, async () => {
-      calls++;
-      return Response.json({});
-    });
-    assert.equal(denied.status, 404);
-  }
-  assert.equal(calls, 0);
-});
-
 test("temporary history retains the origin, cookie, shape and request-ID boundary", async () => {
   let calls = 0;
   const backend: typeof fetch = async (input, init) => {

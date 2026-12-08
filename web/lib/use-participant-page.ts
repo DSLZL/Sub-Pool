@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { createParticipantsClient } from "@sub-pool/contracts/client";
 import { connectionFailure } from "./connection-data";
-import { requestFailureText } from "./request-id";
+import { failureText } from "./request-id";
 import { useApp, useFocusRefresh } from "./store";
 
 type ParticipantPage = Awaited<ReturnType<ReturnType<typeof createParticipantsClient>["list"]>>;
@@ -35,7 +35,7 @@ export function useParticipantPage(active: boolean, poolShares = false) {
       }).catch(error => {
         if (abort.signal.aborted) return;
         const failure = connectionFailure(error);
-        setState({ owner, page: empty, error: failure.status === 0 ? requestFailureText(failure.text, "参与者读取不全。") : failure.text });
+        setState({ owner, page: empty, error: failureText(failure, "参与者读取不全。") });
         if ([401, 403, 404].includes(failure.status)) void refreshSession();
       });
     }, search ? 180 : 0);

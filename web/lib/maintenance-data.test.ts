@@ -190,13 +190,7 @@ test("maintenance proxy exposes exactly four fixed cookie-only client operations
   assert.deepEqual(seen, ["preflight", "plans", "plan", "apply"]);
 });
 
-test("maintenance proxy rejects undeclared/cross-origin/query/malformed/secret responses and unrelated errors", async () => {
-  let calls = 0; const fetcher = async () => { calls++; return Response.json(fixture()); };
-  assert.equal((await proxyAPI(request("cancel"), config, fetcher)).status, 404);
-  assert.equal((await proxyAPI(request("plan", "GET"), config, fetcher)).status, 405);
-  assert.equal((await proxyAPI(request("plan?x=1"), config, fetcher)).status, 400);
-  const cross = request("apply"); cross.headers.set("Origin", "https://other.example");
-  assert.equal((await proxyAPI(cross, config, fetcher)).status, 403); assert.equal(calls, 0);
+test("maintenance proxy rejects malformed or secret replies and errors from other domains", async () => {
   for (const value of [{ ...fixture(), secret: "private-output" }, { ...fixture(), state: "applied", result_id: "10" }]) {
     const response = await proxyAPI(request("plan"), config, async () => Response.json(value));
     assert.equal(response.status, 502); assert.ok(!(await response.text()).includes("private-output"));

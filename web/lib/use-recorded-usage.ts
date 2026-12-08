@@ -2,7 +2,7 @@
 
 import { glossary, uiCopy } from "@/lib/glossary";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { requestFailureText } from "./request-id";
+import { failureText } from "./request-id";
 import { createParticipantsClient } from "@sub-pool/contracts/client";
 import { connectionFailure } from "@/lib/connection-data";
 import { RecordedSelectionError } from "@/lib/pools-data";
@@ -45,7 +45,7 @@ export function useRecordedUsage(scope: Pick<ReturnType<typeof useScope>, "accou
       } catch (error) {
         if (!alive) return;
         const failure = connectionFailure(error);
-        setState({ ...base, data: null, window: null, ready: false, error: error instanceof RecordedSelectionError ? error.message : failure.status === 0 ? requestFailureText(failure.text, `暂时无法确认${glossary.recordedConsumption}，请重读。`) : failure.text });
+        setState({ ...base, data: null, window: null, ready: false, error: error instanceof RecordedSelectionError ? error.message : failureText(failure, `暂时无法确认${glossary.recordedConsumption}，请重读。`) });
         if (error instanceof UsageReadError || [401, 403, 404].includes(failure.status)) void refreshSession();
         if (error instanceof UsageReadError) void refreshSettings();
       }

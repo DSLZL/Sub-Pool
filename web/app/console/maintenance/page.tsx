@@ -156,7 +156,6 @@ export default function MaintenancePage() {
                 <li>观测 {sel.preview.observations} · 排除 {sel.preview.excluded}{!sel.preview.scan_complete && " · 超限"}</li>
                 <li>周期 {sel.preview.periods.length}（+{sel.difference.added} / −{sel.difference.removed} / 改 {sel.difference.changed}）</li>
                 {sel.preview.financial && <li>旧估算 {sel.preview.financial.records}（+{sel.difference.financial?.added ?? 0} / −{sel.difference.financial?.removed ?? 0} / 改 {sel.difference.financial?.changed ?? 0}）{!sel.preview.financial.scan_complete && " · 超限"}</li>}
-                <li></li>
                 {sel.preview.periods.map((period, index) => <li key={index} title={period.start_at + " → " + period.end_at}>{period.kind === "short" ? "短窗" : "长窗"} · {time(period.start_at)} → {time(period.end_at)} · {period.first_used_percent}% → {period.last_used_percent}%</li>)}
                 {sel.preview.financial?.results.map(result => <li key={`estimate-${result.estimate_id}`} title={result.generated_at}>估算 #{result.estimate_id} · {estimateStates[result.original_state].label} {estimateAmountText(result.original_remaining)} → {estimateStates[result.state].label} {estimateAmountText(result.remaining)} USD</li>)}
               </ul>

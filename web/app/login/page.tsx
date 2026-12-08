@@ -1,16 +1,16 @@
 "use client";
 
 import { glossary, uiCopy } from "@/lib/glossary";
-import { Suspense, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Eye, EyeOff } from "lucide-react";
-import { Button, Callout, Field, Input } from "@/components/ui";
+import { BrandMark, Button, Callout, Field, Input } from "@/components/ui";
 import { useApp } from "@/lib/store";
 import { restorePlanID } from "@/lib/backup-return";
 
-function LoginInner() {
+export default function LoginPage() {
   const router = useRouter();
-  const { signIn, auth, theme } = useApp();
+  const { signIn, auth } = useApp();
   const [user, setUser] = useState("");
   const [pwd, setPwd] = useState("");
   const [show, setShow] = useState(false);
@@ -53,14 +53,10 @@ function LoginInner() {
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center px-4 py-10" data-theme={theme}>
+    <div className="flex min-h-screen items-center justify-center px-4 py-10">
       <div className="w-full max-w-[380px]">
         <div className="mb-6 flex items-center gap-2.5">
-          <svg width="30" height="30" viewBox="0 0 24 24" aria-hidden>
-            <rect x="2" y="2" width="20" height="20" rx="6" fill="var(--brand)" />
-            <path d="M6.5 14.5c2.2 1.6 4.4 1.6 6.6 0s3.6-1.6 4.4-.6" stroke="var(--brand-ink)" strokeWidth="1.8" fill="none" strokeLinecap="round" />
-            <path d="M6.5 10c2.2 1.6 4.4 1.6 6.6 0s3.6-1.6 4.4-.6" stroke="var(--brand-ink)" strokeWidth="1.8" fill="none" strokeLinecap="round" opacity=".55" />
-          </svg>
+          <BrandMark size={30} />
           <div>
             <div className="text-[18px] font-semibold tracking-tight">Sub-Pool</div>
             <div className="text-[12px] text-muted">{glossary.sub2api} 额度池管理</div>
@@ -112,16 +108,7 @@ function LoginInner() {
             </Button>
           </form>
         </div>
-
       </div>
     </div>
-  );
-}
-
-export default function LoginPage() {
-  return (
-    <Suspense>
-      <LoginInner />
-    </Suspense>
   );
 }

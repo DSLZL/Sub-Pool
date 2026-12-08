@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { pricingDefault, pricingGroup, pricingGroups, pricingOperation } from "@sub-pool/contracts/pricing";
-import { checkPricingReceipt, pricingActionAllowed, pricingDefaultText, pricingOperationText, pricingReadText, pricingRequestID, pricingRuleText, readPricingDefault, readPricingGroup, readPricingGroups, readPricingHistory } from "./pricing-data";
+import { checkPricingReceipt, pricingActionAllowed, pricingDefaultText, pricingOperationText, pricingReadText, pricingRuleText, readPricingDefault, readPricingGroup, readPricingGroups, readPricingHistory } from "./pricing-data";
 
 const source = "A".repeat(21) + "Q", revision = "2";
 const check = { state: "available", reason: "VERIFIED_READ", http_status: 200, latency_ms: 0 };
@@ -62,7 +62,6 @@ test("pricing history requires stable source, monotonic numeric pages and comple
   checkPricingReceipt(first, { source_id: source, connection_revision: revision, group_id: "9", request_id: source });
   assert.throws(() => checkPricingReceipt(first, { source_id: source, connection_revision: revision, group_id: "8", request_id: source }));
   assert.match(pricingOperationText(first), /请勿重试/);
-  const ids = Array.from({ length: 100 }, pricingRequestID); assert.equal(new Set(ids).size, 100); for (const id of ids) assert.match(id, /^[A-Za-z0-9_-]{21}[AQgw]$/);
 });
 
 test("native default reads bind source, revision and selected model without filling unknown or rounding values", async () => {

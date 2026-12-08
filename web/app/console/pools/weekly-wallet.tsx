@@ -277,11 +277,25 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
     setSaved(null); setRecommendation(null); setConfirmed(false); setHistoryID(null); setCalibrationPreview(null); refresh(value => value + 1);
   }
 
-  async function recalculate() {
-    if (!memberID || busy.current || !request.current || queued && !queueTimedOut) return;
-    busy.current = true; setSaving(true); setFeedback(null); setConfirmed(false);
+  // One write at a time on the dialog's read signal; work aborted by a reload or close leaves the dialog alone.
+  async function run(work: (signal: AbortSignal) => Promise<void>, failed: (failure: ReturnType<typeof connectionFailure>) => void) {
+    if (busy.current || !request.current) return;
+    busy.current = true; setSaving(true); setFeedback(null);
     const signal = request.current.signal;
     try {
+      await work(signal);
+    } catch (error) {
+      if (!signal.aborted) failed(connectionFailure(error));
+    } finally {
+      busy.current = false;
+      if (!signal.aborted) setSaving(false);
+    }
+  }
+
+  async function recalculate() {
+    if (!memberID || queued && !queueTimedOut) return;
+    await run(async signal => {
+      setConfirmed(false);
       const receipt = await createPoolsClient(window.location.origin).recalculateWeeklyWallet({ id: memberID }, { signal });
       if (signal.aborted) return;
       if (receipt.participant_id !== memberID) throw new Error("unexpected weekly wallet request");
@@ -289,46 +303,30 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
       setQueuedLocally(true);
       setQueueTimedOut(false);
       refresh(value => value + 1);
-    } catch (error) {
-      if (signal.aborted) return;
-      const failure = connectionFailure(error);
+    }, failure => {
       setFeedback(failure.text);
       if ([401, 403, 404].includes(failure.status)) void refreshSession();
-    } finally {
-      busy.current = false;
-      if (!signal.aborted) setSaving(false);
-    }
+    });
   }
 
   async function confirmCycle(conflict: WeeklyWalletCycleConflict, decision: "same_cycle" | "new_cycle") {
-    if (busy.current || !request.current || !conflict.previous_observation) return;
-    busy.current = true; setSaving(true); setFeedback(null);
-    const signal = request.current.signal;
-    const client = createPoolsClient(window.location.origin);
-    try {
-      await client.resolveWeeklyWalletCycle({
+    if (!conflict.previous_observation) return;
+    await run(async signal => {
+      await createPoolsClient(window.location.origin).resolveWeeklyWalletCycle({
         pool_id: conflict.current.pool_id, account_id: conflict.current.account_id,
         participant_id: conflict.participant_id, basis: conflict.basis, decision,
       }, { signal });
       if (signal.aborted) return;
       setFeedback("已保存周期核对。可在「周额度建议」重新计算。");
       readAgain();
-    } catch (error) {
-      if (signal.aborted) return;
-      const failure = connectionFailure(error);
+    }, failure => {
       setFeedback(failure.status === 409 ? "周期依据已变，请重新读取。" : failure.text);
       if ([401, 403].includes(failure.status)) void refreshSession();
-    } finally {
-      busy.current = false;
-      if (!signal.aborted) setSaving(false);
-    }
+    });
   }
 
   async function save() {
-    if (!saved || !target || invalidCapacity || needsPreview || busy.current || !request.current) return;
-    busy.current = true; setSaving(true); setFeedback(null);
-    const signal = request.current.signal;
-    const client = createPoolsClient(window.location.origin);
+    if (!saved || !target || invalidCapacity || needsPreview) return;
     const first_week_capacity = Object.fromEntries(accounts.flatMap(account => {
       const amount = capacities[account.id]?.trim();
       if (!amount) return [];
@@ -336,8 +334,8 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
       return [[account.id, normalized]];
     }));
     const input = { id: target.id, pool_revision: saved.pool_revision, revision: saved.revision, enabled, auto_allocate: autoAllocate, calibrate_balance: calibrateBalance, first_week_capacity };
-    try {
-      const result = await client.configureWeeklyWallet(input, { signal });
+    await run(async signal => {
+      const result = await createPoolsClient(window.location.origin).configureWeeklyWallet(input, { signal });
       if (signal.aborted) return;
       if (result.pool_id !== input.id || result.pool_revision !== input.pool_revision ||
         BigInt(result.revision) !== BigInt(input.revision) + 1n ||
@@ -347,23 +345,17 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
       }
       setSaved(result); setFeedback("设置已保存。");
       if (memberID) readAgain();
-    } catch (error) {
-      if (signal.aborted) return;
-      const failure = connectionFailure(error);
+    }, failure => {
       setSaved(null); setConfirmed(false);
       setFeedback(failure.status === 409 ? "设置已变。" : uiCopy.pendingResult + failure.text);
       if ([401, 403].includes(failure.status)) void refreshSession();
-    } finally {
-      busy.current = false;
-      if (!signal.aborted) setSaving(false);
-    }
+    });
   }
 
   async function apply() {
-    if (!memberID || !target || !proposal || !basis || !confirmed || busy.current || !request.current || queued) return;
-    busy.current = true; setSaving(true); setFeedback(null); setConfirmed(false);
-    const signal = request.current.signal;
-    try {
+    if (!memberID || !target || !proposal || !basis || !confirmed || queued) return;
+    await run(async signal => {
+      setConfirmed(false);
       const receipt = await createPoolsClient(window.location.origin).applyWeeklyWallet({
         pool_id: target.id, participant_id: memberID, basis,
         ...(group ? { cutoff: group.cutoff } : {}),
@@ -387,9 +379,7 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
       setFeedback(noAdjustment && receipt.state === "applied" ? "已校准，无需调整。" : `${action}${entryStates[receipt.state]}${operation}。`);
       onApplied?.();
       readAgain();
-    } catch (error) {
-      if (signal.aborted) return;
-      const failure = connectionFailure(error);
+    }, failure => {
       if (failure.reason) {
         setFeedback(failure.text);
         if (failure.reason === "BASIS_CHANGED") {
@@ -409,30 +399,20 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
           void refreshSession();
         }
       }
-    } finally {
-      busy.current = false;
-      if (!signal.aborted) setSaving(false);
-    }
+    });
   }
 
   async function previewCalibration(after = "") {
-    if (!saved || !target || busy.current || !request.current) return;
-    busy.current = true; setSaving(true); setFeedback(null);
-    const signal = request.current.signal;
-    try {
+    if (!saved || !target) return;
+    await run(async signal => {
       const result = await createPoolsClient(window.location.origin).previewWeeklyWalletCalibration({ id: target.id, after, limit: 25 }, { signal });
       if (signal.aborted) return;
       if (result.pool_id !== target.id || result.pool_revision !== saved.pool_revision) throw new Error("unexpected calibration preview");
       setCalibrationPreview(result);
-    } catch (error) {
-      if (signal.aborted) return;
-      const failure = connectionFailure(error);
+    }, failure => {
       setFeedback(failure.text);
       if ([401, 403].includes(failure.status)) void refreshSession();
-    } finally {
-      busy.current = false;
-      if (!signal.aborted) setSaving(false);
-    }
+    });
   }
 
   const title = member ? `${settings ? "周额度设置" : uiCopy.weeklyRecommendation} · ${member.name}` : `周额度发放 · ${pool?.name}`;
@@ -463,7 +443,7 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
       </Callout>}
       {reference && <>
         {reference.truncated && <Callout tone="warn">只显示部分。</Callout>}
-        {reference.accounts.length > 1 && <Callout tone="info">参考合计  {moneyText(reference.amount) ?? uiCopy.pendingReview}</Callout>}
+        {reference.accounts.length > 1 && <Callout tone="info">参考合计 {moneyText(reference.amount) ?? uiCopy.pendingReview}</Callout>}
         <Table rows={reference.accounts} rowKey={row => `${row.pool_id}:${row.account_id}`} cols={[
           { key: "name", label: uiCopy.account, render: row => row.name },
           { key: "share", label: "合同份额", render: row => row.share_percent === null ? "—" : `${row.share_percent}%` },
@@ -526,11 +506,11 @@ export function WeeklyWalletDialog({ mode, pool, member, time, close, onApplied 
           {calibrationPreview.next_after && <Button disabled={saving} onClick={() => void previewCalibration(calibrationPreview.next_after ?? "")}>下一页</Button>}
         </>}
         {accounts.map(account => <label key={account.id} className="block space-y-1 text-sm">
-          <span>{account.name}   · 首周容量 </span>
+          <span>{account.name} · 首周容量</span>
           <Input inputMode="decimal" placeholder="等待正式估算" value={capacities[account.id] ?? ""} disabled={saving || saved.state === "unavailable"}
             onChange={event => setCapacities({ ...capacities, [account.id]: event.target.value })} />
         </label>)}
-        {invalidCapacity && <p role="alert" className="text-sm text-danger">首周容量最多保留两位小数。</p>}
+        {invalidCapacity && <p role="alert" className="text-sm text-bad">首周容量最多保留两位小数。</p>}
         <Table rows={memberID ? entries.filter(row => row.participant_id === memberID) : entries} rowKey={entryKey} cols={[
           { key: "member", label: uiCopy.participant, render: row => row.name },
           { key: "time", label: "重置", render: row => <Timestamp short value={row.period_end} /> },

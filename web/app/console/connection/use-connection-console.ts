@@ -381,7 +381,7 @@ export function useConnectionConsole() {
       setAddress, setCredential, openCredentialClear: () => setClearConfirm(true), runTest, requestSave,
     },
     capability: { grantView, pending, time, locked, saved, capabilities, reloadGrants, openGrant, runTest },
-    accounts: { accs, pending, ready, locked, editName, status, updateAccount, candidates, discovered, q, setQ, openAdoption },
+    accounts: { accs, pending, ready, locked, editName, updateAccount, candidates, discovered, q, setQ, openAdoption },
     collection: { job, locked, setJob, saveJob, status, time, lastRun, tasks: background?.tasks },
     settings: { tz, locked, setTz, settings, saveTimezone },
     dialogs: {

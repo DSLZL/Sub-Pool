@@ -59,14 +59,32 @@ function createClient<T extends AnyContractRouter>(contract: T, origin: string, 
   return client;
 }
 
-export function createAuthClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(authContract, origin, fetcher);
-}
+// One typed client per contract; tests pass their own fetcher, the console uses the browser fetch.
+const bind = <T extends AnyContractRouter>(contract: T) => (origin: string, fetcher: typeof fetch = fetch) => createClient(contract, origin, fetcher);
+export const createAuthClient = bind(authContract);
+export const createHelpClient = bind(helpContract);
+export const createBackupsClient = bind(backupsContract);
+export const createUsersClient = bind(usersContract);
+export const createConnectionClient = bind(connectionContract);
+export const createOverviewClient = bind(overviewContract);
+export const createAccountsClient = bind(accountsContract);
+export const createSecurityClient = bind(securityContract);
+export const createMonitoringClient = bind(monitoringContract);
+export const createUsageClient = bind(usageContract);
+export const createParticipantsClient = bind(participantsContract);
+export const createPoolsClient = bind(poolsContract);
+export const createObservationsClient = bind(observationsContract);
+export const createEstimatesClient = bind(estimatesContract);
+export const createWalletsClient = bind(walletsContract);
+export const createWalletApplicationsClient = bind(walletApplicationsContract);
+export const createNotificationsClient = bind(notificationsContract);
+export const createTemporaryClient = bind(temporaryContract);
+export const createPricingClient = bind(pricingContract);
+export const createDispatchClient = bind(dispatchContract);
+export const createAPIKeysClient = bind(apiKeysContract);
+export const createMaintenanceClient = bind(maintenanceContract);
 
-export function createHelpClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(helpContract, origin, fetcher);
-}
-
+// The demo service is anonymous: never send the console session or any credential to it.
 export function createDemoClient(origin: string, fetcher: typeof fetch = fetch) {
   return createClient(demoContract, origin, (request, init) => {
     const source = new Request(request, init);
@@ -74,84 +92,4 @@ export function createDemoClient(origin: string, fetcher: typeof fetch = fetch) 
     headers.delete("cookie"); headers.delete("authorization");
     return fetcher(new Request(source, { headers }), { credentials: "omit", redirect: "error", cache: "no-store" });
   });
-}
-
-export function createBackupsClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(backupsContract, origin, fetcher);
-}
-
-export function createUsersClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(usersContract, origin, fetcher);
-}
-
-export function createConnectionClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(connectionContract, origin, fetcher);
-}
-
-export function createOverviewClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(overviewContract, origin, fetcher);
-}
-
-export function createAccountsClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(accountsContract, origin, fetcher);
-}
-
-export function createSecurityClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(securityContract, origin, fetcher);
-}
-
-export function createMonitoringClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(monitoringContract, origin, fetcher);
-}
-
-export function createUsageClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(usageContract, origin, fetcher);
-}
-
-export function createParticipantsClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(participantsContract, origin, fetcher);
-}
-
-export function createPoolsClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(poolsContract, origin, fetcher);
-}
-
-export function createObservationsClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(observationsContract, origin, fetcher);
-}
-
-export function createEstimatesClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(estimatesContract, origin, fetcher);
-}
-
-export function createWalletsClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(walletsContract, origin, fetcher);
-}
-
-export function createWalletApplicationsClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(walletApplicationsContract, origin, fetcher);
-}
-
-export function createNotificationsClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(notificationsContract, origin, fetcher);
-}
-
-export function createTemporaryClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(temporaryContract, origin, fetcher);
-}
-
-export function createPricingClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(pricingContract, origin, fetcher);
-}
-
-export function createDispatchClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(dispatchContract, origin, fetcher);
-}
-
-export function createAPIKeysClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(apiKeysContract, origin, fetcher);
-}
-
-export function createMaintenanceClient(origin: string, fetcher: typeof fetch = fetch) {
-  return createClient(maintenanceContract, origin, fetcher);
 }

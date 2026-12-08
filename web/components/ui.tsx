@@ -702,6 +702,18 @@ export function ConfirmModal({
   );
 }
 
+export function BrandMark({ size = 24 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden>
+      <rect x="2" y="2" width="20" height="20" rx="6" fill="var(--brand)" />
+      <g stroke="var(--brand-ink)" strokeWidth="1.8" fill="none" strokeLinecap="round">
+        <path d="M6.5 14.5c2.2 1.6 4.4 1.6 6.6 0s3.6-1.6 4.4-.6" />
+        <path d="M6.5 10c2.2 1.6 4.4 1.6 6.6 0s3.6-1.6 4.4-.6" opacity=".55" />
+      </g>
+    </svg>
+  );
+}
+
 export function Toolbar({ children }: { children: React.ReactNode }) {
   return <div className="mb-3 flex flex-wrap items-end gap-2">{children}</div>;
 }

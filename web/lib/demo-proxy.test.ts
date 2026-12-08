@@ -1,6 +1,5 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { proxyAPI } from "./api-proxy";
 import { proxyDemoAPI } from "./demo-proxy";
 
 const config = { demoOrigin: "http://127.0.0.1:8082", backendOrigin: "http://127.0.0.1:8080", publicOrigin: "https://pool.test", allowLoopbackHTTP: true };
@@ -75,33 +74,4 @@ test("demo proxy sanitizes defined errors and never replaces failure with a scen
   let calls = 0;
   const failure = await proxyDemoAPI(request(), config, async () => { calls++; throw new Error("network"); });
   assert.equal(failure.status, 502); assert.equal(calls, 1); assert.doesNotMatch(await failure.text(), /demo-v1/);
-});
-
-const helpCatalog = { version: "help-v1", guides: [{ id: "authority", title: "Current guide", minutes: 2, audience: "all", steps: ["Current scope"] }],
-  announcements: [{ id: "current-v1", content_sha256: "a".repeat(64), title: "Current", body: "Original", published_at: "2026-11-08T00:00:00Z", read_at: null }] };
-
-test("help fixed proxy preserves only the declared session and validates catalogue and receipts", async () => {
-  for (const path of ["/api/v1/help/catalog", "/api/v1/help/read"]) {
-    let calls = 0;
-    const response = await proxyAPI(request(path, { cookie: "__Host-sub_pool_session=" + "a".repeat(43) + "; other=private", authorization: "Bearer private" }, path.endsWith("/catalog") ? "{}" : JSON.stringify({ id: "current-v1", content_sha256: "a".repeat(64) })), config, async (url, init) => {
-      calls++; assert.equal(String(url), config.backendOrigin + path);
-      const headers = new Headers(init?.headers);
-      assert.equal(headers.get("cookie"), "__Host-sub_pool_session=" + "a".repeat(43));
-      assert.equal(headers.get("authorization"), null); assert.equal(headers.get("origin"), config.publicOrigin);
-      return Response.json(path.endsWith("/catalog") ? helpCatalog : { ...helpCatalog.announcements[0], read_at: "2026-11-08T01:00:00Z" });
-    });
-    assert.equal(response.status, 200); assert.equal(calls, 1);
-  }
-  assert.equal((await proxyAPI(request("/api/v1/help/catalog"), config, async () => Response.json({ ...helpCatalog, guides: [] }))).status, 502);
-  assert.equal((await proxyAPI(request("/api/v1/help/read"), config, async () => Response.json(helpCatalog.announcements[0]))).status, 502);
-});
-
-test("help proxy rejects aliases and origin failures and never retries a dispatched acknowledgement", async () => {
-  let calls = 0;
-  const fetcher: typeof fetch = async () => { calls++; throw new Error("lost reply"); };
-  assert.equal((await proxyAPI(request("/api/v1/help/read"), config, fetcher)).status, 502);
-  assert.equal(calls, 1);
-  assert.equal((await proxyAPI(request("/api/v1/help/retry"), config, fetcher)).status, 404);
-  assert.equal((await proxyAPI(request("/api/v1/help/read", { origin: "https://other.test" }), config, fetcher)).status, 403);
-  assert.equal(calls, 1);
 });

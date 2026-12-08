@@ -74,11 +74,6 @@ test("temporary history reaches round 2001 with one page at a time", async () =>
   assert.equal(found.rounds.length, 1);
 });
 
-
-
-
-
-
 test("temporary detail consumption keeps missing evidence separate from actual zero", () => {
   const rows = temporaryDetailRows(details); assert.equal(rows[0]?.spent, "未记录"); assert.equal(rows[0]?.periodSpent, "未记录");
   const value = { ...details, round: exited, settlements: [{ round_id: round.id, account_id: account, state: "cancelled" as const, reason: "EARLY_TERMINATION", original_period: period as typeof scope.accounts[number]["settlement_period"], next_period: null,

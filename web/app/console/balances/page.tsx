@@ -207,7 +207,6 @@ export default function BalancesPage() {
         </Card>
       )}
 
-
       {/* Participant detail */}
       <Drawer open={!!sel} onClose={() => setSel(null)} title={sel ? `${sel.name} · 余额与建议` : ""}>
         {sel && (
@@ -228,7 +227,6 @@ export default function BalancesPage() {
               <Card>
                 <div className="text-[12px] text-muted">冻结余额</div>
                 <div className="mt-1 text-[22px] font-semibold"><Val v={sel.frozen} /></div>
-                <div className="text-[12px] text-muted"></div>
               </Card>
             </Grid>
             <KV
@@ -319,14 +317,13 @@ export default function BalancesPage() {
               <Input inputMode="decimal" value={delta} maxLength={22} disabled={applying} aria-invalid={deltaTooPrecise}
                 onChange={event => { setDelta(event.target.value); setAck(false); }} />
             </Field>
-            {deltaTooPrecise && <p role="alert" className="text-sm text-danger">请将增减额改为最多两位小数。</p>}
+            {deltaTooPrecise && <p role="alert" className="text-sm text-bad">请将增减额改为最多两位小数。</p>}
             {validDelta && <p className="text-sm">本次调整 <Val v={moneyText(delta.trim())} /></p>}
             <Callout tone="warn">{data.actionError ?? `调整该用户钱包，返利按 ${glossary.sub2api} 设置。待核对时查${glossary.adjustmentRecords}。`}</Callout>
             <Checkbox checked={ack} onChange={setAck} disabled={!canApply(applyTarget)} label="确认金额及用户" />
           </div>
         )}
       </Modal>
-
 
       <Modal
         open={!!reconcile}

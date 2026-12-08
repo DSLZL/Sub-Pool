@@ -1,7 +1,7 @@
 "use client";
 
 import { glossary } from "@/lib/glossary";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { DemoScenario } from "@sub-pool/contracts/demo";
 import { Badge, Callout, Card, PageHeader, Tabs } from "@/components/ui";
 import { useDemoData } from "@/lib/use-demo-data";
@@ -9,18 +9,12 @@ import { useDemoData } from "@/lib/use-demo-data";
 export default function DemoPage() {
   const [scenario, setScenario] = useState<DemoScenario["scenario"]>("overview");
   const demo = useDemoData(true, scenario);
-  useEffect(() => {
-    let saved: string | null = null;
-    try { saved = localStorage.getItem("sp.theme"); } catch { /* Theme preferences may be unavailable. */ }
-    document.documentElement.dataset.theme = saved === "dark" || saved === "light" ? saved
-      : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-  }, []);
 
   return (
     <main className="mx-auto max-w-5xl space-y-4 p-4 sm:p-6">
       <PageHeader title="Sub-Pool 合成演示" tag="SYNTHETIC DEMO" />
       <Callout tone="warn" title="合成演示">
-        演示与真实  {glossary.sub2api}、邮件或数据库。
+        演示不连接真实的 {glossary.sub2api}、邮件或数据库。
       </Callout>
       <Tabs tabs={[{ id: "overview", label: "被动观察" }, { id: "wallet", label: "零目标保护" }, { id: "restore", label: "恢复门禁" }]} value={scenario} onChange={id => {
         if (id === "overview" || id === "wallet" || id === "restore") setScenario(id);

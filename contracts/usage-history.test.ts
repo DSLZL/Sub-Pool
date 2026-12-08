@@ -124,7 +124,6 @@ test("history client validates bounded explicit selection and uses one fixed rea
   assert.equal(calls, 2);
 });
 
-
 test("history Key summaries retain exact values and enforce account, member, basis and Key identity", () => {
   const parent = history.groups[0], bucket = history.buckets[0]; assert.ok(parent && bucket);
   const key = { ...parent, api_key_id: "9007199254740993" };

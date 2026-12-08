@@ -128,10 +128,6 @@ export function checkPricingReceipt(receipt: PricingOperation, expected: { sourc
   if (receipt.source_id !== expected.source_id || receipt.connection_revision !== expected.connection_revision || receipt.group_id !== expected.group_id || receipt.request_id !== expected.request_id) throw new PricingReadError("查变更记录。");
 }
 
-export function pricingRequestID() {
-  return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16)))).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-}
-
 export function pricingActionAllowed(kind: "retry" | "revert" | "review", operation: PricingOperation, current: { sourceID: string; revision: string } | null) {
   if (kind === "review") return operation.state === "needs_review";
   return current !== null && operation.source_id === current.sourceID && operation.connection_revision === current.revision

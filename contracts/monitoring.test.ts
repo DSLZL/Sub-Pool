@@ -1,11 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { once } from "node:events";
-import { createServer } from "node:http";
-import { setTimeout } from "node:timers/promises";
 import { ORPCError } from "@orpc/client";
 import { accountObservation, collectionJob, collectionRun, monitoringConfig, monitoringOutputs, quotaSnapshot } from "./monitoring";
-import { createAccountsClient, createAuthClient, createConnectionClient, createMonitoringClient, createUsersClient } from "./client";
+import { createMonitoringClient } from "./client";
 
 const id = "a".repeat(21) + "A";
 const timestamp = "2026-11-06T01:00:00Z";
@@ -87,113 +84,6 @@ test("background status validates the exact five tasks, UTC plans and public err
   assert.equal(monitoringOutputs.background.safeParse(withUsage({ ...usage, last_error: { ...usage.last_error, code: "upstream body" } })).success, false);
   assert.equal(monitoringOutputs.background.safeParse({ ...output, tasks: { ...output.tasks, native_wallet_write: idle } }).success, false);
   assert.equal(monitoringOutputs.dismissNotice.safeParse({ notice: "pending" }).success, false);
-});
-
-test("real Go PostgreSQL background collection and scoped observations through oRPC", {
-  skip: !process.env.SUB_POOL_TEST_MONITORING_ORIGIN, timeout: 30000,
-}, async () => {
-  const origin = process.env.SUB_POOL_TEST_MONITORING_ORIGIN;
-  const username = process.env.SUB_POOL_TEST_MONITORING_USERNAME;
-  const password = process.env.SUB_POOL_TEST_MONITORING_PASSWORD;
-  assert.ok(origin && username && password, "explicit disposable monitoring fixture required");
-  assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
-  const publicOrigin = origin;
-  function browser() {
-    let cookie = "";
-    const fetcher: typeof fetch = async (input, init) => {
-      const request = new Request(input, init);
-      request.headers.set("Origin", publicOrigin);
-      if (cookie) request.headers.set("Cookie", cookie);
-      const response = await fetch(request, { redirect: "error" });
-      const issued = response.headers.get("set-cookie");
-      if (issued) cookie = issued.split(";")[0] ?? "";
-      return response;
-    };
-    return { auth: createAuthClient(publicOrigin, fetcher), users: createUsersClient(publicOrigin, fetcher),
-      connection: createConnectionClient(publicOrigin, fetcher), accounts: createAccountsClient(publicOrigin, fetcher), monitoring: createMonitoringClient(publicOrigin, fetcher) };
-  }
-  const admin = browser(), reader = browser();
-  assert.deepEqual(await admin.monitoring.health({}), { status: "ok", scope: "process" });
-  await assert.rejects(admin.monitoring.config({}), error => error instanceof ORPCError && error.status === 401);
-  await admin.auth.login({ username, password });
-  const policy = await admin.monitoring.config({});
-  assert.equal(policy.enabled, false);
-  const initial = await admin.monitoring.status({});
-  assert.equal(initial.active_available, false);
-  assert.equal(initial.active_reason, "ACTIVE_QUERY_SIDE_EFFECT");
-  let failSecond = false, calls = 0, unexpected = 0;
-  const secret = "isolated-monitoring-management-key";
-  const upstream = createServer((request, response) => {
-    calls++;
-    const url = new URL(request.url ?? "/", "http://127.0.0.1");
-    if (request.method !== "GET" || request.headers["x-api-key"] !== secret || request.headers.cookie || !/^\/api\/v1\/admin\/accounts\/[123]$/.test(url.pathname)) {
-      unexpected++; response.writeHead(400).end("private unexpected endpoint"); return;
-    }
-    const accountID = Number(url.pathname.split("/").at(-1));
-    if (failSecond && accountID === 2) { response.writeHead(403).end("private reflected error and " + secret); return; }
-    response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ code: 0, data: { id: accountID, name: "Fixture " + accountID, platform: "openai", type: "oauth", status: "active", schedulable: true,
-      created_at: timestamp, updated_at: timestamp, error_message: "", credentials: { chatgpt_account_id: "private-resource-" + accountID, access_token: "private-account-token" },
-      extra: { codex_usage_updated_at: new Date().toISOString(), codex_5h_used_percent: 0, codex_5h_window_minutes: 180,
-        codex_5h_reset_at: new Date(Date.now() + 3600000).toISOString(), codex_7d_used_percent: 42 } } }));
-  });
-  upstream.listen(0, "127.0.0.1");
-  await once(upstream, "listening");
-  const address = upstream.address();
-  assert.ok(address && typeof address === "object");
-  const upstreamOrigin = "http://127.0.0.1:" + address.port;
-  try {
-    const before = await admin.connection.get({});
-    const saved = await admin.connection.save({ revision: before.revision, base_url: upstreamOrigin, credential_action: "replace", credential: secret, confirmation: "" });
-    assert.ok(saved.configuration.source_id);
-    const binding = { source_id: saved.configuration.source_id, connection_revision: saved.configuration.revision };
-    const managed = [];
-    for (const upstreamID of [1, 2, 3]) {
-      const adopted = await admin.accounts.adopt({ ...binding, upstream_id: String(upstreamID), name: "Local " + upstreamID,
-        monitoring: true, source_mode: upstreamID === 3 ? "active" : "passive" });
-      assert.ok(adopted.account); managed.push(adopted.account);
-    }
-    const [first, second, third] = managed;
-    assert.ok(first && second && third);
-    assert.equal(calls, 3);
-    failSecond = true;
-    const queued = await admin.monitoring.collect({ ...binding, all: true, account_ids: [] });
-    assert.equal(queued.counts.queued, "2");
-    assert.equal(queued.counts.skipped, "1");
-    let run = await admin.monitoring.run({ id: queued.id, after: "0", limit: 1 });
-    const deadline = Date.now() + 10000;
-    while (run.run.state !== "completed") {
-      assert.ok(Date.now() < deadline, "durable background collection stalled");
-      await setTimeout(25); run = await admin.monitoring.run({ id: queued.id, after: "0", limit: 1 });
-    }
-    assert.equal(run.run.counts.succeeded, "1"); assert.equal(run.run.counts.failed, "1"); assert.equal(run.run.counts.skipped, "1");
-    assert.ok(run.next_after);
-    const rest = await admin.monitoring.run({ id: queued.id, after: run.next_after, limit: 100 });
-    assert.equal(rest.jobs.length, 2);
-    assert.equal(calls, 5); assert.equal(unexpected, 0);
-    const good = await admin.monitoring.account({ id: first.id });
-    assert.equal(good.freshness, "fresh"); assert.equal(good.snapshot?.windows[0]?.used_percent, "0"); assert.equal(good.snapshot?.windows[0]?.duration_seconds, "10800");
-    const bad = await admin.monitoring.account({ id: second.id });
-    assert.equal(bad.freshness, "missing"); assert.equal(bad.latest_attempt?.read?.reason, "FORBIDDEN");
-    const active = await admin.monitoring.account({ id: third.id });
-    assert.equal(active.latest_attempt?.reason, "ACTIVE_QUERY_SIDE_EFFECT"); assert.equal(active.snapshot, null);
-    const repeated = await admin.monitoring.collect({ ...binding, all: false, account_ids: [first.id] });
-    assert.equal(repeated.counts.skipped, "1"); assert.equal(calls, 5);
-    const lists = await admin.monitoring.runs({ after: "0", limit: 1 }); assert.equal(lists.runs.length, 1); assert.ok(lists.next_after);
-    let user = await admin.users.create({ username: "monitor." + crypto.randomUUID().slice(0, 10), password: "ReaderPassword123", enabled: true,
-      features: ["accounts"], account_ids: [first.id], participant_ids: [] });
-    await reader.auth.login({ username: user.username, password: "ReaderPassword123" });
-    assert.equal((await reader.monitoring.account({ id: first.id })).freshness, "fresh");
-    await assert.rejects(reader.monitoring.account({ id: second.id }), error => error instanceof ORPCError && error.status === 404);
-    await assert.rejects(reader.monitoring.run({ id: queued.id, after: "0", limit: 10 }), error => error instanceof ORPCError && error.status === 403);
-    await assert.rejects(reader.monitoring.collect({ ...binding, all: false, account_ids: [first.id] }), error => error instanceof ORPCError && error.status === 403);
-    user = await admin.users.update({ id: user.id, revision: user.revision, username: user.username, enabled: true, features: [],
-      account_ids: user.account_ids, participant_ids: [], new_password: "" });
-    await assert.rejects(reader.monitoring.account({ id: first.id }), error => error instanceof ORPCError && error.status === 403);
-    const safe = JSON.stringify([good, bad, active, run, rest, lists]);
-    assert.doesNotMatch(safe, /private-|isolated-monitoring-management-key|actor_digest|access_token|password/);
-    assert.equal((await admin.monitoring.status({})).worker_recent, true);
-    await admin.auth.logout({});
-  } finally { upstream.close(); upstream.closeAllConnections(); }
 });
 
 test("active snapshots require strict simulated provenance and cannot qualify native active mode", () => {

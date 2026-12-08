@@ -5,7 +5,7 @@ import { createOverviewClient } from "@sub-pool/contracts/client";
 import type { ConsoleOverview } from "@sub-pool/contracts/overview";
 import { useApp, useFocusRefresh } from "./store";
 import { connectionFailure } from "./connection-data";
-import { requestFailureText } from "./request-id";
+import { failureText } from "./request-id";
 
 export function useOverview(walletAfter: string) {
   const { auth, refreshSession } = useApp();
@@ -36,7 +36,7 @@ export function useOverview(walletAfter: string) {
     }).catch(error => {
       if (abort.signal.aborted) return;
       const failure = connectionFailure(error);
-      setState({ owner, data: null, error: failure.status === 0 ? requestFailureText(failure.text, "概览待核对。") : failure.text });
+      setState({ owner, data: null, error: failureText(failure, "概览待核对。") });
       if ([401, 403, 404].includes(failure.status)) void refreshSession();
     });
     return () => abort.abort();

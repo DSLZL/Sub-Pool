@@ -42,7 +42,6 @@ export function PoolsTab({ view }: { view: PoolsConsole["poolList"] }) {
                 ))}
               </div>
               <ShareBar parts={p.participants.map((s, i) => ({ id: s.id, label: s.name, pct: s.share_percent, color: CHART_COLORS[i % CHART_COLORS.length] }))} unallocated={p.unallocated_percent} />
-              {p.unallocated_percent !== null && p.unallocated_percent !== "0" && <p className="mt-3 text-[12px] text-muted">未分配的 {p.unallocated_percent} % 未分配。</p>}
             </Card>
           );
         })}

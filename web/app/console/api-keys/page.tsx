@@ -9,8 +9,7 @@ import { useApp } from "@/lib/store";
 import { apiKey, type APIKey } from "@sub-pool/contracts/api-keys";
 import { useAPIKeysData } from "@/lib/use-api-keys-data";
 
-type Key = APIKey;
-type Dialog = { kind: "new" } | { kind: "rotate" | "revoke"; key: Key } | null;
+type Dialog = { kind: "new" } | { kind: "rotate" | "revoke"; key: APIKey } | null;
 
 export default function ApiKeysPage() {
   const { toast, isAdmin, userName } = useApp();
@@ -18,7 +17,7 @@ export default function ApiKeysPage() {
   const [tab, setTab] = useState("keys");
   const [dialog, setDialog] = useState<Dialog>(null);
   const [name, setName] = useState("");
-  const [scope, setScope] = useState<Key["mode"]>("read");
+  const [scope, setScope] = useState<APIKey["mode"]>("read");
   const [secret, setSecret] = useState<string | null>(null);
   const sequence = useRef(0), mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; sequence.current++; }; }, []);
@@ -180,7 +179,6 @@ export default function ApiKeysPage() {
                 options={[{ value: "read", label: "只读查询" }, ...(isAdmin ? [{ value: "management", label: "请求余额应用" }] : [])]}
               />
             </Field>
-            {scope === "management" && <Callout tone="warn"></Callout>}
             {feedback}
           </div>
         )}

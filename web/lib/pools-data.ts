@@ -144,5 +144,4 @@ export function shareDraft(draft: Record<string, string>) {
   return { valid: total <= 100000000, total: format(total), unallocated: total <= 100000000 ? format(100000000 - total) : null };
 }
 
-
 export class RecordedSelectionError extends Error {}
