@@ -154,6 +154,26 @@ function watchErrors(target: Page, errors: string[], restoring = () => false) {
   target.on("pageerror", error => errors.push(target.url() + " " + error.message));
 }
 
+test("重新读取授权后显示授权状态并与导航共用一次读取", async ({ page }) => {
+  await firstLogin(page);
+  await page.goto(app.origin + "/console/connection");
+  await tab(page, "能力检查").click();
+  const status = page.getByText("紧急禁写", { exact: true });
+  await expect(status).toBeVisible();
+
+  const reload = button(page, "重新读取授权");
+  const reads: string[] = [];
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/api/v1/connection")) reads.push(request.method() + " " + path);
+  });
+  await reload.click();
+  await expect(reload).toBeEnabled();
+  await expect(page.getByText("读取失败", { exact: true })).toHaveCount(0);
+  await expect(status).toBeVisible();
+  expect(reads.sort()).toEqual(["GET /api/v1/connection", "GET /api/v1/connection/write-grants"]);
+});
+
 test("recorded usage reaches the browser within budget at production fixture size", async ({ page }, info) => {
   test.skip(process.env.SUB_POOL_E2E_PERFORMANCE !== "1", "requires the seven million fact fixture");
   test.setTimeout(15 * 60_000);

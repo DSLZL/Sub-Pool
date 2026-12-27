@@ -362,8 +362,9 @@ export function useConnectionConsole() {
     if (!isBusy()) setAddOpen(null);
   };
   const reloadGrants = () => {
-    void load();
+    // Invalidate first so the navigation refresh shares the page's new reads instead of aborting them.
     reloadWriteAvailability();
+    void load();
   };
 
   const changeTab = (value: string) => {
