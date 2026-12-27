@@ -109,11 +109,15 @@ func (s *Service) processWeeklyWalletRecommendation(ctx context.Context) (bool, 
 		LEFT JOIN weekly_wallet_recommendation_queue q ON q.binding_id=b.id AND q.participant_revision=p.revision
 			AND q.connection_revision=$2 AND q.policy_revision=$3
 		LEFT JOIN LATERAL (
-			SELECT generated_at FROM weekly_wallet_recommendations
+ SELECT generated_at, snapshot #> '{result,issues}' AS issues FROM weekly_wallet_recommendations
 			WHERE binding_id=b.id AND participant_revision=p.revision AND connection_revision=$2 AND policy_revision=$3
 			ORDER BY generated_at DESC LIMIT 1
 		) r ON true
-		WHERE p.enabled AND (q.requested_at IS NOT NULL OR r.generated_at IS NULL OR r.generated_at<=$4)
+WHERE p.enabled AND (q.requested_at IS NOT NULL OR r.generated_at IS NULL OR r.generated_at<=$4
+ OR EXISTS (
+  SELECT 1 FROM jsonb_array_elements(r.issues) issue
+  JOIN usage_day_jobs j ON j.account_id=issue->>'account_id' AND j.source_id=$1 AND j.connection_revision=$2
+  WHERE issue->>'reason'='usage_unavailable' AND j.state IN ('partial','complete') AND j.updated_at>r.generated_at))
 			AND EXISTS (SELECT 1 FROM pool_contract_participants m JOIN pool_contracts pc ON pc.id=m.contract_id
 				JOIN pools pool ON pool.id=pc.pool_id AND pool.revision=pc.revision
 				WHERE m.participant_id=p.id AND m.binding_id=b.id AND pool.enabled AND pc.enabled)
@@ -223,8 +227,11 @@ func (s *Service) computeWeeklyWalletRecommendation(ctx context.Context, tx pgx.
 			out.Result.State = "balance_unavailable"
 		}
 		if len(issues) != 0 {
-			out.Result.State = "waiting_estimate"
+			out.Result.State = weeklyIssuanceWaitingState(issues)
 			out.Result.Reference, err = s.readWeeklyWalletReference(ctx, tx, env)
+		}
+		if proposal.Issuance.Reclaim != nil && proposal.Issuance.Reclaim.Unverified {
+			out.Result.State = "legacy_credit_unverified"
 		}
 		return out, err
 	}

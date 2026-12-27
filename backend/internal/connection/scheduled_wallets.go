@@ -13,7 +13,10 @@ import (
 const scheduledWalletDue = `FROM participants p
 	JOIN participant_bindings b ON b.participant_id=p.id AND b.ended_at IS NULL AND b.source_id=$1
 	LEFT JOIN LATERAL (
-		SELECT attempted_at+make_interval(secs => $3) AS due_at FROM wallet_reads
+		SELECT attempted_at+make_interval(secs => CASE WHEN $3::int=60
+			AND snapshot#>>'{field_authority,state}'='available' AND snapshot#>>'{read,state}'='available'
+			AND snapshot#>>'{balance,state}'='reported' AND snapshot#>>'{frozen_balance,state}'='reported'
+			THEN $5::int ELSE $3 END) AS due_at FROM wallet_reads
 		WHERE binding_id=b.id AND connection_revision=$2 AND "trigger"='scheduled'
 		ORDER BY attempted_at DESC,id DESC LIMIT 1
 	) w ON true
@@ -52,7 +55,7 @@ func (s *Service) nextScheduledWallet(ctx context.Context, now time.Time) (sched
 	var id string
 	err = tx.QueryRow(ctx, `SELECT p.id `+scheduledWalletDue+`
 		AND (w.due_at IS NULL OR w.due_at<=$4)
-		ORDER BY w.due_at NULLS FIRST,p.id LIMIT 1`, c.SourceID, c.Revision, policy.IntervalSeconds, now).Scan(&id)
+		ORDER BY w.due_at NULLS FIRST,p.id LIMIT 1`, c.SourceID, c.Revision, policy.IntervalSeconds, now, automaticMinuteInterval.Seconds()).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return work, nil
 	}

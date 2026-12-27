@@ -131,7 +131,8 @@ func TestBackgroundMonitoringMigrationKeepsExistingSettings(t *testing.T) {
 			err := pool.QueryRow(ctx, `SELECT w.setup_state,c.enabled,c.usage_enabled,c.interval_seconds,c.usage_interval_seconds
 				FROM monitoring_worker w CROSS JOIN monitoring_config c`).Scan(&state, &enabled, &usage, &interval, &usageInterval)
 			if err != nil || state != test.state || enabled || usage != test.managed ||
-				test.managed && (interval != 720 || usageInterval != 960) {
+				test.managed && (interval != 720 || usageInterval != 960) ||
+				test.existing && !test.managed && (interval != 300 || usageInterval != 300) {
 				t.Fatalf("upgrade changed collection policy or setup state: %s %v %v %d %d %v", state, enabled, usage, interval, usageInterval, err)
 			}
 		})

@@ -4,6 +4,18 @@ import type { AccountObservation, CollectionJob, CollectionRun, QuotaWindow } fr
 import { displayTime } from "./connection-data";
 
 export type AccountRow = { account: ManagedAccount; observation: AccountObservation | null; error: string | null };
+
+export function nextQuotaRead(rows: Pick<AccountRow, "observation">[], checkedAt?: string | null) {
+  const now = checkedAt ? Date.parse(checkedAt) : NaN;
+  return rows.reduce((delay, { observation }) => {
+    if (!observation || !Number.isFinite(now)) return delay;
+    const due = Date.parse(observation.next_scheduled_at ?? "") - now;
+    if (due > 0) return Math.min(delay, due + 300);
+    const job = observation.latest_attempt;
+    return job && (job.state === "queued" || job.state === "running") && now - Date.parse(job.queued_at) < 5000
+      ? Math.min(delay, 750) : delay;
+  }, 5000);
+}
 type RunPage = { runs: CollectionRun[]; next_after: string | null };
 type JobPage = { run: CollectionRun; jobs: CollectionJob[]; next_after: string | null };
 

@@ -108,7 +108,66 @@ const base = oc.errors({
   SECRET_STORAGE_UNAVAILABLE: { status: 503, data: authErrorData }, INTERNAL_SERVER_ERROR: { status: 500, data: authErrorData },
 });
 export const temporaryOutputs = { round: temporaryRoundDetails, history: temporaryHistory, rights: temporaryRights };
+const allowanceAmount = z.string().regex(/^(?:0|[1-9]\d{0,11})(?:\.\d{1,2})?$/);
+const walletValue = z.string().regex(/^(?:0|[1-9]\d{0,18})(?:\.\d{1,36})?$/);
+const allowanceKey = z.strictObject({ id: objectID, revision });
+const allowanceReserve = allowanceKey.extend({ percent: z.number().int().min(0).max(100) });
+const allowanceState = z.enum(["pending", "active", "review", "settling", "settled"]);
+const allowanceFields = z.strictObject({
+  pool: allowanceKey, mode: z.enum(["timed", "amount", "both"]), strategy: z.enum(["share", "arrival", "demand", "manual"]),
+  source: z.enum(["shared", "unassigned", "transfer", "overdraft"]), donor: z.union([z.literal(""), objectID]),
+  cross_period: z.boolean(), until: timestamp.nullable(),
+  members: z.array(z.strictObject({ id: objectID, amount: allowanceAmount.refine(v => Number(v) > 0), assigned: allowanceAmount.optional() })).min(1).max(10000),
+}).refine(v => (v.mode === "amount") === (v.until === null) && (v.source === "transfer") === !!v.donor
+  && v.members.every(m => m.id !== v.donor && (v.strategy === "manual") === (m.assigned !== undefined) && Number(m.assigned ?? 0) <= Number(m.amount))
+  && new Set(v.members.map(m => m.id)).size === v.members.length);
+export const allowanceInput = allowanceFields;
+const allowanceOperation = z.strictObject({
+  id: objectID, kind: z.enum(["issue", "transfer", "recover", "return"]), amount: walletValue, frozen: walletValue, at: timestamp,
+  application: revision, period_end: timestamp, ledger: revision.optional(), confirmed: timestamp.optional(),
+  state: z.enum(["pending", "unknown", "applied", "not_dispatched"]),
+}).refine(v => (v.state === "applied") === !!v.ledger && !!v.ledger === !!v.confirmed);
+const allowanceLine = z.strictObject({
+  participant_id: objectID, binding: revision, name: z.string(), account_id: objectID, pool_id: objectID,
+  period_start: timestamp, period_end: timestamp, anchor_end: timestamp.optional(), cycle_resolution: z.string().optional(),
+  limit: walletValue, committed: walletValue, issued: walletValue, used: walletValue, recovered: walletValue, transferred: walletValue, returned: walletValue,
+  unused: walletValue, to_return: walletValue,
+  debt: walletValue, state: allowanceState, reason: z.string().optional(), closing: z.boolean(), check_after: timestamp.optional(),
+  cutoff: timestamp.optional(), captures: z.array(z.string()).optional(), operations: z.array(allowanceOperation).optional(),
+  debits: z.array(z.strictObject({ id: revision, at: timestamp, amount: walletValue, operation: objectID })).optional(),
+});
+export const allowanceRound = z.strictObject({
+  id: objectID, revision, input: allowanceFields, basis: hash, actor: objectID, actor_revision: revision, source_id: objectID, grant: revision,
+  connection_revision: revision, contract: revision, donor_binding: revision.optional(), donor_name: z.string().optional(), reserve: allowanceReserve,
+  capacity: z.array(z.strictObject({ account_id: objectID, name: z.string(), period_start: timestamp, period_end: timestamp, at: timestamp,
+    total: walletValue, remaining: z.string().regex(/^-?\d+(?:\.\d+)?$/), held: walletValue, available: walletValue, risk: z.literal("STALE_ESTIMATE").optional() })),
+  lines: z.array(allowanceLine), state: allowanceState, created_at: timestamp, stopped: z.boolean(), cursor: z.number().int().nonnegative(), risk_accepted: z.boolean(),
+}).refine(r => {
+  const members = new Set(r.input.members.map(m => m.id)), accounts = new Set(r.capacity.map(c => c.account_id));
+  return r.reserve.id === r.input.pool.id && r.lines.every(l => l.pool_id === r.input.pool.id && members.has(l.participant_id) && accounts.has(l.account_id));
+});
+const allowanceHistory = z.strictObject({
+  rounds: z.array(z.strictObject({ id: objectID, name: z.string(), count: z.number().int().positive(), state: allowanceState, created_at: timestamp })).max(100),
+  next_after: objectID.nullable(),
+});
+export type AllowanceInput = z.infer<typeof allowanceInput>;
+export type AllowanceRound = z.infer<typeof allowanceRound>;
+export type AllowanceHistory = z.infer<typeof allowanceHistory>;
+const allowanceBase = base.errors({
+  WEEKLY_ISSUANCE_BLOCKED: { status: 409, data: authErrorData.extend({ reason: z.string().min(1) }) },
+  WEEKLY_ISSUANCE_UNAVAILABLE: { status: 503, data: authErrorData.extend({ reason: z.literal("UPSTREAM_BUSY") }) },
+});
 export const temporaryContract = {
+  allowanceReserve: allowanceBase.route({ method: "POST", path: "/api/v1/temporary/allowances/reserve" }).input(z.strictObject({ id: objectID })).output(allowanceReserve),
+  configureAllowance: allowanceBase.route({ method: "POST", path: "/api/v1/temporary/allowances/configure" }).input(allowanceReserve).output(allowanceReserve),
+  previewAllowance: allowanceBase.route({ method: "POST", path: "/api/v1/temporary/allowances/preview" }).input(z.strictObject({ input: allowanceInput })).output(allowanceRound),
+  createAllowance: allowanceBase.route({ method: "POST", path: "/api/v1/temporary/allowances/create" }).input(z.strictObject({
+    id: objectID, input: allowanceInput, basis: hash, accept: z.literal(true), risk: z.boolean(), transfer: z.boolean(),
+  }).refine(v => v.input.source !== "transfer" || v.transfer)).output(allowanceRound),
+  renewAllowance: allowanceBase.route({ method: "POST", path: "/api/v1/temporary/allowances/renew" }).input(allowanceKey.extend({ until: timestamp })).output(allowanceRound),
+  endAllowance: allowanceBase.route({ method: "POST", path: "/api/v1/temporary/allowances/end" }).input(allowanceKey).output(allowanceRound),
+  getAllowance: allowanceBase.route({ method: "POST", path: "/api/v1/temporary/allowances/get" }).input(z.strictObject({ id: objectID })).output(allowanceRound),
+  listAllowances: allowanceBase.route({ method: "POST", path: "/api/v1/temporary/allowances/history" }).input(z.strictObject({ after: z.union([z.literal(""), objectID]), limit: z.number().int().min(1).max(100) })).output(allowanceHistory),
   round: base.route({ method: "POST", path: "/api/v1/temporary/round" }).input(z.strictObject({ round_id: objectID })).output(temporaryRoundDetails),
   history: base.route({ method: "POST", path: "/api/v1/temporary/history" }).input(z.strictObject({after: z.union([z.literal(""), objectID]), limit: z.number().int().min(1).max(100)})).output(temporaryHistory),
   rights: base.route({ method: "POST", path: "/api/v1/temporary/rights" }).input(z.strictObject({ round_id: objectID, account_id: objectID })).output(temporaryRights),

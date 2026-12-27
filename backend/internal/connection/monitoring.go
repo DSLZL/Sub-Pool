@@ -268,14 +268,22 @@ func (s *Service) GetCollectionRun(ctx context.Context, token, id, after string,
 }
 
 type collectionHistory struct {
-	Job      *CollectionJob
-	Snapshot *QuotaSnapshot
-	Cooldown *time.Time
+	Job            *CollectionJob
+	Snapshot       *QuotaSnapshot
+	Cooldown       *time.Time
+	automaticStart *time.Time
 }
 
+// A skipped manual request can be the latest job without starting a new read.
 const collectionHistoriesSQL = `SELECT account.id, row_to_json(job),
 	(SELECT snapshot FROM quota_observations WHERE account_id=account.id ORDER BY id DESC LIMIT 1),
-	(SELECT max(retry_after) FROM collection_jobs WHERE account_id=account.id)
+	(SELECT max(retry_after) FROM collection_jobs WHERE account_id=account.id),
+	(SELECT CASE WHEN j.state='succeeded' AND r.reason='scheduled' AND j.source_mode='passive'
+		AND j.connection_revision::text=job.connection_revision AND j.account_revision::text=job.account_revision
+		AND j.policy_revision::text=job.policy_revision AND j.source_id=job.source_id
+		AND j.retry_after=j.started_at+interval '60 seconds' THEN j.started_at END
+	FROM collection_jobs j JOIN collection_runs r ON r.id=j.run_id
+	WHERE j.account_id=account.id AND j.started_at IS NOT NULL ORDER BY j.id DESC LIMIT 1)
 	FROM unnest($1::text[]) AS account(id)
 	LEFT JOIN LATERAL (
 		SELECT ` + jobColumns + ` FROM collection_jobs
@@ -305,7 +313,7 @@ func readCollectionHistories(ctx context.Context, tx pgx.Tx, accounts []string) 
 		var id string
 		var job, snapshot []byte
 		var item collectionHistory
-		if err = rows.Scan(&id, &job, &snapshot, &item.Cooldown); err != nil {
+		if err = rows.Scan(&id, &job, &snapshot, &item.Cooldown, &item.automaticStart); err != nil {
 			return nil, err
 		}
 		if job != nil {
@@ -332,6 +340,9 @@ func readCollectionHistory(ctx context.Context, tx pgx.Tx, account string) (coll
 	return histories[account], err
 }
 
+// Leave room for the next read and the visible page refresh within one minute.
+const automaticMinuteInterval = 50 * time.Second
+
 func (s *Service) nextCollection(now time.Time, policy MonitoringConfig, a storedAccount, c storedConfig, h collectionHistory) *time.Time {
 	if !policy.Enabled || !a.Monitoring || !a.SourceCurrent || !a.ConnectionAvailable || a.SourceMode != "passive" || a.IdentityState != "verified" {
 		return nil
@@ -347,6 +358,11 @@ func (s *Service) nextCollection(now time.Time, policy MonitoringConfig, a store
 		}
 		due = base.Add(time.Duration(policy.IntervalSeconds) * time.Second)
 		changed := h.Job.AccountRevision != a.Revision || h.Job.ConnectionRevision != c.Revision || h.Job.PolicyRevision != policy.Revision
+		if !changed && policy.IntervalSeconds == 60 && h.automaticStart != nil && h.Cooldown != nil &&
+			h.Cooldown.Equal(h.automaticStart.Add(time.Minute)) {
+			due = h.automaticStart.UTC().Add(automaticMinuteInterval)
+			return &due
+		}
 		if policy.RefreshOnChange && changed {
 			due = now
 		}

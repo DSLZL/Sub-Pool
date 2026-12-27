@@ -1,4 +1,6 @@
 import { uiCopy } from "@/lib/glossary";
+import { ManualIssuanceButton } from "@/components/manual-issuance";
+import { AllowanceButton } from "@/components/allowances";
 import { Pencil } from "lucide-react";
 import { CHART_COLORS, ShareBar } from "@/components/charts";
 import { AdminButton, Badge, Button, Card, Empty, Grid, Input } from "@/components/ui";
@@ -23,6 +25,8 @@ export function PoolsTab({ view }: { view: PoolsConsole["poolList"] }) {
               actions={
                 <>
                   {isAdmin && <Button size="sm" onClick={() => openWeeklyPool(p)}>周额度发放</Button>}
+                  {isAdmin && p.enabled && p.source_current && <ManualIssuanceButton poolID={p.pool_id} />}
+              {isAdmin && p.enabled && p.source_current && <AllowanceButton poolID={p.pool_id} />}
                   <AdminButton
                     size="sm"
                     icon={<Pencil size={13} />}

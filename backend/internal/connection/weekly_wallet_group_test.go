@@ -207,6 +207,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool
 	blockB = true
 	mu.Unlock()
 	fillUsage()
+	collectSettlementForTest(t, s, ctx, token, member.ID)
 	mu.Lock()
 	beforeBlockedReads := usageReads
 	mu.Unlock()
@@ -224,6 +225,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool
 	mu.Unlock()
 	exec(t, db, `UPDATE usage_day_jobs SET retry_at=now() WHERE state='waiting'`)
 	fillUsage()
+	collectSettlementForTest(t, s, ctx, token, member.ID)
 	var qualifiedID string
 	if err = db.QueryRow(ctx, `SELECT id::text FROM native_weekly_estimates WHERE account_id=$1 AND work->>'wallet_capacity' IS NOT NULL
 	 ORDER BY id DESC LIMIT 1`, a.ID).Scan(&qualifiedID); err != nil {
@@ -299,6 +301,27 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool
 	if plan.Amount != "68.33" || len(plan.Contributions) != 3 {
 		t.Fatalf("cross-pool recommendation: %+v", plan)
 	}
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	onlyA := &weeklyWalletManual{token: token, selected: map[weeklyWalletAccountKey]bool{{pool.PoolID, a.ID}: true}}
+	env, active, err := s.weeklyWalletGroupEnvironment(ctx, tx, member.ID, onlyA)
+	if err != nil || !active {
+		t.Fatal("selected member unavailable", err)
+	}
+	for _, part := range plan.Contributions {
+		if part.AccountID == a.ID {
+			env.settlementCutoffs = map[weeklyWalletAccountKey]time.Time{part.weeklyWalletAccountKey: part.Settlement.Cutoff}
+		}
+	}
+	selected, err := s.weeklyIssuanceCandidate(ctx, tx, env, pool.PoolID, onlyA)
+	tx.Rollback(ctx)
+	if err != nil || selected.entry.Issuance == nil || len(selected.entry.Issuance.Contributions) != 1 ||
+		selected.entry.Issuance.Contributions[0].AccountID != a.ID || selected.entry.Issuance.Contributions[0].Share != "25" {
+		t.Fatalf("selection escaped the original pool or account: %+v %v", selected.entry.Issuance, err)
+	}
 	for _, contribution := range plan.Contributions {
 		if contribution.AccountID == a.ID && !equalStringPtr(contribution.EstimateID, &qualifiedID) {
 			t.Fatalf("group settlement lost the same-cycle actual estimate: %+v", contribution)
@@ -309,17 +332,17 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool
 		t.Fatalf("credit was assigned to the wrong contribution: %+v", plan.Contributions)
 	}
 	in := WeeklyWalletApplyInput{PoolID: quote.Pool.ID, ParticipantID: member.ID, Basis: *quote.Proposal.Basis}
+	empty := auth.Grants{Features: []string{}, AccountIDs: []string{}, ParticipantIDs: []string{}}
+	admin, err := s.auth.CreateUser(ctx, token, auth.UserCreate{Username: "second-admin", Password: "SecondPassword123",
+		Enabled: true, Role: "admin", CurrentPassword: "TestPassword123", Grants: empty})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, secondToken, err := s.auth.Login(ctx, admin.Username, "SecondPassword123", netip.MustParseAddr("127.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !automatic {
-		empty := auth.Grants{Features: []string{}, AccountIDs: []string{}, ParticipantIDs: []string{}}
-		admin, err := s.auth.CreateUser(ctx, token, auth.UserCreate{Username: "second-admin", Password: "SecondPassword123",
-			Enabled: true, Role: "admin", CurrentPassword: "TestPassword123", Grants: empty})
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, secondToken, err := s.auth.Login(ctx, admin.Username, "SecondPassword123", netip.MustParseAddr("127.0.0.1"))
-		if err != nil {
-			t.Fatal(err)
-		}
 		secondView, err := s.GetWeeklyWalletRecommendation(ctx, secondToken, member.ID)
 		if err != nil || secondView.Proposal == nil || secondView.Proposal.Basis == nil ||
 			*secondView.Proposal.Basis == in.Basis || secondView.Proposal.Delta != quote.Proposal.Delta ||
@@ -363,6 +386,15 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool
 	_, err = s.ApplyWeeklyWallet(ctx, token, in)
 	requireWeeklyIssuanceBlock(t, err, "BASIS_CHANGED")
 	sampleWallets()
+	mu.Lock()
+	if usageReads != readsBeforeProposal {
+		t.Error("proposal or stale confirmation queried native usage")
+	}
+	mu.Unlock()
+	collectSettlementForTest(t, s, ctx, token, member.ID)
+	mu.Lock()
+	readsBeforeProposal = usageReads
+	mu.Unlock()
 	refreshed, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 	if err != nil || refreshed.Proposal == nil || refreshed.Proposal.Basis == nil || refreshed.Proposal.Issuance == nil ||
 		refreshed.Proposal.Delta != quote.Proposal.Delta ||
@@ -405,6 +437,8 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool
 			}
 		}
 		if partial {
+			// Require a later cutoff than the one just collected for the preview.
+			exec(t, db, `UPDATE usage_day_jobs SET checkpoint=checkpoint-'settlement_cutoff'`)
 			waiting, err := s.applyWeeklyIssuance(ctx, pool.PoolID, member.ID, nil)
 			if err != nil || waiting.State != "waiting_evidence" || len(waiting.settlementDemands) != 3 {
 				t.Fatalf("expected initially incomplete settlement coverage: %+v %v", waiting, err)
@@ -456,11 +490,21 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool
 			t.Fatal("both entry points need the same current entitlement", concurrent, err)
 		}
 		in.Basis = *concurrent.Proposal.Basis
+		otherView, err := s.GetWeeklyWalletRecommendation(ctx, secondToken, member.ID)
+		if err != nil || otherView.Proposal == nil || otherView.Proposal.Basis == nil {
+			t.Fatal("missing second administrator's preview", otherView, err)
+		}
+		otherInput := in
+		otherInput.Basis = *otherView.Proposal.Basis
 		type outcome struct {
 			entry weeklyWalletEntry
 			err   error
 		}
-		results := make(chan outcome, 2)
+		results := make(chan outcome, 3)
+		go func() {
+			entry, err := s.ApplyWeeklyWallet(ctx, secondToken, otherInput)
+			results <- outcome{entry, err}
+		}()
 		go func() {
 			entry, err := s.applyWeeklyIssuance(ctx, pool.PoolID, member.ID, nil)
 			results <- outcome{entry, err}
@@ -469,7 +513,7 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool
 			entry, err := s.ApplyWeeklyWallet(ctx, token, in)
 			results <- outcome{entry, err}
 		}()
-		for range 2 {
+		for range 3 {
 			result := <-results
 			if result.err != nil {
 				var failure *auth.Failure
@@ -493,6 +537,17 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool
 	if receipt.State != "unknown" || receipt.ApplicationID == nil || receipt.Issuance == nil || receipt.Issuance.Amount != "68.33" {
 		t.Fatalf("missing original intent: %+v", receipt)
 	}
+	mu.Lock()
+	settingsAfterDispatch := settingsReads
+	mu.Unlock()
+	// Both administrators and the worker may preflight before any wins the wallet lock.
+	contenders := 1
+	if automatic {
+		contenders = 3
+	}
+	if n := settingsAfterDispatch - settingsBeforeDispatch; n < 1 || n > contenders {
+		t.Fatalf("%d settings checks for %d concurrent submissions", n, contenders)
+	}
 	if !automatic {
 		var appliedEstimate *string
 		for _, contribution := range receipt.Issuance.Contributions {
@@ -509,6 +564,13 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool
 	if err != nil {
 		t.Fatal(err)
 	}
+	across := in
+	across.PoolID = second.PoolID
+	if across.PoolID == in.PoolID {
+		across.PoolID = pool.PoolID
+	}
+	_, err = s.ApplyWeeklyWallet(ctx, token, across)
+	requireWeeklyIssuanceBlock(t, err, "PENDING_ADJUSTMENT")
 	_, err = s.ApplyWeeklyWallet(ctx, token, in)
 	requireWeeklyIssuanceBlock(t, err, "PENDING_ADJUSTMENT")
 	mu.Lock()
@@ -527,15 +589,6 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool
 		if err != nil || status.State != "enabled" {
 			t.Fatalf("automatic control: %+v %v", status, err)
 		}
-	}
-	// The worker orders its cursor using the database collation.
-	var poolOrder []string
-	if err := db.QueryRow(ctx, `SELECT array_agg(id ORDER BY id) FROM pools WHERE id IN ($1,$2)`, pool.PoolID, second.PoolID).Scan(&poolOrder); err != nil || len(poolOrder) != 2 {
-		t.Fatalf("order the wallet's candidate pools: %v %v", poolOrder, err)
-	}
-	after, err := s.processWeeklyWallet(ctx, member.ID+"/"+poolOrder[0])
-	if err != nil || after != member.ID+"/"+poolOrder[1] {
-		t.Fatalf("scheduler missed the second pool for this wallet: %q %v", after, err)
 	}
 	mu.Lock()
 	if usageReads != readsBeforeProposal {
@@ -568,9 +621,45 @@ func testWeeklyWalletGroupNativeSettlement(t *testing.T, automatic, partial bool
 	}
 	_, err = s.ApplyWeeklyWallet(ctx, token, zeroInput)
 	requireWeeklyIssuanceBlock(t, err, "ISSUANCE_PLAN_UNAVAILABLE")
+	// Both pools are covered by the same wallet pass, even when already settled.
+	mu.Lock()
+	if settingsReads > settingsAfterDispatch+1 {
+		mu.Unlock()
+		t.Fatal("the second member's preview repeated the settings check")
+	}
+	mu.Unlock()
+	visits := 0
+	for cursor := ""; ; {
+		mu.Lock()
+		before := settingsReads
+		mu.Unlock()
+		next, err := s.processWeeklyWallet(ctx, cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next == "" {
+			break
+		}
+		if next == member.ID {
+			visits++
+			mu.Lock()
+			extra := settingsReads - before
+			mu.Unlock()
+			if extra != 0 {
+				t.Fatal("settled member repeated a preflight")
+			}
+		}
+		if next == cursor || visits > 1 {
+			t.Fatalf("duplicate wallet candidate %q", next)
+		}
+		cursor = next
+	}
+	if visits != 1 {
+		t.Fatal("worker skipped the shared wallet")
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	if writes != 1 || math.Abs(balance-114.33) > 1e-10 || settingsReads < settingsBeforeDispatch+1 || settingsReads > settingsBeforeDispatch+2 {
+	if writes != 1 || math.Abs(balance-114.33) > 1e-10 {
 		t.Fatalf("native adjustments=%d balance=%v dispatch settings checks=%d", writes, balance, settingsReads-settingsBeforeDispatch)
 	}
 }

@@ -22,6 +22,7 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 	var mu sync.Mutex
 	var requests int
 	var ledgerShown bool
+	var searchCase string
 	ledgerID := 7
 	balance, ledgerValue, marker := json.Number("0"), json.Number("0"), ""
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -64,6 +65,28 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 			respond(w, map[string]any{"balance": balance})
 		case r.Method == http.MethodGet && r.URL.Path == user+"/balance-history":
 			rows := []map[string]any{}
+			if searchCase != "" {
+				page := 1
+				if r.URL.Query().Get("page") == "2" {
+					page = 2
+				}
+				if page == 1 {
+					for i := range 100 {
+						tag := "other"
+						if i == 99 && searchCase == "conflict" {
+							tag = marker
+						}
+						rows = append(rows, map[string]any{"id": 107 - i, "used_by": 21, "type": "admin_balance", "status": "used", "notes": tag, "value": ledgerValue})
+					}
+				} else {
+					if searchCase == "pagination" {
+						page = 1
+					}
+					rows = append(rows, map[string]any{"id": 7, "used_by": 21, "type": "admin_balance", "status": "used", "notes": marker, "value": ledgerValue})
+				}
+				respond(w, map[string]any{"items": rows, "total": 101, "page": page, "page_size": 100})
+				return
+			}
 			if ledgerShown {
 				rows = append(rows, map[string]any{"id": ledgerID, "used_by": 21, "type": "admin_balance", "status": "used", "notes": marker, "value": ledgerValue})
 			}
@@ -168,6 +191,18 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 			t.Fatal("machine key reached native reconciliation", mode, response.Code)
 		}
 	}
+	for _, test := range []string{"pagination", "conflict"} {
+		mu.Lock()
+		searchCase = test
+		mu.Unlock()
+		result, err := s.ReconcileWalletApplication(ctx, token, out.ID)
+		if err != nil || result.State != "unknown" || result.Details.NativeAdjustment.Search.Limit != test {
+			t.Fatal(test, result, err)
+		}
+	}
+	mu.Lock()
+	searchCase = "last"
+	mu.Unlock()
 	response := serveJSON(t, h, http.MethodPost, origin+reconcilePath, body, jsonTestOptions{
 		origin: origin, cookie: &http.Cookie{Name: "sub_pool_dev_session", Value: token},
 	})
@@ -176,6 +211,15 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 	if response.Code != http.StatusOK || err != nil || reconciled.State != "applied" || reconciled.Details.NativeAdjustment.LedgerID != "7" ||
 		reconciled.Details.NativeAdjustment.BalanceAfter == nil || *reconciled.Details.NativeAdjustment.BalanceAfter != "0.25" || reconciled.Details.EvaluatedBasisHash != basisHash {
 		t.Fatal("stock history and user read did not prove the exact request", reconciled, err)
+	}
+	mu.Lock()
+	searchCase = ""
+	mu.Unlock()
+	if scan := reconciled.Details.NativeAdjustment.Search; scan == nil || scan.Pages != 2 || scan.Records != 101 || scan.LastID != "7" {
+		t.Fatal(scan)
+	}
+	if again, err := s.ReconcileWalletApplication(ctx, token, out.ID); err != nil || again.State != "applied" || requests != 1 {
+		t.Fatal("replayed", err)
 	}
 	another.NativeDelta = "-0.26"
 	setTestWriteGrant(t, s, token, writeWallet, true)
@@ -272,5 +316,21 @@ func TestNativeWalletAdjustmentReconcilesWithoutRepeatingPost(t *testing.T) {
 	check := diagnostic.capability("wallet.write")
 	if check.Reason != "VERIFIED_WRITE" || check.Evidence == nil || check.Evidence.UpstreamID != "21" {
 		t.Fatal("diagnostics did not bind the native write to the verified user", check)
+	}
+	// A competing reader may take the next slot between preflight and final admission.
+	release, err := s.EnableUpstreamLimits(ctx, db, "wallet-test", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	exec(t, db, `INSERT INTO upstream_request_budgets(origin,max_in_flight,requests_per_second,retry_at)
+		VALUES($1,1,10,now()+interval '1 minute')`, server.URL)
+	grant, reason, err := s.writeGrant(ctx, tx, config, writeWallet, false)
+	if err != nil || reason != "" {
+		t.Fatal(err, reason)
+	}
+	sent, err := s.dispatchNativeWalletAdjustment(tryUpstreamOnce(ctx), tx, config, "bearer", "wallet-native-test", grant, &debited, func() (bool, error) { return true, nil })
+	if err != nil || sent || debited.Reason != "UPSTREAM_BUSY" || requests != 2 {
+		t.Fatal("unexpected admission denial", sent, debited.Reason, requests, err)
 	}
 }

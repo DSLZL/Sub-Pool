@@ -44,10 +44,43 @@ func validatePoolMemberJSON(accounts, participants json.RawMessage) error {
 	return nil
 }
 
+func validateManualMembers(raw json.RawMessage, required []string) error {
+	var rows []json.RawMessage
+	if json.Unmarshal(raw, &rows) != nil || len(rows) == 0 || len(rows) > allocation.MemberLimit {
+		return auth.ErrInput
+	}
+	for _, row := range rows {
+		fields, err := auth.ObjectFields(row, required, nil, false)
+		if err != nil {
+			return err
+		}
+		if splits := fields["splits"]; splits != nil {
+			if err := validateManualMembers(splits, []string{"id", "amount"}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (h *PoolsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var names, optional []string
 	var bodyLimit int64 = 65_536
 	switch r.URL.Path {
+	case "/api/v1/pools/manual-issuance/sources":
+		bodyLimit = 2 * 1024 * 1024
+		names = []string{"pools", "members"}
+	case "/api/v1/pools/manual-issuance/plan":
+		bodyLimit = 2 * 1024 * 1024
+		names = []string{"pools", "members", "mode", "source", "distribution", "split", "note"}
+		optional = []string{"amount"}
+	case "/api/v1/pools/manual-issuance/preview":
+		names = []string{"request_id", "retry"}
+	case "/api/v1/pools/manual-issuance/apply":
+		names = []string{"request_id", "basis"}
+		optional = []string{"reclaim_limit"}
+	case "/api/v1/pools/manual-issuance/get":
+		names = []string{"id"}
 	case "/api/v1/pools/create":
 		bodyLimit = 2 * 1024 * 1024
 		names = []string{"source_id", "connection_revision", "name", "enabled", "accounts", "participants"}
@@ -88,6 +121,30 @@ func (h *PoolsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
 		switch r.URL.Path {
+		case "/api/v1/pools/manual-issuance/plan", "/api/v1/pools/manual-issuance/sources":
+			if err := validateManualMembers(fields.Field("pools"), []string{"id", "revision", "accounts"}); err != nil {
+				return nil, err
+			}
+			if r.URL.Path == "/api/v1/pools/manual-issuance/sources" {
+				return auth.DecodeJSON(h.Service.manualIssuanceSources)(ctx, token, fields)
+			}
+			required := []string{"id"}
+			if string(fields.Field("distribution")) == `"individual"` {
+				required = append(required, "amount")
+			}
+			if string(fields.Field("split")) == `"custom"` {
+				required = append(required, "splits")
+			}
+			if err := validateManualMembers(fields.Field("members"), required); err != nil {
+				return nil, err
+			}
+			return auth.DecodeJSON(h.Service.PlanManualIssuance)(ctx, token, fields)
+		case "/api/v1/pools/manual-issuance/preview":
+			return auth.DecodeJSON(h.Service.PreviewManualIssuance)(ctx, token, fields)
+		case "/api/v1/pools/manual-issuance/apply":
+			return auth.DecodeJSON(h.Service.ApplyManualIssuance)(ctx, token, fields)
+		case "/api/v1/pools/manual-issuance/get":
+			return auth.DecodeJSON(h.Service.GetManualIssuance)(ctx, token, fields)
 		case "/api/v1/pools/weekly-wallet":
 			in, err := auth.Decode[idInput](fields)
 			if err != nil {

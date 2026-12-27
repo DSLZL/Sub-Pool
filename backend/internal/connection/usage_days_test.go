@@ -313,11 +313,16 @@ func TestUsageDaysRecheckChangedFactsAndScheduleOpenDay(t *testing.T) {
 	firstAt := closed.Add(time.Hour)
 	closedInitial := fakesub2api.New(fakesub2api.Options{At: firstAt, UsageRows: 202})
 	closedChanged := fakesub2api.New(fakesub2api.Options{At: firstAt.Add(time.Nanosecond), UsageRows: 202})
+	closedLate := fakesub2api.New(fakesub2api.Options{At: firstAt.Add(time.Nanosecond), UsageRows: 203})
 	openAt := maxTime(today, time.Now().UTC().Add(-time.Minute))
 	var changeDuringScan, appended, late atomic.Bool
 	var appendAt atomic.Pointer[time.Time]
 	var closedFirstPage, openCalls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/admin/users/22" {
+			respond(w, nativeUserRow(22))
+			return
+		}
 		if r.URL.Path == "/api/v1/admin/usage" {
 			switch r.URL.Query().Get("start_date") {
 			case today.Format(weeklyDate):
@@ -341,11 +346,15 @@ func TestUsageDaysRecheckChangedFactsAndScheduleOpenDay(t *testing.T) {
 					if id > 102 && id <= 105 {
 						at = *appendAt.Load()
 					}
-					items = append(items, fakesub2api.UsageRow(int64(id), at.Format(time.RFC3339Nano)))
+					items = append(items, fakesub2api.UsageRow(int64(1000+id), at.Format(time.RFC3339Nano)))
 				}
 				respond(w, map[string]any{"items": items, "total": total, "page": page, "page_size": size})
 				return
 			case closed.Format(weeklyDate):
+				if late.Load() {
+					closedLate.ServeHTTP(w, r)
+					return
+				}
 				q := r.URL.Query()
 				if changeDuringScan.Load() && (closedFirstPage.Load() > 1 ||
 					q.Get("sort_order") == "asc" && q.Get("page") == "1" && closedFirstPage.Add(1) > 1) {
@@ -359,6 +368,15 @@ func TestUsageDaysRecheckChangedFactsAndScheduleOpenDay(t *testing.T) {
 	defer upstream.Close()
 	c := save(t, s, token, upstream.URL)
 	a := adoptManaged(t, s, token, c, 1, "Recorded days")
+	previous := createParticipant(t, s, token, c, 21, "Previous owner")
+	edit := participantEdit(previous, c)
+	edit.UpstreamID = "22"
+	if _, err = s.SaveParticipant(ctx, token, edit); err != nil {
+		t.Fatal(err)
+	}
+	current := createParticipant(t, s, token, c, 21, "Current owner")
+	exec(t, pool, `UPDATE participant_bindings SET started_at=$1, ended_at=$2 WHERE id=$3`, closed, today, previous.Binding.ID)
+	exec(t, pool, `UPDATE participant_bindings SET started_at=$1 WHERE id=$2`, today, current.Binding.ID)
 	input := func(start, end time.Time) UsageCaptureInput {
 		return UsageCaptureInput{AccountReadInput: readInput(a, c), StartAt: start.Format(time.RFC3339), EndAt: end.Format(time.RFC3339)}
 	}
@@ -437,7 +455,14 @@ func TestUsageDaysRecheckChangedFactsAndScheduleOpenDay(t *testing.T) {
 	appendAt.Store(&stamp)
 	appended.Store(true)
 	process(false)
-	due(today)
+	immediate := openInput
+	immediate.Immediate = true
+	for range 2 {
+		if queued, err := s.QueueUsageDays(ctx, token, immediate); err != nil || len(queued.Days) != 1 ||
+			queued.Days[0].NextAttempt == nil || queued.Days[0].NextAttempt.After(time.Now()) {
+			t.Fatalf("immediate sync should reuse and wake the existing open day: %+v %v", queued, err)
+		}
+	}
 	calls := openCalls.Load()
 	process(true)
 	if day := status(openInput); day.State != "partial" || day.Records != "105" {
@@ -445,6 +470,16 @@ func TestUsageDaysRecheckChangedFactsAndScheduleOpenDay(t *testing.T) {
 	}
 	if calls = openCalls.Load() - calls; calls != 4 {
 		t.Fatalf("open day should share its tail and data request and recheck both boundaries: %d requests", calls)
+	}
+	policy.UsageIntervalSeconds = 60
+	if policy, err = s.UpdateMonitoringConfig(ctx, token, policy); err != nil {
+		t.Fatal(err)
+	}
+	due(today)
+	before := time.Now()
+	process(true)
+	if next := status(openInput).NextAttempt; next == nil || next.Before(before.Add(50*time.Second)) || next.After(time.Now().Add(50*time.Second)) {
+		t.Fatal("verified open day did not reserve time for page refresh", next)
 	}
 	var priorCapture string
 	if err = pool.QueryRow(ctx, `SELECT work_capture_id::text FROM usage_day_jobs WHERE account_id=$1 AND day=$2`, a.ID, today).Scan(&priorCapture); err != nil {
@@ -464,6 +499,53 @@ func TestUsageDaysRecheckChangedFactsAndScheduleOpenDay(t *testing.T) {
 	archived, err := s.GetUsageCapture(ctx, token, UsageQuery{ID: priorCapture, After: "0", Limit: 1, Grain: "day"})
 	if err != nil || len(archived.Records) != 1 || archived.Capture.ObservedCount != "105" {
 		t.Fatalf("late corrections replaced the previous capture: %+v %v", archived, err)
+	}
+	// An already scheduled current day must not mask a gap in the prior UTC day.
+	exec(t, pool, `UPDATE managed_accounts SET created_at=$1 WHERE id=$2`, closed, a.ID)
+	exec(t, pool, `UPDATE monitoring_config SET usage_enabled_at=$1`, closed)
+	due(closed)
+	process(true)
+	rescanned := status(closedInput)
+	if rescanned.State != "complete" || rescanned.Records != "203" || rescanned.CoveredThrough == nil || !rescanned.CoveredThrough.Equal(today) {
+		t.Fatalf("missed late closed-day charge: %+v", rescanned)
+	}
+	due(closed)
+	process(true)
+	if repeated := status(closedInput); repeated.Records != "203" || !repeated.CompletedAt.Equal(*rescanned.CompletedAt) {
+		t.Fatalf("unchanged probe republished or duplicated records: %+v", repeated)
+	}
+	query := RecordedUsageQuery{AccountIDs: []string{a.ID}, ParticipantBreakdown: "day",
+		AttributedUsageQuery: AttributedUsageQuery{After: "0", Limit: 100, Grain: "day", StartAt: closedInput.StartAt, EndAt: time.Now().UTC().Format(time.RFC3339Nano)}}
+	seen := map[string]bool{}
+	for {
+		result, err := s.GetRecordedUsage(ctx, token, query)
+		if err != nil || result.View == nil || result.ParticipantBreakdown == nil || result.View.Summary.RequestCount != "309" || result.View.Assigned.RequestCount != "309" {
+			t.Fatalf("late facts across bindings: %v, %d records read", err, len(seen))
+		}
+		counts := map[string]string{}
+		for _, part := range *result.ParticipantBreakdown {
+			counts[part.ParticipantID] = part.Summary.RequestCount
+		}
+		if len(counts) != 2 || counts[previous.ID] != "203" || counts[current.ID] != "106" {
+			t.Fatalf("unexpected totals after rebinding: %v", counts)
+		}
+		for _, row := range result.View.Records {
+			owner := previous
+			if !row.Fact.CreatedAt.Before(today) {
+				owner = current
+			}
+			if seen[row.Fact.ID] || usageValue(row.Attribution.ParticipantID) != owner.ID || usageValue(row.Attribution.BindingID) != owner.Binding.ID {
+				t.Fatalf("duplicate or reassigned log %s: %+v", row.Fact.ID, row.Attribution)
+			}
+			seen[row.Fact.ID] = true
+		}
+		if result.View.NextAfter == nil {
+			break
+		}
+		query.After, query.Basis = *result.View.NextAfter, result.Basis
+	}
+	if len(seen) != 309 {
+		t.Fatalf("missing recorded details: %d of 309", len(seen))
 	}
 	policy.UsageEnabled = false
 	if _, err = s.UpdateMonitoringConfig(ctx, token, policy); err != nil {

@@ -118,7 +118,7 @@ func TestBackgroundDefaultsThroughHTTPAndWorker(t *testing.T) {
 			conn, err := pool.Acquire(ctx)
 			if err == nil {
 				defer conn.Release()
-				err = s.scheduleCollections(ctx, conn)
+				err = s.scheduleCollections(ctx, conn, &quotaSchedule{})
 			}
 			schedulers <- err
 		}()
@@ -157,7 +157,7 @@ func TestBackgroundDefaultsThroughHTTPAndWorker(t *testing.T) {
 	})
 	usage := first.Tasks[backgroundUsage]
 	if first.Notice == nil || *first.Notice != monitoringNoticeEnabled ||
-		!first.Config.Enabled || !first.Config.UsageEnabled || first.Config.IntervalSeconds != 300 || first.Config.UsageIntervalSeconds != 300 ||
+		!first.Config.Enabled || !first.Config.UsageEnabled || first.Config.IntervalSeconds != 60 || first.Config.UsageIntervalSeconds != 60 ||
 		first.Config.Revision != "2" || usage.LastError.Code != "UPSTREAM_ERROR" || usage.NextRunAt == nil {
 		t.Fatalf("unexpected activation or usage failure: %+v %+v", first, usage)
 	}
@@ -228,7 +228,7 @@ func TestBackgroundDefaultsThroughHTTPAndWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Release()
-	if err = restarted.scheduleCollections(ctx, conn); err != nil {
+	if err = restarted.scheduleCollections(ctx, conn, &quotaSchedule{}); err != nil {
 		t.Fatal(err)
 	}
 	current, err := restarted.GetMonitoringBackground(ctx, token)
@@ -253,9 +253,14 @@ func TestExplicitMonitoringSaveCancelsPendingDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	policy.IntervalSeconds, policy.UsageIntervalSeconds = 720, 960
+	stale := policy
 	policy, err = s.UpdateMonitoringConfig(ctx, token, policy)
 	if err != nil {
 		t.Fatal(err)
+	}
+	stale.IntervalSeconds, stale.UsageIntervalSeconds = 60, 60
+	if _, err := s.UpdateMonitoringConfig(ctx, token, stale); err != auth.ErrConflict {
+		t.Fatalf("stale one-minute preview overwrote current settings: %v", err)
 	}
 	passiveManaged(t, s, token, c, 1)
 	conn, err := pool.Acquire(ctx)
@@ -263,7 +268,7 @@ func TestExplicitMonitoringSaveCancelsPendingDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Release()
-	if err = s.scheduleCollections(ctx, conn); err != nil {
+	if err = s.scheduleCollections(ctx, conn, &quotaSchedule{}); err != nil {
 		t.Fatal(err)
 	}
 	status, err := s.GetMonitoringBackground(ctx, token)

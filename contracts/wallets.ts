@@ -176,7 +176,30 @@ const history = z.strictObject({
       return revision.safeParse(row.id).success && row.participant_id === value.participant_id && (previous === undefined || BigInt(row.id) > BigInt(previous.id));
     }) && (value.next_after === null || rows.at(-1)?.id === value.next_after);
   });
+const source = {pool_id:objectID,account_id:objectID};
+const quota = z.string().regex(/^(0|[1-9]\d*)(\.\d+)?$/);
+const movementID = z.string().regex(/^[0-9a-f]{64}$/);
+const breakdown = z.strictObject({
+  participant_id:objectID,binding_id:revision,authority_revision:revision,
+  sources:z.array(z.strictObject({
+    ...source,pool_name:z.string(),name:z.string(),reason:z.string(),restricted:z.boolean(),
+    reset_at:timestamp.optional(),observed_at:timestamp.optional(),covered_at:timestamp.optional(),
+    expected:quota.optional(),issued:quota.optional(),used:quota.optional(),remaining:quota.optional(),gift:quota.optional(),
+    temporary:z.array(z.strictObject({issued:quota,used:quota,remaining:quota,end_at:timestamp.optional(),cutoff:timestamp.optional(),active:z.boolean()})),
+  }).refine(r=>(r.used===undefined)===(r.covered_at===undefined) && (r.remaining===undefined || !r.restricted && r.issued!==undefined && !!r.covered_at))),
+  changes:z.array(z.strictObject({
+    ...source,id:movementID,at:timestamp,amount:quota.optional(),
+    kind:z.enum(["advance","settlement","fixed","gift","extra","offset","reclaim","temporary_issue","temporary_recover","temporary_transfer","temporary_return","restricted"]),
+  }).refine(r=>(r.kind==="restricted")===(r.amount===undefined))).max(100),
+  total:z.int().nonnegative(),next_after:movementID.nullable(),
+}).refine(p=>{
+  const sources = new Set(p.sources.map(r=>r.pool_id+"/"+r.account_id));
+  return sources.size===p.sources.length && p.changes.every(r=>sources.has(r.pool_id+"/"+r.account_id)) &&
+    p.total>=p.changes.length && new Set(p.changes.map(r=>r.id)).size===p.changes.length && (!p.next_after || p.next_after===p.changes.at(-1)?.id);
+});
+export type WalletBreakdown = z.infer<typeof breakdown>;
 export const walletsOutputs = {
+  breakdown,
   list: z.strictObject({ participants: z.array(summary).max(100), next_after: objectID.nullable() })
     .refine(value => value.next_after === null || value.participants.at(-1)?.participant_id === value.next_after),
   get: view, history, refresh: walletRead,
@@ -188,6 +211,8 @@ const base = oc.errors({
   SECRET_STORAGE_UNAVAILABLE: { status: 503, data: authErrorData }, TOO_MANY_REQUESTS: { status: 429, data: authErrorData }, INTERNAL_SERVER_ERROR: { status: 500, data: authErrorData },
 });
 export const walletsContract = {
+  breakdown:base.route({method:"POST",path:"/api/v1/wallets/breakdown"})
+    .input(z.strictObject({participant_id:objectID,after:z.union([z.literal(""),movementID]),limit:z.int().min(1).max(100)})).output(breakdown),
   list: base.route({ method: "POST", path: "/api/v1/wallets/list" }).input(z.strictObject({ after: z.union([z.literal(""), objectID]), limit: z.number().int().min(1).max(100) })).output(walletsOutputs.list),
   get: base.route({ method: "POST", path: "/api/v1/wallets/get" }).input(z.strictObject({ participant_id: objectID })).output(view),
   history: base.route({ method: "POST", path: "/api/v1/wallets/history" })

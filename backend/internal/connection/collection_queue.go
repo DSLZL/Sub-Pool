@@ -59,6 +59,14 @@ func (s *Service) queueRun(ctx context.Context, tx pgx.Tx, reason string, actor 
 			state, why = "skipped", "IDENTITY_UNVERIFIED"
 		case a.SourceMode != "passive":
 			state, why = "skipped", "ACTIVE_QUERY_SIDE_EFFECT"
+		case reason == "scheduled":
+			next := s.nextCollection(now, policy, a, c, h)
+			if next == nil {
+				return CollectionRun{}, auth.ErrConflict
+			}
+			if next.After(now) {
+				state, why, retryAfter = "skipped", "COOLDOWN", next
+			}
 		default:
 			if h.Cooldown != nil && h.Cooldown.After(now) {
 				retryAfter = h.Cooldown

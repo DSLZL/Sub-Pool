@@ -105,6 +105,10 @@ func monitoringServer(t *testing.T) (*httptest.Server, *monitorUpstream) {
 			}
 		}
 		mode := f.mode.Load()
+		if mode == 7 {
+			http.Error(w, "offline", http.StatusServiceUnavailable)
+			return
+		}
 		if mode == 1 && id == 2 {
 			http.Error(w, "private reflected upstream error", http.StatusForbidden)
 			return
@@ -259,8 +263,11 @@ func TestMonitoringDurablePartialResultsAndCurrentAccountScope(t *testing.T) {
 		t.Fatal("hidden account exposed")
 	}
 	overview, err := s.GetOverview(ctx, memberToken, "")
-	if err != nil || len(overview.Accounts) != 1 || overview.Accounts[0].Account.ID != a.ID {
+	if err != nil || overview.PricingReview != nil || overview.WalletReview != nil || len(overview.Accounts) != 1 || overview.Accounts[0].Account.ID != a.ID {
 		t.Fatal("overview history escaped the account grant", overview.Accounts, err)
+	}
+	if _, err = s.Operations(ctx, memberToken, operationsQuery{State: "open", Limit: 5}); !errors.Is(err, auth.ErrForbidden) {
+		t.Fatal("member read admin operations", err)
 	}
 	summary := overview.Accounts[0].Observation
 	if summary.LatestAttempt == nil || view.LatestAttempt == nil || summary.LatestAttempt.ID != view.LatestAttempt.ID ||
@@ -419,7 +426,7 @@ func TestMonitoringCooldownFailureRetentionAndRawSourceFreshness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.scheduleCollections(ctx, conn); err != nil {
+	if err = s.scheduleCollections(ctx, conn, &quotaSchedule{}); err != nil {
 		t.Fatal(err)
 	}
 	conn.Release()
@@ -530,6 +537,13 @@ func TestMonitoringQuarantinesChangedResourcesWithoutRebindingHistory(t *testing
 	managed, _ := s.GetManaged(ctx, token, a.ID)
 	if managed.Account.IdentityState != "conflict" {
 		t.Fatal("resource conflict not durable")
+	}
+	before := f.calls.Load()
+	if _, err := s.processOperations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if row := requireOperation(t, s, token, "open", "identity_changed"); row.Action != "account" || row.Account != a.ID || f.calls.Load() != before {
+		t.Fatal("identity conflict must pause", row)
 	}
 }
 
@@ -737,7 +751,7 @@ func TestMonitoringEnabledWorkerSchedulesWithoutBrowserAndPausePreservesFacts(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = s.scheduleCollections(ctx, conn)
+	err = s.scheduleCollections(ctx, conn, &quotaSchedule{})
 	conn.Release()
 	if err != nil {
 		t.Fatal(err)

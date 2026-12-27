@@ -105,6 +105,8 @@ export function walletOperation(row: WalletApplication) {
       : row.state === "unknown" ? "查原流水，勿重试。"
       : row.state === "pending" ? "请求已保存。"
       : row.reason === "NATIVE_WALLET_WRITE_UNAVAILABLE" ? "权限或读数待核对，未发送。"
+    : row.reason === "UPSTREAM_BUSY" || row.reason === "RATE_LIMITED" ? "上游限流，未发送。请稍后重新预览。"
+    : row.reason === "UPSTREAM_BUDGET_UNAVAILABLE" || row.reason === "UPSTREAM_BUDGET_CONFIGURATION" ? "限流配置待核对，未发送。"
       : row.reason === "SOURCE_WRITE_GRANT_REQUIRED" ? "未授权，未发送。"
       : row.reason === "UPSTREAM_WRITES_DISABLED" ? "紧急禁写，未发送。"
       : row.reason === "NATIVE_WALLET_PRECONDITION_CHANGED" ? "钱包已变，未发送。"

@@ -213,6 +213,10 @@ func (s *Service) nativeWalletFinancialBasis(ctx context.Context, tx pgx.Tx, env
 		body, _ := json.Marshal(origins)
 		out.ConfirmedID = fmt.Sprintf("%x", sha256.Sum256(body))
 	}
+	book, err = rollingBook(ctx, tx, env, book, &proposal, now)
+	if err != nil {
+		return out, err
+	}
 	if len(proposal.Contributions) != 0 && len(book.apply(&proposal)) == 0 {
 		out.Advice = proposal.Amount
 	}

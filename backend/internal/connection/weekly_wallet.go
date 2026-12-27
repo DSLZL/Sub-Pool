@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"math/big"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -24,10 +23,14 @@ type weeklyWalletPlan struct {
 }
 
 type weeklyWalletManual struct {
+	forced              *manualWork
+	selected            map[weeklyWalletAccountKey]bool
 	token, basis        string
 	cutoff              *time.Time
 	preview             bool
 	reclaimConfirmation string
+	reclaimExpires      time.Time
+	recoveries          []weeklyIssuanceOffset
 	previewPool         string
 	previewShares       map[weeklyWalletShareKey]weeklyWalletShare
 }
@@ -52,7 +55,7 @@ func previousWeeklyWallet(ctx context.Context, tx pgx.Tx, p weeklyWalletPool, me
 
 const weeklyWalletWorkerPools = `p.enabled AND (p.weekly_wallet->>'enabled'='true' OR p.weekly_wallet->>'auto_allocate'='true' OR p.weekly_wallet->>'calibrate_balance'='true')`
 
-// Round robin keeps a blocked wallet from delaying the other members.
+// Each candidate covers all of the member's currently authorized pools.
 func (s *Service) processWeeklyWallet(ctx context.Context, after string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -61,28 +64,33 @@ func (s *Service) processWeeklyWallet(ctx context.Context, after string) (string
 		return after, err
 	}
 	defer release()
-	var pool, member string
-	afterMember, afterPool, _ := strings.Cut(after, "/")
-	err = s.pool.QueryRow(ctx, `SELECT p.id,m.participant_id FROM pools p
+	var member string
+	err = s.pool.QueryRow(ctx, `SELECT DISTINCT m.participant_id FROM pools p
 	 JOIN pool_contracts c ON c.pool_id=p.id AND c.revision=p.revision
 	 JOIN pool_contract_participants m ON m.contract_id=c.id
 	 JOIN participants x ON x.id=m.participant_id AND x.enabled AND x.deleted_at IS NULL
-	 WHERE `+weeklyWalletWorkerPools+`
-	 ORDER BY ((m.participant_id,p.id)<=($1,$2)),m.participant_id,p.id LIMIT 1`, afterMember, afterPool).Scan(&pool, &member)
+ JOIN participant_bindings b ON b.id=m.binding_id AND b.ended_at IS NULL AND b.source_id=c.source_id
+ JOIN connection_config cfg ON cfg.singleton AND cfg.source_id=c.source_id
+ WHERE `+weeklyWalletWorkerPools+` AND c.enabled AND m.participant_id>$1
+ AND EXISTS(SELECT 1 FROM monitoring_config WHERE singleton AND enabled)
+ ORDER BY m.participant_id LIMIT 1`, after).Scan(&member)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
 	if err != nil {
 		return after, err
 	}
-	_, err = s.applyWeeklyIssuance(ctx, pool, member, nil)
-	return member + "/" + pool, err
+	_, err = s.applyWeeklyIssuance(ctx, "", member, nil)
+	return member, err
 }
 
 func makeWeeklyIssuanceIntent(ctx context.Context, tx pgx.Tx, actor string, c storedConfig, member Participant, entry weeklyWalletEntry) (WalletApplication, error) {
 	key, err := identifier.New()
 	if err != nil {
 		return WalletApplication{}, err
+	}
+	if m := entry.issuanceRecord.Manual; m != nil {
+		key = m.RequestID
 	}
 	input := WalletApplicationInput{
 		WalletExpected: WalletExpected{ParticipantID: member.ID, ParticipantRevision: member.Revision,

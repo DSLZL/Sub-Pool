@@ -99,7 +99,7 @@ func backgroundWalletStatus(ctx context.Context, tx pgx.Tx, policy MonitoringCon
 	}
 	var next *time.Time
 	err := tx.QueryRow(ctx, `SELECT min(COALESCE(w.due_at,$4)) `+scheduledWalletDue,
-		c.SourceID, c.Revision, policy.IntervalSeconds, now).Scan(&next)
+		c.SourceID, c.Revision, policy.IntervalSeconds, now, automaticMinuteInterval.Seconds()).Scan(&next)
 	return backgroundTaskState(true, false, next), err
 }
 

@@ -96,6 +96,28 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 		}
 		return entry, err
 	}
+	if manual != nil && manual.forced != nil {
+		env.settlementCutoffs = weeklyIssuanceRecord{SettlementUsage: manual.forced.proof.Usage}.cutoffs()
+	} else if manual != nil {
+		// Recheck the server's preview cutoff, never one supplied by the client.
+		var saved weeklyWalletRecommendationSnapshot
+		err = tx.QueryRow(ctx, `SELECT snapshot FROM weekly_wallet_recommendations
+ WHERE binding_id=$1 AND participant_revision=$2 AND connection_revision=$3 AND policy_revision=$4
+ ORDER BY generated_at DESC LIMIT 1`, env.member.Binding.ID, env.member.Revision, env.config.Revision, env.policy.Revision).Scan(&saved)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return entry, weeklyIssuanceBlock("BASIS_CHANGED")
+		}
+		if err != nil {
+			return entry, err
+		}
+		if saved.Basis.SettlementVersion != weeklySettlementVersion {
+			return entry, weeklyIssuanceBlock("BASIS_CHANGED")
+		}
+		if proposal := saved.Result.Proposal; proposal != nil && proposal.Issuance != nil && proposal.Issuance.Reclaim != nil {
+			manual.recoveries = proposal.Issuance.Reclaim.Recoveries
+		}
+		env.settlementCutoffs = saved.Basis.cutoffs()
+	}
 	candidate, err := s.weeklyIssuanceCandidate(ctx, tx, env, pool, manual)
 	entry = candidate.entry
 	if err != nil {
@@ -125,6 +147,10 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 	}
 	c := env.config
 	statusConfig, started = c, time.Now().UTC()
+	var expected *NativeUser
+	if manual != nil && manual.forced != nil {
+		expected = env.member.Binding.Identity
+	}
 	var basis string
 	if manual != nil {
 		basis = manual.basis
@@ -151,19 +177,22 @@ func (s *Service) applyWeeklyIssuance(ctx context.Context, pool, participant str
 	network := allowUpstreamWait(ctx)
 	var kind, secret string
 	var creditBlocker weeklyIssuanceBlock
-	if entry.Issuance.Amount != "0" || entry.calibration != nil {
+	if entry.Issuance.Amount != "0" || entry.calibration != nil || manual != nil && manual.forced != nil {
 		kind, secret, err = s.decrypt(c)
 		if err != nil {
 			return entry, err
 		}
 		readBalance := func() weeklyIssuanceBlock {
 			attemptedAt := s.monitoringNow().Truncate(time.Microsecond)
-			before, frozen, verified := s.nativeWalletFields(network, c, kind, secret, env.member.Binding.UpstreamUserID)
+			before, frozen, verified := s.boundWalletFields(network, c, kind, secret, env.member.Binding.UpstreamUserID, expected)
 			if !verified {
 				if ctx.Err() == nil {
 					s.recordWeeklyWalletReadFailure(ctx, env, attemptedAt)
 				}
 				return "WALLET_FIELDS_UNVERIFIED"
+			}
+			if manual != nil && manual.forced != nil && !manual.forced.matchesBalance(before, frozen) {
+				return "BASIS_CHANGED"
 			}
 			entry.Issuance.Balance, entry.Issuance.Frozen = before, frozen
 			return ""
@@ -256,10 +285,7 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 		}
 		return nil, err
 	}
-	cutoffs := make(map[weeklyWalletAccountKey]time.Time, len(entry.issuanceRecord.SettlementUsage))
-	for _, usage := range entry.issuanceRecord.SettlementUsage {
-		cutoffs[usage.weeklyWalletAccountKey] = usage.Cutoff
-	}
+	cutoffs := entry.issuanceRecord.cutoffs()
 	env.settlementCutoffs = cutoffs
 	candidate, err := s.weeklyIssuanceCandidate(ctx, tx, env, pool, manual)
 	if err != nil {
@@ -269,14 +295,7 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 	if blocker := s.weeklyIssuanceCandidateBlocker(current, entry.basis); blocker != "" {
 		return nil, blocker
 	}
-	if current.Issuance.Amount != "0" || current.calibration != nil {
-		cap, err := s.weeklyReclaimCap(ctx, tx, env.member, manual)
-		if err != nil {
-			return nil, err
-		}
-		if current.State == "reclaim_ready" && cap != nil && cap.Sign() == 0 {
-			return nil, weeklyIssuanceBlock("ISSUANCE_PLAN_UNAVAILABLE")
-		}
+	if current.Issuance.Amount != "0" || current.calibration != nil || manual != nil && manual.forced != nil {
 		current.Issuance.Balance, current.Issuance.Frozen = entry.Issuance.Balance, entry.Issuance.Frozen
 		if current.calibration != nil {
 			proof, err := current.calibration.readProtection(ctx, tx, env, protection.Cutoff)
@@ -286,16 +305,26 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 			if err = s.verifyWeeklyReclaimLedger(ctx, tx, env.config, kind, secret, env.member, proof); err != nil {
 				return nil, err
 			}
+			cap, err := s.weeklyReclaimCap(ctx, tx, env.member, manual, current.Issuance, proof)
+			if err != nil {
+				return nil, err
+			}
 			if !current.Issuance.applyReclaim(current.calibration, proof, cap) {
 				if current.Issuance.Balance == nil || current.Issuance.Frozen == nil {
 					return nil, weeklyIssuanceBlock("WALLET_FIELDS_UNVERIFIED")
 				}
 				return nil, weeklyIssuanceBlock("ISSUANCE_PLAN_UNAVAILABLE")
 			}
+			if manual != nil && !sameWeeklyRecoveries(proof.Recoveries, manual.recoveries) {
+				return nil, weeklyIssuanceBlock("BASIS_CHANGED")
+			}
 			if current.State == "reclaim_ready" && current.Issuance.Reclaim.Amount == "0" {
 				return nil, weeklyIssuanceBlock("ISSUANCE_PLAN_UNAVAILABLE")
 			}
 		}
+	}
+	if manual != nil && manual.forced != nil && current.Issuance.nativeDelta() != manual.forced.row.Issuance.nativeDelta() {
+		return nil, weeklyIssuanceBlock("BASIS_CHANGED")
 	}
 	if creditBlocker != "" && weeklyWalletAmount(current.Issuance.nativeDelta()).Sign() > 0 {
 		return nil, creditBlocker
@@ -313,6 +342,16 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 	}
 	if err = saveWeeklyIssuance(ctx, tx, env.member, entry); err != nil {
 		return nil, err
+	}
+	if manual != nil && manual.forced != nil {
+		tag, err := tx.Exec(ctx, `UPDATE manual_issuance_items SET issuance_id=$1 WHERE request_id=$2 AND actor_id=$3 AND issuance_id IS NULL
+		 AND snapshot->>'state'='ready' AND snapshot->>'basis'=$4`, entry.ID, manual.forced.row.RequestID, actor, entry.basis)
+		if err != nil {
+			return nil, err
+		}
+		if tag.RowsAffected() != 1 {
+			return nil, auth.ErrConflict
+		}
 	}
 	task, outcome := "weekly_wallet", "succeeded"
 	if intent != nil {
@@ -373,7 +412,31 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 			authorityErr = err
 		}
 		if err == nil && candidate.entry.basis == entry.basis {
-			sent, err := s.dispatchNativeWalletAdjustment(tryUpstreamOnce(ctx), dispatch, env.config, kind, secret, grant, intent, func() (bool, error) {
+			sendCtx := ctx
+			var expected *NativeUser
+			if manual == nil {
+				// Preflight cannot reserve a slot across the intent commit. Queue one POST, bounded by its evidence.
+				until := time.Now().Add(s.upstream.readTimeout)
+				for _, part := range entry.Issuance.Contributions {
+					until = minTimeLimit(until, part.End)
+				}
+				if entry.Issuance.Reclaim != nil {
+					for _, cycle := range entry.Issuance.Reclaim.Cycles {
+						until = minTimeLimit(until, cycle.End)
+					}
+				}
+				for _, usage := range entry.issuanceRecord.SettlementUsage {
+					remaining := usage.Cutoff.Add(time.Duration(env.policy.StaleAfterSeconds) * time.Second).Sub(s.monitoringNow())
+					until = minTimeLimit(until, time.Now().Add(remaining))
+				}
+				var cancel context.CancelFunc
+				sendCtx, cancel = context.WithDeadline(allowUpstreamWait(ctx), until)
+				defer cancel()
+			} else if manual.forced != nil {
+				expected = env.member.Binding.Identity
+				sendCtx = allowUpstreamWait(ctx)
+			}
+			sent, err := s.dispatchNativeWalletAdjustment(sendCtx, dispatch, env.config, kind, secret, grant, intent, func() (bool, error) {
 				if manual != nil {
 					if _, err := s.auth.AuthorizeAdminSession(ctx, dispatch, manual.token); err != nil {
 						if auth.BackgroundAuthorityLost(err) {
@@ -383,13 +446,23 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 						return false, err
 					}
 				}
+				if manual != nil && manual.forced != nil && (entry.Issuance.Reclaim == nil || entry.Issuance.Reclaim.Amount == "0") {
+					balance, frozen, ok := s.boundWalletFields(allowUpstreamWait(ctx), env.config, kind, secret, env.member.Binding.UpstreamUserID, expected)
+					if !ok || !manual.forced.matchesBalance(balance, frozen) {
+						return false, nil
+					}
+					if err := s.upstream.waitToWrite(ctx, env.config.BaseURL); err != nil {
+						intent.Reason = "UPSTREAM_BUSY"
+						return false, nil
+					}
+				}
 				if entry.Issuance.Reclaim != nil {
 					if entry.Issuance.Reclaim.Amount != "0" {
 						check := candidate.entry
 						if check.calibration == nil {
 							return false, nil
 						}
-						balance, frozen, verified := s.nativeWalletFields(allowUpstreamWait(ctx), env.config, kind, secret, env.member.Binding.UpstreamUserID)
+						balance, frozen, verified := s.boundWalletFields(allowUpstreamWait(ctx), env.config, kind, secret, env.member.Binding.UpstreamUserID, expected)
 						if !verified {
 							return false, nil
 						}
@@ -403,6 +476,8 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 						check.Issuance.Balance, check.Issuance.Frozen = balance, frozen
 						cap := weeklyWalletAmount(entry.Issuance.Reclaim.Amount)
 						if !check.Issuance.applyReclaim(check.calibration, proof, cap) || check.Issuance.nativeDelta() != entry.Issuance.nativeDelta() ||
+							proof.Protected != entry.Issuance.Reclaim.Protected || proof.BalanceBefore != entry.Issuance.Reclaim.BalanceBefore ||
+							*frozen != *entry.Issuance.Frozen ||
 							!sameWeeklyRecoveries(check.Issuance.Reclaim.Recoveries, entry.Issuance.Reclaim.Recoveries) {
 							return false, nil
 						}
@@ -417,6 +492,9 @@ func (s *Service) persistWeeklyIssuance(ctx context.Context, pool, participant s
 					}
 				}
 				now := time.Now()
+				if manual != nil && !manual.reclaimExpires.IsZero() && !s.monitoringNow().Before(manual.reclaimExpires) {
+					return false, nil
+				}
 				for _, usage := range entry.issuanceRecord.SettlementUsage {
 					if s.monitoringNow().After(usage.Cutoff.Add(time.Duration(env.policy.StaleAfterSeconds) * time.Second)) {
 						return false, nil
@@ -556,9 +634,10 @@ func (s *Service) observeWeeklyIssuance(ctx context.Context, c storedConfig, out
 		current.Details.UpstreamUserID != out.Details.UpstreamUserID {
 		return WalletApplication{}, auth.ErrConflict
 	}
-	if weeklyReceiptUnresolved(current) &&
-		(before == nil && current.UpdatedAt == nil || before != nil && current.UpdatedAt != nil && before.Equal(*current.UpdatedAt)) &&
-		(out.State == "applied" || current.State == "pending") {
+	// An intervening inconclusive lookup cannot invalidate proof for the same unresolved request.
+	unchanged := before == nil && current.UpdatedAt == nil || before != nil && current.UpdatedAt != nil && before.Equal(*current.UpdatedAt)
+	if weeklyReceiptUnresolved(current) && (out.State == "applied" || unchanged &&
+		(current.State == "pending" || token != "" || current.Details.NativeAdjustment.Search == nil && out.Details.NativeAdjustment.Search != nil)) {
 		out.Details.Reasons = []string{out.Reason}
 		if err = saveWalletApplicationResult(ctx, tx, &out, actor, task); err != nil {
 			return WalletApplication{}, err

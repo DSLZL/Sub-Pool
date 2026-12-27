@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ORPCError } from "@orpc/client";
-import { accountObservation, collectionJob, collectionRun, monitoringConfig, monitoringOutputs, quotaSnapshot } from "./monitoring";
+import { accountObservation, collectionJob, collectionRun, defaultCollectionSeconds, monitoringConfig, monitoringOutputs, quotaSnapshot } from "./monitoring";
 import { createMonitoringClient } from "./client";
 
 const id = "a".repeat(21) + "A";
@@ -78,6 +78,8 @@ test("background status validates the exact five tasks, UTC plans and public err
   };
   const client = createMonitoringClient("https://example.test", async () => Response.json(output));
   assert.deepEqual(await client.background({}), output);
+  assert.equal(defaultCollectionSeconds, 60);
+  assert.ok(monitoringConfig.safeParse({ ...output.config, interval_seconds: defaultCollectionSeconds, usage_interval_seconds: defaultCollectionSeconds }).success);
   const withUsage = (task: typeof usage) => ({ ...output, tasks: { ...output.tasks, usage: task } });
   assert.equal(monitoringOutputs.background.safeParse(withUsage({ ...usage, state: "unknown" })).success, false);
   assert.equal(monitoringOutputs.background.safeParse(withUsage({ ...usage, next_run_at: "2026-11-06T09:00:00+08:00" })).success, false);

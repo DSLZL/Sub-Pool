@@ -20,7 +20,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		names = []string{}
 	case "/api/v1/notifications/config/update":
 		names = []string{"revision", "enabled", "financial_enabled", "channel", "from", "recipient", "smtp", "preferences", "dedupe_seconds", "credential_action", "credential"}
-		optional = []string{"activate_native_source_id"}
+		optional = []string{"activate_native_source_id", "alerts", "activate_alerts_source_id"}
 	case "/api/v1/notifications/test":
 		names = []string{"request_id", "revision"}
 	case "/api/v1/notifications/get":

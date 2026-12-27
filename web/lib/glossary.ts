@@ -34,7 +34,7 @@ export const uiCopy = {
   result: "结果",
   signIn: "请登录。",
   status: "状态",
-  temporaryHistory: "临时放宽历史",
+  temporaryHistory: "临时放宽",
   usage: "用量与费用",
   users: "用户与权限",
   weeklyRecommendation: "周额度建议",

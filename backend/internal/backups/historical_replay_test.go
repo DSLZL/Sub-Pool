@@ -397,6 +397,11 @@ func TestRestoreV2ArchiveWithRetiredAuditFacts(t *testing.T) {
 	if basis(currentSnapshot(t, f)) != targetBasis {
 		t.Fatal("failed archival replay changed live rows or sequence heads")
 	}
+	blocked, err := f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(raw))
+	if err != nil || blocked.State != "blocked" || !slices.Contains(blocked.Blockers, "WEEKLY_WALLET_HISTORY_CHANGED") {
+		t.Fatal("V2 restore would drop native allowances", blocked.Blockers, err)
+	}
+	exec(t, f.pool, `DELETE FROM wallet_corrections; DELETE FROM wallet_debts; DELETE FROM allowance_operations; DELETE FROM allowance_rounds`)
 	plan := preflight(t, f, raw)
 	if plan.Source.Format != streamV2Format || len(plan.Source.Tables) != len(historicalBusinessTables) {
 		t.Fatal("restore lost source archive metadata", plan.Source.Format, len(plan.Source.Tables))

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createTemporaryClient } from "./client";
-import { temporaryRound, temporarySettlement } from "./temporary";
+import { allowanceInput, temporaryRound, temporarySettlement } from "./temporary";
 
 test("temporary client reads only the administrator history boundary", async () => {
   let calls = 0;
@@ -20,6 +20,24 @@ test("temporary client reads only the administrator history boundary", async () 
 
 const id = (value: number) => { const bytes = Buffer.alloc(16); bytes[15] = value; return bytes.toString("base64url"); };
 const a=id(0), p=id(1), q=id(2), roundID=id(3), source=id(4);
+test("native allowances require explicit terms, unique members and a distinct donor", () => {
+  const input = { pool:{id:a,revision:"1"},mode:"both",until:"2027-01-01T00:00:00Z",source:"transfer",
+    donor:q,strategy:"share",cross_period:false,members:[{id:p,amount:"10.01"}] };
+  assert.ok(allowanceInput.safeParse(input).success);
+  assert.ok(allowanceInput.safeParse({...input,source:"overdraft",donor:""}).success);
+  for (const invalid of [{until:null},{donor:p},{mode:"amount"},{source:"overdraft"},
+    {members:[...input.members,...input.members]},{strategy:"manual"},{members:[{id:p,amount:"0.001"}]}]) {
+    assert.equal(allowanceInput.safeParse({...input,...invalid}).success,false);
+  }
+});
+test("a transfer cannot be posted without separate confirmation", async () => {
+  let calls = 0;
+  const client = createTemporaryClient("https://example.test", async () => { calls++; return Response.json({}); });
+  const input = allowanceInput.parse({pool:{id:a,revision:"1"},mode:"amount",until:null,source:"transfer",
+    donor:q,strategy:"arrival",cross_period:false,members:[{id:p,amount:"5"}]});
+  await assert.rejects(client.createAllowance({id:roundID,basis:"a".repeat(64),input,accept:true,risk:false,transfer:false}));
+  assert.equal(calls,0);
+});
 const period={kind:"short",start_at:"2026-01-01T00:00:00Z",end_at:"2026-01-01T00:06:00Z",duration_seconds:"360",basis:"native_reset_and_duration"};
 const simulation={protocol:"sub-pool-simulator-v1",environment:"simulated",epoch:id(5)};
 const amount=(numerator:string,denominator="1")=>({numerator,denominator});

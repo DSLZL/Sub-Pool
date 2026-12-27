@@ -62,13 +62,29 @@ var historicalBusinessTables = []string{
 	weeklyWalletCycleResolutionTable,
 }
 var retiredAuditTables = []string{"account_events", "pool_events", "pricing_events", "system_events", "usage_events", "wallet_automation"}
-var businessTables = slices.DeleteFunc(slices.Clone(historicalBusinessTables), func(name string) bool {
+var beforeManualIssuance = slices.DeleteFunc(slices.Clone(historicalBusinessTables), func(name string) bool {
 	return slices.Contains(retiredAuditTables, name)
 })
+var beforeAllowances = append(slices.Clone(beforeManualIssuance), "manual_issuance_items")
+var beforeReconciliation = append(slices.Clone(beforeAllowances), "allowance_reserves", "allowance_rounds", "allowance_operations")
+var beforeOperations = append(slices.Clone(beforeReconciliation), "wallet_debts", "wallet_corrections")
+var businessTables = append(slices.Clone(beforeOperations), "operation_incidents")
 
 func businessCatalog(shape schema) []string {
 	if shape.Migrations[retireAuditMigration] == "" {
 		return historicalBusinessTables
+	}
+	if shape.Migrations["migrations/052_manual_issuance.sql"] == "" {
+		return beforeManualIssuance
+	}
+	if shape.Migrations["migrations/053_allowances.sql"] == "" {
+		return beforeAllowances
+	}
+	if shape.Migrations["migrations/054_wallet_reconciliation.sql"] == "" {
+		return beforeReconciliation
+	}
+	if shape.Migrations["migrations/055_operation_incidents.sql"] == "" {
+		return beforeOperations
 	}
 	return businessTables
 }

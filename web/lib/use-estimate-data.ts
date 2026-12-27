@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { createEstimatesClient } from "@sub-pool/contracts/client";
-import { useApp } from "./store";
+import { useApp, useVisibleRead } from "./store";
 import type { useScope } from "./scope";
 import { useBoundRead } from "./use-bound-read";
 import { connectionFailure } from "./connection-data";
@@ -23,7 +23,7 @@ async function archivedRecord(key: { account: string; id: string }, signal: Abor
 }
 
 export function useEstimateData(scope: ReturnType<typeof useScope>, history: boolean) {
-  const { focusRevision, auth, isAdmin, refreshSession } = useApp();
+  const { auth, isAdmin, refreshSession } = useApp();
   const allowed = auth.status === "authenticated" && (isAdmin || !!auth.access?.features.includes("estimates"));
   const catalogAllowed = isAdmin || !!auth.access?.features.includes("accounts");
   const accounts = useMemo(() => catalogAllowed ? scope.accounts : (auth.access?.account_ids ?? []).map(id => ({ id, name: id })), [catalogAllowed, scope.accounts, auth.access]);
@@ -43,6 +43,7 @@ export function useEstimateData(scope: ReturnType<typeof useScope>, history: boo
   const detailKey = detailState?.key === historyKey ? detailState : null;
   const detail = useBoundRead(detailKey, archivedRecord);
   const [native, setNative] = useState<{ key: typeof nativeKey; entries: EstimateEntry[]; error: string | null } | null>(null);
+  const live = useVisibleRead(nativeKey && native?.key === nativeKey && native);
   useEffect(() => {
     if (!nativeKey) return;
     const abort = new AbortController();
@@ -55,8 +56,8 @@ export function useEstimateData(scope: ReturnType<typeof useScope>, history: boo
         const entries = await readEstimateSummaries(accounts, client(), abort.signal);
         if (abort.signal.aborted) return;
         setNative({ key: nativeKey, entries, error: null });
-        if (entries.some(entry => entry.current.native_weekly?.state === "collecting")) {
-          timer = window.setTimeout(() => { void read(accounts); }, 1500);
+        if (document.visibilityState === "visible" && entries.some(entry => entry.current.native_weekly?.state === "collecting")) {
+          timer = window.setTimeout(() => { if (document.visibilityState === "visible") void read(accounts); }, 1500);
         }
       } catch (error) {
         if (abort.signal.aborted) return;
@@ -68,7 +69,7 @@ export function useEstimateData(scope: ReturnType<typeof useScope>, history: boo
     }
     void read(nativeKey.selected);
     return () => { abort.abort(); window.clearTimeout(timer); };
-  }, [focusRevision, nativeKey, refreshSession]);
+  }, [nativeKey, refreshSession, live]);
 
   function change(next: Filters) {
     setDetail(null);

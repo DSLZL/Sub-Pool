@@ -183,6 +183,38 @@ export async function startServices() {
         const match = await fixture.wait("Sub2API fixture did not acknowledge " + event.kind, () => fixture.output().match(ack) ?? undefined);
         if (match[1]) throw new Error("Sub2API fixture rejected " + event.kind + ": " + match[1]);
       },
+      // Reopen a saved trace for each destination against the actual wallet, account and round.
+      async seedOperationHistory() {
+        await sql(`SET TIME ZONE 'UTC'; WITH facts AS (
+          SELECT a.id AS round_id,a.source_id,a.pool_id,a.snapshot#>>'{lines,0,account_id}' AS account_id,
+            a.snapshot#>>'{lines,0,participant_id}' AS participant_id,o.application_id::text AS application_id,
+            date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS day
+          FROM allowance_rounds a JOIN allowance_operations o ON o.round_id=a.id AND o.kind='recover'
+          ORDER BY o.application_id DESC LIMIT 1
+        ), sample(kind,action,reason) AS (VALUES ('missed','weekly','settlement'),('stale','sync','stale'),
+          ('usage','usage','missing_day'),('wallet','receipt','unconfirmed'),('temporary','round','recovery_delayed'),
+          ('cycle','cycle','cycle_conflict'),('expired','calibrate','expired_credit'),('background','jobs','backlog'))
+        INSERT INTO operation_incidents(id,source_id,fingerprint,started_at,closed_at,snapshot)
+          SELECT kind,f.source_id,kind,now(),now(),jsonb_build_object(
+            'id',kind,'section',kind,'kind',kind,'name',CASE WHEN kind='background' THEN 'usage' ELSE p.name END,
+            'source_id',f.source_id,'account_id',account_id,'participant_id',participant_id,'pool_id',pool_id,
+            'round_id',round_id,'application_id',application_id,'first_at',now(),'last_at',now(),'start_at',day,'end_at',day+interval '1 day',
+            'state','resolved','reason',reason,'action',action,'result','recovered',
+            'steps',jsonb_build_array(jsonb_build_object('at',now(),'result','recovered')))
+          FROM facts f JOIN participants p ON p.id=f.participant_id CROSS JOIN sample`, testDB.href);
+      },
+      async seedReconciliation(kind: "excess" | "unsplit") {
+        if (kind === "excess") {
+          await sql(`UPDATE weekly_wallet_issuances SET snapshot=jsonb_set(snapshot,'{contributions,0,gross}','"12"')
+            WHERE id=(SELECT min(w.id) FROM weekly_wallet_issuances w JOIN wallet_application_results x ON x.application_id=w.application_id
+            WHERE w.snapshot#>>'{contributions,0,manual_mode}'='advance' AND x.snapshot->>'state'='applied')`, testDB.href);
+          return;
+        }
+        await sql(`INSERT INTO weekly_wallet_groups(pool_ids,participant_id,binding_id,period_end,phase,recorded_at,basis,snapshot)
+          SELECT ARRAY[w.snapshot#>>'{contributions,0,pool_id}'],b.participant_id,b.id,now()-interval '7 days','settlement',now(),repeat('a',64),
+          '{"contributions":[{"gross":"30"},{"gross":"40"}]}'::jsonb FROM weekly_wallet_issuances w
+          JOIN participant_bindings b ON b.id=w.binding_id LIMIT 1`, testDB.href);
+      },
       async advanceCollectionCooldown(accountId: string) {
         if (!/^[A-Za-z0-9_-]+$/.test(accountId)) throw new Error("Invalid test account ID");
         // Match the Go collection fixture's clock advance in this run's isolated database.

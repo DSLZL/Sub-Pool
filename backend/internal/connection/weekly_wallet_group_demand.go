@@ -38,7 +38,7 @@ func (s *Service) processWeeklyWalletUsage(ctx context.Context, after string) (s
 		 JOIN pools p ON p.id=pc.pool_id AND p.enabled AND p.revision=pc.revision
 		 JOIN participant_bindings bind ON bind.id=m.binding_id AND bind.ended_at IS NULL AND bind.source_id=pc.source_id
 		 WHERE m.participant_id=x.id AND pc.enabled AND pc.source_id=$1)
-		ORDER BY (x.id <= $2),x.id LIMIT 1`, c.SourceID, after).Scan(&member)
+AND x.id > $2 ORDER BY x.id LIMIT 1`, c.SourceID, after).Scan(&member)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}

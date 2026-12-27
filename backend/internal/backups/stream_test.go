@@ -97,7 +97,8 @@ func TestStreamPreIssuanceCatalogAndHistoryProtection(t *testing.T) {
 	}
 	seedEveryBusinessTable(t, f)
 	// Only the 039 ledgers should account for the protected-history blocker in this fixture.
-	exec(t, f.pool, `DELETE FROM weekly_wallet_groups; DELETE FROM weekly_wallet_allocations`)
+	exec(t, f.pool, `DELETE FROM wallet_corrections; DELETE FROM wallet_debts; DELETE FROM allowance_operations; DELETE FROM allowance_rounds;
+	 DELETE FROM weekly_wallet_groups; DELETE FROM weekly_wallet_allocations`)
 	plan, err = f.s.preflightFile(ctx, f.token, id(t), bytes.NewReader(raw))
 	if err != nil || plan.State != "blocked" || !slices.Contains(plan.Blockers, "WEEKLY_WALLET_HISTORY_CHANGED") {
 		t.Fatalf("038 archive erased confirmed issuance history: %s %v %v", plan.State, plan.Blockers, err)
@@ -238,7 +239,8 @@ func testRestorePreviousWorkerCatalog(t *testing.T, migration int) {
 	if migration == 47 {
 		seedBusinessTables(t, f, saved.Configuration)
 		seedConfirmedWeeklyReclaim(t, f)
-		exec(t, f.pool, `DELETE FROM weekly_wallet_cycle_resolutions; UPDATE managed_accounts SET monitoring=false`)
+		exec(t, f.pool, `DELETE FROM wallet_corrections; DELETE FROM wallet_debts; DELETE FROM allowance_operations; DELETE FROM allowance_rounds;
+		 DELETE FROM weekly_wallet_cycle_resolutions; UPDATE managed_accounts SET monitoring=false`)
 	}
 	exec(t, f.pool, `UPDATE monitoring_config SET enabled=true,usage_enabled=true,interval_seconds=420,usage_interval_seconds=660;
 		UPDATE monitoring_worker SET setup_state='pending',background_results='{"usage":{"last_run_at":"2026-11-26T12:00:00Z"}}';
@@ -330,6 +332,16 @@ func TestStreamLightOverwriteAndRecoveryCopy(t *testing.T) {
 	}
 	exec(t, f.pool, `DELETE FROM weekly_wallet_issuance_phases; DELETE FROM weekly_wallet_issuances;
 	 DELETE FROM weekly_wallet_groups; DELETE FROM weekly_wallet_allocations`)
+	held, err := f.s.preflightStream(ctx, f.token, id(t), nil, busy.ID)
+	if err != nil || !slices.Contains(held.Blockers, "WEEKLY_WALLET_HISTORY_CHANGED") {
+		t.Fatal("light restore would drop allowance receipts", held.Blockers, err)
+	}
+	exec(t, f.pool, `DELETE FROM allowance_operations; DELETE FROM allowance_rounds`)
+	held, err = f.s.preflightStream(ctx, f.token, id(t), nil, busy.ID)
+	if err != nil || !slices.Contains(held.Blockers, "WEEKLY_WALLET_HISTORY_CHANGED") {
+		t.Fatal("light restore would drop debt and correction evidence", held.Blockers, err)
+	}
+	exec(t, f.pool, `DELETE FROM wallet_corrections; DELETE FROM wallet_debts`)
 	exec(t, f.pool, `UPDATE usage_capture_facts SET fact=fact || jsonb_build_object('wide',repeat('x',1300000))`)
 	otherToken := login(t, f, f.admin.Username)
 	archive, err := f.s.export(ctx, f.token, id(t), true, lightScope)
@@ -342,7 +354,7 @@ func TestStreamLightOverwriteAndRecoveryCopy(t *testing.T) {
 	if err != nil || plan.State != "ready" || plan.BeforeArchiveID == nil || len(plan.ClearedTables) != len(businessTables)-len(lightTables) {
 		t.Fatal("light preflight", plan.State, plan.Blockers, err)
 	}
-	for _, name := range []string{"usage_capture_facts", "quota_observations", weeklyWalletCycleResolutionTable} {
+	for _, name := range []string{"usage_capture_facts", "quota_observations", weeklyWalletCycleResolutionTable, "manual_issuance_items", "allowance_reserves"} {
 		found := false
 		for _, table := range plan.ClearedTables {
 			found = found || table.Name == name && table.Rows == "1"

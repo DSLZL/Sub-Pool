@@ -15,13 +15,14 @@ import (
 )
 
 type UsageDay struct {
-	Day         string     `json:"day"`
-	State       string     `json:"state"`
-	Reason      string     `json:"reason"`
-	Records     string     `json:"records"`
-	Total       *string    `json:"total"`
-	NextAttempt *time.Time `json:"next_attempt_at"`
-	CompletedAt *time.Time `json:"completed_at"`
+	Day            string     `json:"day"`
+	State          string     `json:"state"`
+	Reason         string     `json:"reason"`
+	Records        string     `json:"records"`
+	Total          *string    `json:"total"`
+	NextAttempt    *time.Time `json:"next_attempt_at"`
+	CompletedAt    *time.Time `json:"completed_at"`
+	CoveredThrough *time.Time `json:"covered_through,omitempty"`
 }
 
 type UsageDays struct {
@@ -113,7 +114,21 @@ func (s *Service) usageDays(ctx context.Context, token string, input UsageCaptur
 		if err != nil {
 			return result, err
 		}
-		if admitted.RowsAffected() != 0 {
+		changed := admitted.RowsAffected() != 0
+		if input.Immediate && first.Equal(last) && first.Equal(now.Truncate(24*time.Hour)) && !changed {
+			// Wake only a verified open day. Do not replace a claim or a failed read's backoff.
+			wake, err := tx.Exec(ctx, `UPDATE usage_day_jobs j SET retry_at=now()
+				WHERE source_id=$1 AND account_id=$2 AND day=$3 AND connection_revision=$4 AND fingerprint=$5
+				AND state='partial' AND reason='DAY_OPEN' AND retry_at>now()
+				AND NOT EXISTS (SELECT 1 FROM background_work_claims WHERE kind='usage' AND expires_at>now()
+				 AND work_key=j.source_id||'/'||j.account_id||'/'||to_char(j.day,'YYYY-MM-DD'))`,
+				a.SourceID, a.ID, first, c.Revision, a.fingerprint)
+			if err != nil {
+				return result, err
+			}
+			changed = wake.RowsAffected() != 0
+		}
+		if changed {
 			if _, err = audit.Record(ctx, tx, audit.Entry{ActorID: &actor.ID, Action: "usage.days.queue", Outcome: "succeeded",
 				TargetType: "account", TargetID: a.ID, SourceID: &a.SourceID, Revision: &c.Revision}); err != nil {
 				return result, err
@@ -142,8 +157,12 @@ func (s *Service) usageDays(ctx context.Context, token string, input UsageCaptur
 			status.Total = &total
 		}
 		status.CompletedAt = timeutil.UTC(status.CompletedAt)
+		if len(checkpoint.Coverage) > 0 {
+			status.CoveredThrough = timeutil.UTC(&checkpoint.Coverage[len(checkpoint.Coverage)-1].End)
+		}
 		switch {
 		case revision != c.Revision || !bytes.Equal(fingerprint, a.fingerprint):
+			status.CoveredThrough = nil
 			status.State, status.Reason = "blocked", "BINDING_CHANGED"
 		case status.State != "complete" && status.Reason != "SCOPED_READ" &&
 			(!usageDayAvailable(a, c) || scheduled && (!auto || checkpoint.WeeklyOnly)) &&
@@ -163,9 +182,16 @@ func (s *Service) usageDays(ctx context.Context, token string, input UsageCaptur
 }
 
 const usageDayScheduleCandidates = `FROM managed_accounts a
-		CROSS JOIN LATERAL (SELECT max(day) AS day FROM usage_day_jobs
-			WHERE source_id=a.source_id AND account_id=a.id AND scheduled AND checkpoint->>'weekly_only' IS DISTINCT FROM 'true') prior
-		CROSS JOIN LATERAL (SELECT greatest((a.created_at AT TIME ZONE 'UTC')::date,$3::date,prior.day+1) AS day) d
+CROSS JOIN LATERAL (SELECT greatest((a.created_at AT TIME ZONE 'UTC')::date,$3::date) AS first_day) start_at
+CROSS JOIN LATERAL (
+ SELECT min(candidate) AS day FROM (
+   SELECT first_day AS candidate UNION ALL
+   SELECT day+1 FROM usage_day_jobs WHERE source_id=a.source_id AND account_id=a.id AND day>=first_day AND scheduled
+ ) days WHERE NOT EXISTS (
+   SELECT 1 FROM usage_day_jobs j WHERE j.source_id=a.source_id AND j.account_id=a.id AND j.day=candidate
+   AND j.scheduled AND j.checkpoint->>'weekly_only' IS DISTINCT FROM 'true'
+ )
+) d
 		WHERE a.source_id=$1 AND a.monitoring AND a.identity_state='verified' AND a.resource_fingerprint IS NOT NULL
 			AND a.observed_connection_revision=$2::bigint`
 
@@ -190,7 +216,9 @@ func scheduleUsageDays(ctx context.Context, tx pgx.Tx, policy MonitoringConfig, 
 
 const usageDayWork = `FROM usage_day_jobs j
 	JOIN managed_accounts a ON a.id=j.account_id
-	WHERE j.source_id=$1 AND j.state NOT IN ('complete','blocked') AND j.reason<>'SCOPED_READ'
+WHERE j.source_id=$1 AND j.state<>'blocked' AND j.reason<>'SCOPED_READ'
+AND (j.state<>'complete' OR j.scheduled AND $2 AND j.checkpoint->>'weekly_only' IS DISTINCT FROM 'true'
+     AND j.connection_revision=$3::text::bigint AND j.fingerprint=a.resource_fingerprint)
 		AND a.monitoring AND a.identity_state='verified' AND (
 		  (NOT j.scheduled OR $2 AND j.checkpoint->>'weekly_only' IS DISTINCT FROM 'true')
 		    AND a.read_check->>'state'='available' AND a.observed_connection_revision=$3::text::bigint
@@ -232,7 +260,7 @@ func (s *Service) nextUsageDay(ctx context.Context, db workerDatabase) (usageDay
 		AND (j.retry_at<=COALESCE($6::timestamptz,clock_timestamp()) OR j.reason='DAY_OPEN' AND j.day<$5::date)
 		AND NOT EXISTS(SELECT 1 FROM background_work_claims claim WHERE claim.kind='usage' AND claim.expires_at>clock_timestamp()
 			AND claim.work_key=j.source_id||'/'||j.account_id||'/'||to_char(j.day,'YYYY-MM-DD'))
-		ORDER BY j.updated_at,j.day,j.account_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED`,
+ORDER BY j.state='complete',j.updated_at,j.day,j.account_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED`,
 		*c.SourceID, policy.Enabled && policy.UsageEnabled, c.Revision, policy.Enabled, now.Truncate(24*time.Hour), retryClock))
 	if errors.Is(err, pgx.ErrNoRows) {
 		if commit := tx.Commit(ctx); commit != nil {

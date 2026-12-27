@@ -55,6 +55,7 @@ type usageDayBatch struct {
 	reason     string
 	retryAt    time.Time
 	reset      bool
+	unchanged  bool
 }
 
 func (b *usageDayBatch) wait(check Check, now time.Time) {
@@ -177,6 +178,21 @@ func (s *Service) scanUsageDayBatch(ctx context.Context, j usageDayJob, c stored
 	size := p.pageSize()
 	p.Scope = ranges
 	day := j.day.Format(weeklyDate)
+	// Probe closed days with one row. Rebuild changed days in a separate capture.
+	if j.state == "complete" && !rebind {
+		head, check := s.usageDayPage(ctx, c, kind, secret, a.UpstreamID, day, 1, 1, "desc")
+		if check.State != "available" {
+			b.wait(check, now)
+			b.unchanged = true
+			return b, nil
+		}
+		if p.Anchored && head.total == p.Total && (head.total == 0 || len(head.ids) == 1 && head.ids[0] == p.Anchor) {
+			b.unchanged, b.retryAt = true, nextClosedDayCheck(j.day, now, interval)
+			return b, nil
+		}
+		*p = p.restart()
+		p.Scope = ranges
+	}
 	fetch := func(page, pageSize int, order string) (usageDayPage, bool) {
 		rows, check := s.usageDayPage(ctx, c, kind, secret, a.UpstreamID, day, page, pageSize, order)
 		b.read = check
@@ -390,6 +406,9 @@ func (s *Service) scanUsageDayBatch(ctx context.Context, j usageDayJob, c stored
 		p.Coverage = append(p.Coverage, r.intersect(usageDayRange{Start: j.day, End: p.PinnedAt}))
 	}
 	p.Coverage = mergeUsageDayRanges(p.Coverage...)
+	if !closed && j.scheduled && !p.WeeklyOnly && len(p.Repair) == 0 && interval == time.Minute {
+		interval = automaticMinuteInterval
+	}
 	b.state, b.reason, b.retryAt = "partial", "DAY_OPEN", now.Add(interval)
 	if closed {
 		switch {
@@ -397,9 +416,21 @@ func (s *Service) scanUsageDayBatch(ctx context.Context, j usageDayJob, c stored
 			b.reason = "RECORD_FIELDS_UNAVAILABLE"
 		case usageDayRangesCover(p.Coverage, dayRange):
 			b.state, b.reason = "complete", "VERIFIED_READ"
+			b.retryAt = nextClosedDayCheck(j.day, now, interval)
 		default:
 			b.reason = "SCOPED_READ"
 		}
 	}
 	return b, nil
+}
+
+func nextClosedDayCheck(day, now time.Time, interval time.Duration) time.Time {
+	// Yesterday is still settling. Spread checks of older days over longer intervals.
+	switch age := now.Sub(day); {
+	case age >= 8*24*time.Hour:
+		interval = max(interval, 24*time.Hour)
+	case age >= 2*24*time.Hour:
+		interval = max(interval, time.Hour)
+	}
+	return now.Add(interval)
 }

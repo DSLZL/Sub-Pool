@@ -12,6 +12,21 @@ const receipt = {
     reasons: ["WALLET_DEDUCTION_UNVERIFIED", "FULL_USAGE_COVERAGE_UNVERIFIED", "FULL_WALLET_OWNERSHIP_UNVERIFIED", "FREEZE_CONCURRENCY_UNVERIFIED", "NATIVE_PRECISION_UNVERIFIED", "FINANCIAL_APPLICATION_NOT_IMPLEMENTED", "WALLET_WRITE_CAPABILITY_UNVERIFIED", "TARGET_UNAVAILABLE", "RECOMMENDATION_NOT_GENERATED"] },
 };
 
+test("history refuses invented confirmations, repeated operations and unlinked money movements", () => {
+  const line = {origin:"issuance:1:0",pool_id:id,account_id:other,period_end:receipt.attempted_at,phase:"advance",handled:"0",findings:["check_original"]};
+  const row = {id:"issuance:1",at:receipt.attempted_at,participant_id:id,name:"Member",binding:"1",source_id:other,state:"unknown",version:2,lines:[line]};
+  const page = {entries:[row],next_after:row.id};
+  const {history,correct} = walletApplicationsOutputs;
+  assert.ok(history.safeParse(page).success);
+  for (const entries of [[row,row],[{...row,net:"0"}],[{...row,lines:[{...line,action:"credit"}]}],[{...row,state:"confirmed"}]]) {
+    assert.equal(history.safeParse({...page,entries}).success,false);
+  }
+  const waiver = { id,at:row.at,actor:other,kind:"waive",amount:"15",reason:"approved",state:"applied" };
+  assert.ok(correct.safeParse(waiver).success);
+  assert.equal(correct.safeParse({...waiver,application_id:"1"}).success,false);
+  assert.equal(correct.safeParse({...waiver,kind:"credit",application_id:"1"}).success,false);
+});
+
 test("application receipts cannot claim remote success, money or ordinary administrator detail", () => {
   assert.ok(walletApplicationInput.safeParse(input).success);
   for (const changed of [{ ...input, target: "0" }, { ...input, complete: true }, { ...input, confirmed: true }, { ...input, latest_id: "01" }]) assert.equal(walletApplicationInput.safeParse(changed).success, false);
@@ -61,8 +76,11 @@ test("a busy upstream leaves the formal reclaim receipt readable and undispatche
     details: { ...receipt.details, reasons: ["UPSTREAM_BUSY"], input: { ...input, native_delta: "-5" },
       native_adjustment: { weekly_issuance: true, balance_before: "40", balance_after: null, weekly_target: "20", weekly_reclaim: "5" } },
   };
-  assert.deepEqual(walletApplicationsOutputs.get.parse(busy), busy);
-  assert.equal(walletApplicationsOutputs.get.safeParse({ ...busy, dispatch_state: "confirmed" }).success, false);
+  for (const reason of ["UPSTREAM_BUSY", "RATE_LIMITED", "UPSTREAM_BUDGET_CONFIGURATION", "UPSTREAM_BUDGET_UNAVAILABLE", "TIMEOUT", "INVALID_RESPONSE"]) {
+    const saved = { ...busy, reason, details: { ...busy.details, reasons: [reason] } };
+    assert.deepEqual(walletApplicationsOutputs.get.parse(saved), saved);
+    assert.equal(walletApplicationsOutputs.get.safeParse({ ...saved, dispatch_state: "confirmed" }).success, false);
+  }
 });
 
 test("application client validates before dispatch and never retries an uncertain local commit", async () => {

@@ -221,7 +221,7 @@ func recordedUsageSelections(ctx context.Context, tx pgx.Tx, access auth.Access,
 		rows, err := tx.Query(ctx, `SELECT c.id::text,c.snapshot,j.state='complete' AND j.connection_revision=$3::bigint FROM usage_day_jobs j
 			JOIN managed_accounts m ON m.id=j.account_id AND m.resource_fingerprint=j.fingerprint AND m.source_id=j.source_id
 			JOIN usage_captures c ON c.id=CASE WHEN j.state<>'blocked' AND j.connection_revision=$3::bigint AND m.observed_connection_revision=$3::bigint
-				THEN COALESCE(j.work_capture_id,j.published_capture_id) ELSE j.published_capture_id END
+				THEN COALESCE(j.published_capture_id,j.work_capture_id) ELSE j.published_capture_id END
 			WHERE j.account_id=ANY($1) AND j.source_id=$2
 				AND j.day BETWEEN $4 AND $5 AND `+scope, values...)
 		if err != nil {

@@ -1,6 +1,7 @@
 "use client";
 
 import { uiCopy } from "@/lib/glossary";
+import { AllowanceManager } from "@/components/allowances";
 import { useMemo, useState } from "react";
 import { createTemporaryClient } from "@sub-pool/contracts/client";
 import { CursorNavigation } from "@/components/cursor-navigation";
@@ -56,6 +57,7 @@ export default function TemporaryPage() {
 
   return <>
     <PageHeader title={uiCopy.temporaryHistory} helpTopic="temporary" />
+    {allowed && <><AllowanceManager key={auth.epoch} /><h2 className="font-semibold">旧版模拟历史 · 只读</h2></>}
     {!allowed ? <Callout tone="warn">仅管理员可读。</Callout> :
       error ? <Callout tone="warn">{failure(error)}</Callout> :
       !page ? <Callout tone="info">读取轮次…</Callout> :

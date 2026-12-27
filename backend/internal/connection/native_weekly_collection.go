@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"reflect"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -322,7 +323,7 @@ func (s *Service) processNativeWeekly(ctx context.Context, after string) (_ stri
 	}
 	var account string
 	err = tx.QueryRow(ctx, `SELECT id `+nativeWeeklyScheduledAccounts+`
-	 ORDER BY (id <= $2),id LIMIT 1`, c.SourceID, after).Scan(&account)
+ AND id > $2 ORDER BY id LIMIT 1`, c.SourceID, after).Scan(&account)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
@@ -415,6 +416,30 @@ func (s *Service) saveNativeWeeklyWork(ctx context.Context, account string, job 
 			return err
 		}
 		job.Result = w.record(a, c, job.ID)
+		if job.Result != nil {
+			_, prior, err := readNativeWeeklyWork(ctx, tx, account, w.Plan.key())
+			if err != nil {
+				return err
+			}
+			var reuse bool
+			if prior != nil {
+				reuse, err = w.reverifiedConnection(ctx, tx, prior.Work, c.Revision)
+				if err != nil {
+					return err
+				}
+			}
+			if reuse {
+				tag, err := tx.Exec(ctx, `WITH rechecked AS (
+					DELETE FROM native_weekly_estimates WHERE id=$1 AND result IS NULL RETURNING account_id
+				) UPDATE native_weekly_estimates e SET work=jsonb_set(e.work,'{local_days}',$3::jsonb)
+				FROM rechecked WHERE e.account_id=rechecked.account_id AND e.id=$2 AND e.result IS NOT NULL`,
+					job.ID, prior.ID, w.Local)
+				if err != nil || tag.RowsAffected() == 0 {
+					return err
+				}
+				return tx.Commit(ctx)
+			}
+		}
 	}
 	updated, err := tx.Exec(ctx, `UPDATE native_weekly_estimates SET retry_at=$2,work=$3,result=$4 WHERE id=$1 AND result IS NULL`,
 		job.ID, now, w, job.Result)
@@ -427,6 +452,34 @@ func (s *Service) saveNativeWeeklyWork(ctx context.Context, account string, job 
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+// Reuse a published estimate only when every replaced daily capture changed
+// connection revision. A correction under the same revision needs a new ID,
+// even when its aggregate cost happens to be identical.
+func (w *nativeWeeklyWork) reverifiedConnection(ctx context.Context, tx pgx.Tx, prior nativeWeeklyWork, revision string) (bool, error) {
+	if w.Plan.Binding == prior.Plan.Binding || !w.Plan.sameCheckpoints(prior.Plan) || !w.Plan.includesCompleted(prior.Plan) ||
+		!reflect.DeepEqual(w.WalletCapacity, prior.WalletCapacity) || len(w.Local) != len(prior.Local) {
+		return false, nil
+	}
+	rebound := false
+	for day, input := range w.Local {
+		old, ok := prior.Local[day]
+		if !ok || !old.Done || !reflect.DeepEqual(old.Costs, input.Costs) {
+			return false, nil
+		}
+		if input.Capture == old.Capture {
+			continue
+		}
+		err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM usage_captures a JOIN usage_captures b
+			ON a.account_id=b.account_id AND a.collection_day=b.collection_day
+			WHERE a.id=$1 AND b.id=$2 AND a.snapshot->>'connection_revision'<>$3 AND b.snapshot->>'connection_revision'=$3)`,
+			old.Capture, input.Capture, revision).Scan(&rebound)
+		if err != nil || !rebound {
+			return false, err
+		}
+	}
+	return rebound, nil
 }
 
 func maxTime(a, b time.Time) time.Time {

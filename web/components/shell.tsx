@@ -116,6 +116,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
                   <li key={i.href}>
                     <Link
                       href={i.href}
+                      prefetch={false}
                       aria-label={writeLabel ? i.label : undefined}
                       aria-describedby={writeLabelID}
                       className={cx(
@@ -172,7 +173,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           <div className="ml-auto flex items-center gap-1.5">
             <div className="hidden sm:block"><Badge>{roleLabel}</Badge></div>
             {isAdmin && (
-              <Link href="/console/help?tab=news" className="relative rounded-md p-2 text-muted hover:bg-surface-2" aria-label={unread === null ? "未读数未知" : `公告，${unread} 条未读`}>
+              <Link prefetch={false} href="/console/help?tab=news" className="relative rounded-md p-2 text-muted hover:bg-surface-2" aria-label={unread === null ? "未读数未知" : `公告，${unread} 条未读`}>
                 <Bell size={17} />
                 {unread !== null && unread > 0 && <span className="absolute top-1 right-1 h-2 w-2 rounded-full bg-bad" />}
               </Link>
@@ -253,7 +254,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
 function Brand() {
   return (
-    <Link href="/console" className="flex h-13 items-center gap-2 px-4">
+    <Link prefetch={false} href="/console" className="flex h-13 items-center gap-2 px-4">
       <BrandMark />
       <span className="text-[15px] font-semibold tracking-tight">Sub-Pool</span>
     </Link>

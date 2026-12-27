@@ -497,6 +497,8 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 		if ok, err := s.processScheduledWallet(ctx); err != nil || !ok {
 			t.Fatal("the wallet balance was not sampled", err)
 		}
+		collectSettlementForTest(t, s, ctx, token, member.ID)
+		now = now.Add(time.Millisecond)
 		quote, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 		if err != nil || quote.Proposal == nil || quote.Proposal.Basis == nil || quote.Proposal.Delta != "0" ||
 			quote.Proposal.Issuance.Amount != "0" || quote.Proposal.Issuance.Contributions[0].AdvanceSurplus != "20" || quote.Proposal.Issuance.Reclaim != nil {
@@ -528,6 +530,20 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 		wantRecovery := 20
 		if scenario == "surplus-frozen" {
 			frozen, wantRecovery = 15, 5
+			_, err = s.ApplyWeeklyWallet(ctx, token, input)
+			requireWeeklyIssuanceBlock(t, err, "BASIS_CHANGED")
+			if writes != 1 {
+				t.Fatal("a stale debit confirmation changed the wallet")
+			}
+			now = now.Add(time.Duration(policy.IntervalSeconds+1) * time.Second)
+			if ran, err := s.processScheduledWallet(ctx); err != nil || !ran {
+				t.Fatal("failed to refresh frozen balance", err)
+			}
+			quote, err = recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
+			if err != nil || quote.Proposal == nil || quote.Proposal.Basis == nil || quote.Proposal.Delta != "-5" {
+				t.Fatalf("updated freeze did not cap recovery: %+v %v", quote.Proposal, err)
+			}
+			input.Basis, input.ReclaimConfirmation = *quote.Proposal.Basis, quote.Proposal.ReclaimConfirmation
 		}
 		hideAfterWrite = true
 		settled, err := s.ApplyWeeklyWallet(ctx, token, input)
@@ -538,6 +554,36 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 		}
 		_, err = s.ApplyWeeklyWallet(ctx, token, input)
 		requireWeeklyIssuanceBlock(t, err, "PENDING_ADJUSTMENT")
+		if scenario == "surplus-frozen" {
+			// A second check records another unknown while the first is still looking for proof.
+			earlier, err := s.GetWalletApplication(ctx, token, *settled.ApplicationID)
+			if err != nil || earlier.State != "unknown" {
+				t.Fatal("missing unresolved recovery", err)
+			}
+			tx, err := db.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := s.config(ctx, tx, false)
+			_ = tx.Rollback(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			later, err := s.ReconcileWalletApplication(ctx, token, earlier.ID)
+			if err != nil || later.State != "unknown" || later.UpdatedAt == nil || earlier.UpdatedAt == nil || !later.UpdatedAt.After(*earlier.UpdatedAt) {
+				t.Fatal("second lookup did not record missing proof", err)
+			}
+			hideProof = false
+			verified, err := s.observeWeeklyIssuance(ctx, cfg, earlier, "", "weekly_wallet", "")
+			if err != nil || verified.State != "applied" || verified.Details.NativeAdjustment.LedgerID != "2" {
+				t.Fatalf("lost verified recovery after another unknown: %s %v", verified.State, err)
+			}
+			hideProof = true
+			retained, err := s.observeWeeklyIssuance(ctx, cfg, later, "", "weekly_wallet", "")
+			if err != nil || retained.State != "applied" || !retained.UpdatedAt.Equal(*verified.UpdatedAt) {
+				t.Fatal("a stale lookup changed a confirmed receipt", err)
+			}
+		}
 		hideProof = false
 		resolved, err := s.ReconcileWalletApplication(ctx, token, *settled.ApplicationID)
 		if err != nil || resolved.State != "applied" || resolved.ID != *settled.ApplicationID || writes != 2 || balance != 40-wantRecovery {
@@ -600,6 +646,13 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 		setTestWriteGrant(t, s, token, writeWallet, true)
 		if ok, err := s.processScheduledWallet(ctx); err != nil || !ok {
 			t.Fatal("failed to sample the wallet", err)
+		}
+		other := passiveManaged(t, s, token, c, 9)
+		off := savePool(t, s, token, PoolUpdate{PoolInput: poolInput(c, []ManagedAccount{other}, []Participant{member}, []string{"100"})})
+		no := false
+		if _, err := s.ConfigureWeeklyWallet(ctx, token, WeeklyWalletInput{ID: off.PoolID,
+			PoolRevision: off.Revision, Revision: "1", CalibrateBalance: &no}); err != nil {
+			t.Fatal(err)
 		}
 		preview, err := s.PreviewWeeklyWalletCalibration(ctx, token, pool.PoolID, "", 25)
 		if err != nil || len(preview.Rows) != 1 || preview.Rows[0].Reclaim == nil || *preview.Rows[0].Reclaim != "0" {
@@ -710,6 +763,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 			t.Fatal("wallet sample failed", ran, err)
 		}
 		configure(true, true)
+		collectSettlementForTest(t, s, ctx, token, member.ID)
 		quote, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 		if err != nil || quote.Proposal == nil || quote.Proposal.Basis == nil || quote.Proposal.Delta != "365.7" ||
 			quote.Proposal.Issuance.Contributions[0].Prior != "315.67" || quote.Proposal.Issuance.Contributions[0].Resolution != input.Basis {
@@ -815,7 +869,10 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 		if err != nil || quote.State != "reclaim_ready" || quote.Proposal.Basis == nil || quote.Proposal.Delta != "-35.61" {
 			t.Fatalf("reclaim suggestion did not match the preview: %+v %v", quote, err)
 		}
-		input := WeeklyWalletApplyInput{PoolID: pool.PoolID, ParticipantID: member.ID, Basis: *quote.Proposal.Basis, ReclaimConfirmation: "incorrect"}
+		if pools := quote.Proposal.Issuance.Reclaim.Pools; len(pools) != 1 || pools[0] != pool.PoolID {
+			t.Fatalf("unexpected recovery sources: %v", pools)
+		}
+		input := WeeklyWalletApplyInput{PoolID: quote.Pool.ID, ParticipantID: member.ID, Basis: *quote.Proposal.Basis, ReclaimConfirmation: "incorrect"}
 		_, err = s.ApplyWeeklyWallet(ctx, token, input)
 		requireWeeklyIssuanceBlock(t, err, "BASIS_CHANGED")
 		input.ReclaimConfirmation = quote.Proposal.ReclaimConfirmation
@@ -824,7 +881,22 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 			t.Fatal("external debit left the expired balance attribution uncertain", writes, err)
 		}
 		ledger = ledger[1:]
+		balance++
+		_, err = s.ApplyWeeklyWallet(ctx, token, input)
+		requireWeeklyIssuanceBlock(t, err, "BASIS_CHANGED")
+		balance--
 		frozen = 41561
+		_, err = s.ApplyWeeklyWallet(ctx, token, input)
+		requireWeeklyIssuanceBlock(t, err, "BASIS_CHANGED")
+		s.clock = func() time.Time { return reset.Add(time.Hour) }
+		if ok, err := s.processScheduledWallet(ctx); err != nil || !ok {
+			t.Fatal("failed to refresh restricted wallet", err)
+		}
+		quote, err = recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
+		if err != nil || quote.Proposal == nil || quote.Proposal.Basis == nil || quote.Proposal.Delta != "-20" {
+			t.Fatalf("wrong revised recovery ceiling: %+v %v", quote.Proposal, err)
+		}
+		input.Basis, input.ReclaimConfirmation = *quote.Proposal.Basis, quote.Proposal.ReclaimConfirmation
 		applied, err := s.ApplyWeeklyWallet(ctx, token, input)
 		if err != nil || applied.State != "applied" || applied.Issuance.Delta != "-20" ||
 			len(applied.Issuance.Reclaim.Recoveries) != 1 || applied.Issuance.Reclaim.Credits[0].Spent != "14.39" {
@@ -1277,6 +1349,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 		 work=work-'wallet_capacity' WHERE id=$1`, estimateID)
 		assertReference(3, "24", "unstable_estimate", start.Add(3*time.Hour))
 		exec(t, db, `UPDATE native_weekly_estimates SET work=$2 WHERE id=$1`, estimateID, qualified)
+		collectSettlementForTest(t, s, ctx, token, member.ID)
 		mu.Lock()
 		beforeReads := walletReads
 		mu.Unlock()
@@ -1362,6 +1435,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 			WHERE j.account_id=$1 AND f.upstream_id=4`, a.ID).Scan(&savedUse); err != nil || !savedUse.Equal(lateWalletUse) || !savedUse.Before(cutoff) {
 			t.Fatalf("late usage did not reach the confirmed cutoff: saved=%s late=%s cutoff=%s err=%v", savedUse, lateWalletUse, cutoff, err)
 		}
+		settlementAmount = "17"
 		if scenario == "usage-changed" {
 			readStarted, readRelease := make(chan struct{}), make(chan struct{})
 			release := sync.OnceFunc(func() { close(readRelease) })
@@ -1470,6 +1544,7 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 		}
 		collectObservation(t, s, db, token, c, a)
 		processEstimate()
+		collectSettlementForTest(t, s, ctx, token, member.ID)
 		recomputed, err := recomputeWeeklyWalletForTest(t, s, ctx, token, member.ID)
 		if err != nil || recomputed.Proposal == nil || recomputed.Proposal.Basis == nil || recomputed.Proposal.BlockedReason != "" ||
 			equalStringPtr(recomputed.Proposal.Basis, quote.Proposal.Basis) {
@@ -1529,7 +1604,6 @@ func testWeeklyWalletSettlement(t *testing.T, manual bool, version, scenario str
 		_, err = s.ApplyWeeklyWallet(ctx, token, request)
 		requireWeeklyIssuanceBlock(t, err, "PENDING_ADJUSTMENT")
 	} else {
-		settlementAmount = "17"
 		dispatch, abort := context.WithCancel(ctx)
 		mu.Lock()
 		interruptDispatch = abort

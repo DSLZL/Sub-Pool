@@ -54,6 +54,9 @@ func seedBusinessTables(t *testing.T, f fixture, c connection.Configuration) {
 		`INSERT INTO weekly_wallet_groups(participant_id,binding_id,pool_ids,phase,period_end,recorded_at,basis,snapshot) SELECT participant,(SELECT min(id) FROM participant_bindings),ARRAY[account],'settlement',clock_timestamp()+interval '7 days',clock_timestamp(),repeat('e',64),fact FROM f`,
 		`INSERT INTO weekly_wallet_issuances(binding_id,recorded_at,basis,snapshot)
 		 SELECT min(id),clock_timestamp(),repeat('e',64),'{"amount":"0","contributions":[]}' FROM participant_bindings`,
+		`INSERT INTO manual_issuance_items(request_id,batch_id,actor_id,participant_id,created_at,selection,snapshot)
+		 SELECT account,source,actor,participant,clock_timestamp(),fact,
+		   jsonb_build_object('request_id',account,'batch_id',source,'participant_id',participant,'state','draft','note','owned manual batch') FROM f`,
 		`INSERT INTO weekly_wallet_issuance_phases(source_id,upstream_user_id,pool_id,account_id,period_end,phase,issuance_id)
 		 SELECT b.source_id,b.upstream_user_id,f.account,f.account,clock_timestamp()+interval '7 days','settlement',w.id
 		 FROM f CROSS JOIN weekly_wallet_issuances w JOIN participant_bindings b ON b.id=w.binding_id`,
@@ -74,10 +77,18 @@ func seedBusinessTables(t *testing.T, f fixture, c connection.Configuration) {
 		 SELECT participant,(SELECT min(id) FROM participant_bindings),source,2,1,1,clock_timestamp(),clock_timestamp(),fact FROM f`,
 		`INSERT INTO wallet_recommendations(participant_id,binding_id,generated_at,snapshot) SELECT participant,(SELECT min(id) FROM participant_bindings),clock_timestamp(),fact FROM f`,
 		`INSERT INTO wallet_application_requests(actor_id,request_id,request_digest,participant_id,binding_id,attempted_at,snapshot) SELECT actor,account,repeat('a',64),participant,(SELECT min(id) FROM participant_bindings),clock_timestamp(),fact||'{"state":"rejected","dispatch_state":"not_dispatched"}'::jsonb FROM f`,
+		`INSERT INTO allowance_reserves SELECT account,1,10,actor FROM f`,
+		`INSERT INTO allowance_rounds SELECT account,account,source,actor,ARRAY[participant],clock_timestamp(),NULL,jsonb_build_object('id',account,'lines','[]'::jsonb,'state','settled') FROM f`,
+		`INSERT INTO allowance_operations SELECT account,account,0,'issue',(SELECT min(id) FROM wallet_application_requests),clock_timestamp(),10 FROM f`,
+		`INSERT INTO wallet_debts SELECT 'overdraft:'||account||':1',(SELECT min(id) FROM participant_bindings),account,account,
+		 clock_timestamp()-interval '7 days',clock_timestamp(),clock_timestamp(),15,(SELECT min(id) FROM wallet_application_requests),fact FROM f`,
+		`INSERT INTO wallet_corrections SELECT account,'overdraft:'||account||':1',actor,(SELECT min(id) FROM participant_bindings),clock_timestamp(),'waive',15,NULL,fact FROM f`,
 		`INSERT INTO wallet_application_requests(actor_id,request_id,request_digest,participant_id,binding_id,attempted_at,snapshot) SELECT actor,participant,repeat('b',64),participant,(SELECT min(id) FROM participant_bindings),clock_timestamp(),fact||'{"state":"pending","dispatch_state":"pending","unit":"simulated_wallet_usd","simulation":{"protocol":"sub-pool-simulator-v1","environment":"simulated","epoch":"AAAAAAAAAAAAAAAAAAAAAA"}}'::jsonb FROM f`,
 		`INSERT INTO wallet_application_results(application_id,recorded_at,resolved,snapshot) SELECT (SELECT max(id) FROM wallet_application_requests),clock_timestamp(),true,fact||'{"state":"applied","dispatch_state":"confirmed","unit":"simulated_wallet_usd","simulation":{"protocol":"sub-pool-simulator-v1","environment":"simulated","epoch":"AAAAAAAAAAAAAAAAAAAAAA"}}'::jsonb FROM f`,
 		`INSERT INTO notifications(event_key,kind,subject_type,subject_id,source_id,connection_revision,subject_revision,config_revision,channel,from_address,recipient_address,subject,body,event_reason,created_at,started_at,finished_at,state,reason) SELECT 'owned-unknown','collection_failed','account',account,source,2,1,1,'smtp','sender@fixture.test','admin@fixture.test','owned unknown','not replayed','OWNED',clock_timestamp(),clock_timestamp(),clock_timestamp(),'unknown','WORKER_INTERRUPTED' FROM f`,
-		`UPDATE notification_config SET financial_enabled=true,native_source_id=(SELECT source FROM f)`,
+		`INSERT INTO operation_incidents(id,source_id,fingerprint,started_at,closed_at,snapshot) SELECT account,source,'audit',clock_timestamp(),clock_timestamp(),'{"state":"resolved"}' FROM f`,
+		`INSERT INTO operation_incidents(id,source_id,fingerprint,started_at,closed_at,snapshot) SELECT source,source,'active',clock_timestamp(),NULL,'{"state":"open"}' FROM f`,
+		`UPDATE notification_config SET financial_enabled=true,native_source_id=(SELECT source FROM f),preferences=preferences||'{"operation_authority":{"source":"old"}}'`,
 		`INSERT INTO notifications(event_key,kind,subject_type,subject_id,participant_id,source_id,connection_revision,subject_revision,config_revision,channel,from_address,recipient_address,subject,body,event_reason,created_at,started_at,finished_at,state,reason,financial_evidence) SELECT 'financial:balance_low:1:0','balance_low','participant',participant,participant,source,2,1,1,'smtp','sender@fixture.test','admin@fixture.test','owned financial unknown','not replayed','SIMULATED_BALANCE_BELOW_TARGET',clock_timestamp(),clock_timestamp(),clock_timestamp(),'unknown','WORKER_INTERRUPTED',jsonb_build_object('kind','balance_low','subject_id',participant,'source_id',source,'connection_revision','2','subject_revision','1','record_id','1','previous_id','0','account_ids',jsonb_build_array(account),'as_of','2026-10-01T00:00:00Z') FROM f`,
 		`INSERT INTO maintenance_plans(account_id,actor_id,created_at,expires_at,snapshot,state,reason) SELECT account,actor,clock_timestamp(),clock_timestamp()+interval '10 minutes',fact,'ready','READY' FROM f`,
 		`INSERT INTO temporary_rounds(id,actor_id,actor_revision,request_id,request_digest,started_at,deadline,snapshot) SELECT account,actor,1,participant,repeat('f',64),'2026-10-01T09:00:00Z','2026-10-01T10:00:00Z',fact FROM f`,
@@ -129,7 +140,7 @@ func TestEveryBusinessTableAndExactFactsRoundTrip(t *testing.T) {
 		t.Fatal("native all-table restore failed", out.State, out.Reason, err)
 	}
 	actual := currentSnapshot(t, f)
-	changed := map[string]bool{"auth_api_keys": true, "connection_config": true, "management_events": true, "monitoring_config": true, "notification_config": true, "maintenance_plans": true, "usage_day_jobs": true, "upstream_write_grants": true}
+	changed := map[string]bool{"operation_incidents": true, "auth_api_keys": true, "connection_config": true, "management_events": true, "monitoring_config": true, "notification_config": true, "maintenance_plans": true, "usage_day_jobs": true, "upstream_write_grants": true}
 	for i, want := range source.Tables {
 		if changed[want.Name] {
 			continue
@@ -143,7 +154,11 @@ func TestEveryBusinessTableAndExactFactsRoundTrip(t *testing.T) {
 	var raw string
 	var enabled bool
 	var nativeSourceID *string
-	if err = f.pool.QueryRow(context.Background(), `SELECT financial_enabled,native_source_id FROM notification_config`).Scan(&enabled, &nativeSourceID); err != nil || enabled || nativeSourceID != nil {
+	var restored bool
+	if err = f.pool.QueryRow(context.Background(), `SELECT count(*)=2 AND bool_and(CASE WHEN closed_at IS NULL THEN snapshot='{"state":"open","restored":true}' ELSE snapshot='{"state":"resolved"}' END) FROM operation_incidents`).Scan(&restored); err != nil || !restored {
+		t.Fatal("incident restore", restored, err)
+	}
+	if err = f.pool.QueryRow(context.Background(), `SELECT enabled OR financial_enabled OR preferences ? 'operation_authority',native_source_id FROM notification_config`).Scan(&enabled, &nativeSourceID); err != nil || enabled || nativeSourceID != nil {
 		t.Fatal("restore retained financial notification activation", enabled, err)
 	}
 	var usageRestored bool

@@ -40,7 +40,7 @@ func TestScheduledWalletReleasesDatabaseAndDiscardsOldConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.Enabled = true
+	cfg.Enabled, cfg.IntervalSeconds, cfg.NearResetIntervalSeconds = true, 60, 60
 	if _, err = s.UpdateMonitoringConfig(ctx, token, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestScheduledWalletReleasesDatabaseAndDiscardsOldConnection(t *testing.T) {
 	first, err := s.GetMonitoringBackground(ctx, token)
 	task := first.Tasks[backgroundWallet]
 	if err != nil || task.State != "scheduled" || task.LastRunAt == nil || task.NextRunAt == nil ||
-		!task.NextRunAt.After(*task.LastRunAt) || task.LastError != nil {
+		!task.NextRunAt.Equal(task.LastRunAt.Add(50*time.Second)) || task.LastError != nil {
 		t.Fatal("wallet status did not reflect the saved sample", task, err)
 	}
 	restarted, err := New(db, s.auth, bytes.Repeat([]byte{7}, 32), true)
@@ -97,5 +97,10 @@ func TestScheduledWalletReleasesDatabaseAndDiscardsOldConnection(t *testing.T) {
 		Scan(&revision, &state, &balance, &frozen)
 	if err != nil || revision != c.Revision || state != "reported" || balance != "100" || frozen != "0" {
 		t.Fatalf("unexpected scheduled sample: revision=%s state=%s balance=%s frozen=%s %v", revision, state, balance, frozen, err)
+	}
+	exec(t, db, `UPDATE wallet_reads SET snapshot=jsonb_set(snapshot,'{balance,state}','"unknown"') WHERE binding_id=$1`, member.Binding.ID)
+	failed, err := s.GetMonitoringBackground(ctx, token)
+	if next := failed.Tasks[backgroundWallet].NextRunAt; err != nil || next == nil || !next.Equal(task.LastRunAt.Add(time.Minute)) {
+		t.Fatal("incomplete wallet sample should wait a full minute", next, err)
 	}
 }

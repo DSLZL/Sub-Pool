@@ -20,11 +20,17 @@ import (
 const collectorLock int64 = 0x53503241434f4c4c
 
 func collectorPause(ctx context.Context) bool {
-	timer := time.NewTimer(2 * time.Second)
+	return waitCollector(ctx, 2*time.Second, nil)
+}
+
+func waitCollector(ctx context.Context, delay time.Duration, wake <-chan struct{}) bool {
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		return false
+	case <-wake:
+		return true
 	case <-timer.C:
 		return true
 	}
@@ -107,7 +113,12 @@ func (s *Service) collectorLeader(ctx context.Context, conn *pgxpool.Conn) error
 		cancel()
 		workers.Wait()
 	}()
+	quotaReady := make(chan struct{}, 2)
 	start := func(count int, name string, run func(context.Context) (bool, error)) {
+		var wake <-chan struct{}
+		if name == "collection" {
+			wake = quotaReady
+		}
 		for range count {
 			workers.Go(func() {
 				for ctx.Err() == nil {
@@ -116,7 +127,7 @@ func (s *Service) collectorLeader(ctx context.Context, conn *pgxpool.Conn) error
 						cancel()
 						return
 					}
-					if (!worked || err != nil) && !collectorPause(ctx) {
+					if (!worked || err != nil) && !waitCollector(ctx, 2*time.Second, wake) {
 						return
 					}
 				}
@@ -127,26 +138,30 @@ func (s *Service) collectorLeader(ctx context.Context, conn *pgxpool.Conn) error
 	start(2, "usage_day", func(ctx context.Context) (bool, error) { return s.processUsageDay(ctx, s.pool) })
 	start(1, "read_projection", s.processReadProjections)
 	start(1, "wallet_sample", s.processScheduledWallet)
+	start(1, "allowances", s.processAllowance)
 	start(1, "wallet_recommendations", s.processWeeklyWalletRecommendation)
 
-	var estimateAfter, issuanceAfter, groupUsageAfter, walletAfter string
-	start(1, "native_weekly_estimates", func(ctx context.Context) (bool, error) {
-		var err error
-		estimateAfter, err = s.processNativeWeekly(ctx, estimateAfter)
-		return false, err
-	})
-	start(1, "weekly_wallet", func(ctx context.Context) (bool, error) {
-		var err error
-		groupUsageAfter, err = s.processWeeklyWalletUsage(ctx, groupUsageAfter)
-		if err == nil {
-			issuanceAfter, err = s.processWeeklyWallet(ctx, issuanceAfter)
+	// A cursor returns empty at the end of a pass. Only then wait for new evidence.
+	scan := func(name string, next func(context.Context, string) (string, error)) {
+		var after string
+		start(1, name, func(ctx context.Context) (bool, error) {
+			id, err := next(ctx, after)
+			worked := id != "" && id != after
+			after = id
+			return worked, err
+		})
+	}
+	scan("native_weekly_estimates", s.processNativeWeekly)
+	scan("weekly_wallet_usage", s.processWeeklyWalletUsage)
+	scan("weekly_wallet", s.processWeeklyWallet)
+	scan("wallet_notifications", s.processNativeWalletNotifications)
+	var nextOperations time.Time
+	start(1, "operations", func(ctx context.Context) (bool, error) {
+		if time.Now().Before(nextOperations) {
+			return false, nil
 		}
-		return false, err
-	})
-	start(1, "wallet_notifications", func(ctx context.Context) (bool, error) {
-		var err error
-		walletAfter, err = s.processNativeWalletNotifications(ctx, walletAfter)
-		return false, err
+		nextOperations = time.Now().Add(15 * time.Second)
+		return s.processOperations(ctx)
 	})
 	recoverDispatch := true
 	start(1, "collector_administration", func(ctx context.Context) (bool, error) {
@@ -159,26 +174,42 @@ func (s *Service) collectorLeader(ctx context.Context, conn *pgxpool.Conn) error
 	})
 	for ctx.Err() == nil {
 		step, stop := context.WithTimeout(ctx, 6*time.Second)
-		err := s.collectorCycle(step, conn)
+		var schedule quotaSchedule
+		err := s.collectorCycle(step, conn, &schedule)
 		stop()
 		if err != nil {
 			return err
 		}
 		s.Heartbeat.Beat()
-		if !collectorPause(ctx) {
+		for range min(schedule.queued, cap(quotaReady)) {
+			select {
+			case quotaReady <- struct{}{}:
+			default:
+			}
+		}
+		delay := 2 * time.Second
+		if !schedule.next.IsZero() {
+			delay = min(delay, max(0, schedule.next.Sub(s.monitoringNow())))
+		}
+		if !waitCollector(ctx, delay, nil) {
 			break
 		}
 	}
 	return ctx.Err()
 }
 
-func (s *Service) collectorCycle(ctx context.Context, conn *pgxpool.Conn) error {
+type quotaSchedule struct {
+	next   time.Time
+	queued int
+}
+
+func (s *Service) collectorCycle(ctx context.Context, conn *pgxpool.Conn, schedule *quotaSchedule) error {
 	release, err := s.Runtime.Enter(ctx)
 	if err != nil {
 		return err
 	}
 	defer release()
-	if err = telemetry.RunStep(ctx, "collection_schedule", func() error { return s.scheduleCollections(ctx, conn) }); err != nil {
+	if err = telemetry.RunStep(ctx, "collection_schedule", func() error { return s.scheduleCollections(ctx, conn, schedule) }); err != nil {
 		return err
 	}
 	_, err = conn.Exec(ctx, `UPDATE monitoring_worker SET heartbeat_at=clock_timestamp() WHERE singleton`)
@@ -254,7 +285,7 @@ func recoverCollections(ctx context.Context, conn *pgxpool.Conn) error {
 	return tx.Commit(ctx)
 }
 
-func (s *Service) scheduleCollections(ctx context.Context, conn *pgxpool.Conn) error {
+func (s *Service) scheduleCollections(ctx context.Context, conn *pgxpool.Conn, schedule *quotaSchedule) error {
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return err
@@ -305,6 +336,8 @@ func (s *Service) scheduleCollections(ctx context.Context, conn *pgxpool.Conn) e
 		next := s.nextCollection(now, policy, a, c, history[a.ID])
 		if next != nil && !next.After(now) {
 			due = append(due, a)
+		} else if next != nil && (schedule.next.IsZero() || next.Before(schedule.next)) {
+			schedule.next = *next
 		}
 		if len(due) == 100 {
 			break
@@ -312,6 +345,7 @@ func (s *Service) scheduleCollections(ctx context.Context, conn *pgxpool.Conn) e
 	}
 	if len(due) > 0 {
 		_, err = s.queueRun(ctx, tx, "scheduled", nil, nil, false, policy, c, due)
+		schedule.queued = len(due)
 	}
 	if err == nil {
 		err = tx.Commit(ctx)

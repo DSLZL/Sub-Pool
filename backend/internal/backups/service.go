@@ -343,7 +343,7 @@ func restoreBlockers(ctx context.Context, tx pgx.Tx, shape schema, includeCandid
 		}
 	}
 	if includeCandidate {
-		for _, table := range []string{"weekly_wallet_allocations", "weekly_wallet_groups", "weekly_wallet_issuances"} {
+		for _, table := range []string{"weekly_wallet_allocations", "weekly_wallet_groups", "weekly_wallet_issuances", "allowance_operations", "wallet_debts", "wallet_corrections"} {
 			var historyChanged bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM `+shape.table(table)+` w
 			 WHERE NOT EXISTS (SELECT 1 FROM `+tempTable(table)+` b WHERE b.id=w.id AND to_jsonb(b)=to_jsonb(w))
@@ -364,7 +364,19 @@ func restoreBlockers(ctx context.Context, tx pgx.Tx, shape schema, includeCandid
 		        (w.source_id,w.upstream_user_id,w.pool_id,w.account_id,w.period_end,w.phase,w.issuance_id)))`).Scan(&phaseChanged); err != nil {
 			return nil, err
 		}
-		if phaseChanged {
+		var manualChanged bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM `+shape.table("manual_issuance_items")+` m
+		 WHERE m.issuance_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM `+tempTable("manual_issuance_items")+` b
+		  WHERE b.request_id=m.request_id AND to_jsonb(b)=to_jsonb(m)))`).Scan(&manualChanged); err != nil {
+			return nil, err
+		}
+		var allowanceChanged bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM `+shape.table("allowance_rounds")+` a
+		 WHERE NOT EXISTS(SELECT 1 FROM `+tempTable("allowance_rounds")+` b
+		  WHERE b.id=a.id AND b.snapshot=a.snapshot))`).Scan(&allowanceChanged); err != nil {
+			return nil, err
+		}
+		if phaseChanged || manualChanged || allowanceChanged {
 			addReason("WEEKLY_WALLET_HISTORY_CHANGED")
 		}
 		if source := auth.ObservedSource(ctx); source.IP != nil {

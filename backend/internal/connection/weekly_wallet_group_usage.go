@@ -49,7 +49,10 @@ type weeklySettlementUsage struct {
 
 func readWeeklySettlementUsage(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvironment, cycle weeklyWalletCycle, account storedAccount, contractID string, now time.Time) (*weeklySettlementUsage, *weeklySettlementDemand, error) {
 	estimate := env.estimates[account.ID]
-	observed := estimate.wallet.Result.Observation.At
+	observed := estimate.view.Observation.At
+	if estimate.wallet != nil {
+		observed = estimate.wallet.Result.Observation.At
+	}
 	staleAfter := time.Duration(env.policy.StaleAfterSeconds) * time.Second
 	earliest := maxTime(maxTime(cycle.Start, observed), now.Add(-staleAfter))
 	earliest = maxTime(earliest, env.member.Binding.StartedAt)
@@ -101,6 +104,9 @@ func readWeeklySettlementUsage(ctx context.Context, tx pgx.Tx, env weeklyWalletG
 			return !proof.Range.Start.Before(cutoff)
 		})
 	}
+	if ready, err := excludeAllowanceDebits(ctx, tx, env.member.Binding.ID, cycle.weeklyWalletAccountKey, usage.Uses); err != nil || !ready {
+		return nil, nil, err
+	}
 	var spent big.Rat
 	for _, use := range usage.Uses {
 		spent.Add(&spent, weeklyWalletAmount(use.Cost))
@@ -120,23 +126,25 @@ func readWeeklyAdvanceDebt(ctx context.Context, tx pgx.Tx, env weeklyWalletGroup
 		return "", nil, nil
 	}
 	previous := &book[index]
-	creditIndex := slices.IndexFunc(book, func(advance weeklyIssuancePosition) bool {
-		return advance.origin == previous.Advance && advance.Phase == "advance" && !advance.retry &&
-			advance.bindingID == previous.bindingID && advance.weeklyWalletAccountKey == previous.weeklyWalletAccountKey &&
-			advance.phaseEnd().Equal(previous.phaseEnd())
-	})
-	surplus, gross := weeklyWalletAmount(previous.AdvanceSurplus), weeklyWalletAmount(previous.Gross)
-	if previous.ambiguous || creditIndex < 0 || surplus == nil || gross == nil {
+	var recorded bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM wallet_debts WHERE id=$1)`, previous.origin).Scan(&recorded); err != nil || recorded {
+		return "", nil, err
+	}
+	credits := book.advances(previous.weeklyIssuanceContribution)
+	surplus, gross := weeklyWalletAmount(previous.AdvanceSurplus), book.formalGross(previous)
+	if previous.ambiguous || len(credits) == 0 || credits[0].origin != previous.Advance || surplus == nil || gross == nil {
 		return "legacy_credit_unverified", nil, nil
 	}
-	credit := book[creditIndex]
-	if credit.ambiguous || credit.recoveryUnverified || credit.confirmedAt == nil || !validRevision(credit.ledgerID) ||
-		!credit.recordedAt.Before(previous.End) || !credit.confirmedAt.Before(previous.End) {
-		return "legacy_credit_unverified", nil, nil
-	}
+	credit := credits[0]
 	recovered := new(big.Rat)
-	if credit.recovered != nil {
-		recovered.Set(credit.recovered)
+	for _, part := range credits {
+		if part.bindingID != previous.bindingID || part.ambiguous || part.recoveryUnverified || part.confirmedAt == nil || !validRevision(part.ledgerID) ||
+			!part.recordedAt.Before(previous.End) || !part.confirmedAt.Before(previous.End) {
+			return "legacy_credit_unverified", nil, nil
+		}
+		if part.recovered != nil {
+			recovered.Add(recovered, part.recovered)
+		}
 	}
 	remaining := new(big.Rat).Sub(surplus, recovered)
 	if remaining.Sign() <= 0 {
@@ -150,14 +158,21 @@ func readWeeklyAdvanceDebt(ctx context.Context, tx pgx.Tx, env weeklyWalletGroup
 	if !use.Ready {
 		return "usage_unavailable", &weeklySettlementDemand{weeklyWalletUsageRequest: request, expires: item.End}, nil
 	}
-	spent, certain := allocateWeeklyCreditUses([]weeklyIssuancePosition{credit}, use.Uses, make(map[string]*big.Rat))
+	if ready, err := excludeAllowanceDebits(ctx, tx, env.member.Binding.ID, previous.weeklyWalletAccountKey, use.Uses); err != nil || !ready {
+		return "usage_conflict", nil, err
+	}
+	spent, certain := allocateWeeklyCreditUses(credits, use.Uses, make(map[string]*big.Rat))
 	if !certain {
 		return "usage_conflict", nil, nil
 	}
-	debt := minWeeklyAmount(new(big.Rat).Sub(&spent[0], gross), remaining)
+	var used big.Rat
+	for i := range spent {
+		used.Add(&used, &spent[i])
+	}
+	debt := minWeeklyAmount(new(big.Rat).Sub(&used, gross), remaining)
 	if debt.Sign() > 0 {
-		previous.advanceDebt = &weeklyIssuanceOffset{Amount: usageDecimal(debt), AdvanceUsage: &weeklyAdvanceUsage{
-			AdvanceOrigin: credit.origin, LedgerID: credit.ledgerID, Spent: usageDecimal(&spent[0]),
+		previous.advanceDebt = &weeklyIssuanceOffset{Origin: previous.origin, Cycle: previous.weeklyWalletCycle, Amount: usageDecimal(debt), AdvanceUsage: &weeklyAdvanceUsage{
+			AdvanceOrigin: credit.origin, LedgerID: credit.ledgerID, Spent: usageDecimal(&used),
 			Recovered: usageDecimal(recovered), Captures: use.references(),
 		}}
 	}

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ManagedAccount, AccountModelConfiguration } from "@sub-pool/contracts/accounts";
 import type { AccountObservation, CollectionJob, CollectionRun } from "@sub-pool/contracts/monitoring";
-import { accountReadInput, bindAccountRefresh, bindObservation, compactTime, jobNote, modelRows, quotaSource, quotaWindow, readRunHistory, readRunJobs, windowTitle } from "./accounts-data";
+import { accountReadInput, bindAccountRefresh, bindObservation, compactTime, jobNote, modelRows, nextQuotaRead, quotaSource, quotaWindow, readRunHistory, readRunJobs, windowTitle } from "./accounts-data";
 
 const id = "a".repeat(21) + "A", other = "b".repeat(21) + "A", stamp = "2026-11-06T01:02:03Z";
 const read = { id: "accounts.read", state: "available", reason: "VERIFIED_READ", http_status: 200, latency_ms: 0 } as const;
@@ -19,6 +19,14 @@ const job: CollectionJob = { id: "1", run_id: run.id, account_id: id, source_id:
 const snapshot: NonNullable<AccountObservation["snapshot"]> = { source_id: id, connection_revision: "3", account_revision: "2", source_mode: "passive", source_at: null, received_at: stamp,
   windows: [{ kind: "short", duration_seconds: "18000", used_percent: "0.123456789123456789", reset_at: stamp, reset_expired: true }] };
 const observation: AccountObservation = { account_id: id, requested_mode: "passive", snapshot, latest_attempt: job, freshness: "unknown", stale_warning: true, next_scheduled_at: null };
+
+test("visible quota polling follows the earliest deadline without spinning on overdue jobs", () => {
+  const scheduled = { ...observation, next_scheduled_at: "2026-11-06T01:02:04Z" };
+  const running = { ...observation, latest_attempt: { ...job, state: "running" as const, finished_at: null } };
+  assert.equal(nextQuotaRead([{ observation }, { observation: scheduled }], stamp), 1300);
+  assert.equal(nextQuotaRead([{ observation: running }], stamp), 750);
+  assert.equal(nextQuotaRead([{ observation: running }, { observation: scheduled }], "2026-11-06T01:02:10Z"), 5000);
+});
 
 test("durable history uses exact IDs, every page and no partial result after failure", async () => {
   const cursors: string[] = [];

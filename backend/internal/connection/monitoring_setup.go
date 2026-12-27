@@ -48,7 +48,7 @@ func (s *Service) enableMonitoringDefaults(ctx context.Context, tx pgx.Tx, polic
 		return policy, err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE monitoring_config SET revision=revision+1,enabled=true,usage_enabled=true,
-		interval_seconds=300,usage_interval_seconds=300,saved_at=$1,usage_enabled_at=$1 WHERE singleton`, time.Now().UTC()); err != nil {
+interval_seconds=60,usage_interval_seconds=60,near_reset_interval_seconds=60,saved_at=$1,usage_enabled_at=$1 WHERE singleton`, time.Now().UTC()); err != nil {
 		return policy, err
 	}
 	policy, err = readMonitoringConfig(ctx, tx, true)

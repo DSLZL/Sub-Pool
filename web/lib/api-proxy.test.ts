@@ -312,6 +312,19 @@ function business(path: string, method = "GET", body?: string, origin = config.p
   } });
 }
 
+test("account adoption preserves failed budget checks without reporting a contract mismatch", async () => {
+  for (const reason of ["UPSTREAM_BUDGET_UNAVAILABLE", "UPSTREAM_BUDGET_CONFIGURATION"]) {
+    const read = { id: "accounts.read", state: "failed", reason, http_status: null, latency_ms: null };
+    const value = { account: null, connection_revision: "2", read };
+    const result = await proxyAPI(business("accounts/adopt", "POST", "{}"), config, async () => Response.json(value));
+    assert.equal(result.status, 200);
+    assert.deepEqual(await result.json(), value);
+    const invalid = { ...value, read: { ...read, http_status: 200 } };
+    const rejected = await proxyAPI(business("accounts/adopt", "POST", "{}"), config, async () => Response.json(invalid));
+    assert.equal(rejected.status, 502);
+  }
+});
+
 test("restored connection conflicts remain definite, scoped and sanitized without retry", async () => {
   const failure = { defined: true, code: "CONNECTION_REVERIFICATION_REQUIRED", status: 409,
     message: "PRIVATE_SENTINEL", data: { retry_at: null } };

@@ -43,19 +43,24 @@ func TestWeeklyWalletCalibratesConfirmedAdvanceSurplus(t *testing.T) {
 
 	env := weeklyWalletGroupEnvironment{config: config, member: f.p}
 	for _, tc := range []struct {
-		name, balance, frozen, recovered, want string
-		includeSurplus, missingProof           bool
+		name, spent, balance, frozen, recovered, want string
+		includeSurplus, missingProof                  bool
 	}{
-		{"confirmed unused surplus", "40", "0", "0", "20", true, false},
-		{"outside funds stay in wallet", "440", "0", "0", "20", true, false},
-		{"freeze leaves five available", "40", "15", "0", "5", true, false},
-		{"already recovered part", "35", "0", "5", "15", true, false},
-		{"no current recovery candidate", "40", "0", "0", "0", false, false},
-		{"unverified usage", "440", "0", "0", "0", true, true},
+		{"60 spent", "60", "60", "0", "0", "20", true, false},
+		{"100 spent", "100", "20", "0", "0", "20", true, false},
+		{"115 spent", "115", "5", "0", "0", "5", true, false},
+		{"120 spent", "120", "0", "0", "0", "0", true, false},
+		{"confirmed unused surplus", "80", "40", "0", "0", "20", true, false},
+		{"outside funds stay in wallet", "80", "440", "0", "0", "20", true, false},
+		{"freeze leaves five available", "80", "40", "15", "0", "5", true, false},
+		{"already recovered part", "80", "35", "0", "5", "15", true, false},
+		{"no current recovery candidate", "80", "40", "0", "0", "0", false, false},
+		{"unverified usage", "80", "440", "0", "0", "0", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			exec(t, tx, `UPDATE usage_capture_facts SET fact=jsonb_set(fact,'{metrics,actual_cost}',to_jsonb($2::text)) WHERE capture_id=$1`, job.workCapture, tc.spent)
 			credit := weeklyIssuancePosition{
-				weeklyIssuanceContribution: weeklyIssuanceContribution{weeklyWalletCycle: cycle, Phase: "advance", Amount: "120"},
+				weeklyIssuanceContribution: weeklyIssuanceContribution{weeklyWalletCycle: cycle, bindingID: f.p.Binding.ID, Phase: "advance", Amount: "120"},
 				origin:                     "issuance:1:0", ledgerID: "42", recordedAt: posted, confirmedAt: &confirmed,
 				recovered: weeklyWalletAmount(tc.recovered),
 			}
@@ -81,6 +86,133 @@ func TestWeeklyWalletCalibratesConfirmedAdvanceSurplus(t *testing.T) {
 				t.Fatalf("recovery plan: %+v proof: %+v", plan, proof)
 			}
 		})
+	}
+}
+
+func TestWeeklyWalletSharedRecovery(t *testing.T) {
+	f := newWalletFixture(t, false)
+	ctx := context.Background()
+	a := passiveManaged(t, f.s, f.token, f.c, 8)
+	b := passiveManaged(t, f.s, f.token, f.c, 9)
+	tx, err := f.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	c, err := f.s.config(ctx, tx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := weeklyWalletGroupEnvironment{config: c, member: f.p}
+	end := time.Now().UTC().Truncate(24 * time.Hour)
+	day := end.Add(-24 * time.Hour)
+	cal := weeklyCalibration{accounts: make(map[weeklyWalletAccountKey]storedAccount)}
+	for i, key := range []weeklyWalletAccountKey{{"A", a.ID}, {"B", b.ID}} {
+		account, err := readManaged(ctx, tx, key.AccountID, c, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		job := usageDayJob{day: day}
+		checkpoint := usageDayCheckpoint{Version: 1, Coverage: []usageDayRange{usageCalendarDay(day)}}
+		if err := saveUsageDayCapture(ctx, tx, &job, account, c, usageDayBatch{checkpoint: checkpoint, state: "complete"}, end, end); err != nil {
+			t.Fatal(err)
+		}
+		exec(t, tx, `INSERT INTO usage_day_jobs(source_id,account_id,day,connection_revision,fingerprint,scheduled,state,published_capture_id,checkpoint)
+ VALUES($1,$2,$3,$4,$5,true,'complete',$6,$7)`, account.SourceID, account.ID, day, c.Revision, account.fingerprint, job.workCapture, checkpoint)
+		cycle := weeklyWalletCycle{weeklyWalletAccountKey: key, Start: end.Add(-nativeWeek), End: end}
+		cal.book = append(cal.book, weeklyIssuancePosition{
+			weeklyIssuanceContribution: weeklyIssuanceContribution{weeklyWalletCycle: cycle, bindingID: f.p.Binding.ID, Amount: "30"},
+			origin:                     "issuance:" + []string{"1", "2"}[i] + ":0", ledgerID: []string{"11", "12"}[i], recordedAt: day, confirmedAt: &day,
+		})
+		cal.accounts[key] = account
+	}
+	for _, tc := range []struct {
+		name, balance, second, protected, recover, target string
+		both, ambiguous                                   bool
+		binding                                           string
+	}{
+		{"B disabled, external 20", "100", "50", "50", "30", "70", false, false, f.p.Binding.ID},
+		{"B cannot fund A", "55", "50", "50", "5", "50", false, false, f.p.Binding.ID},
+		{"one shared cap", "35", "30", "0", "35", "0", true, false, f.p.Binding.ID},
+		{"unknown legacy credit", "100", "50", "0", "0", "100", false, true, f.p.Binding.ID},
+		{"previous binding", "100", "50", "50", "30", "70", true, false, "old"},
+		{"missing binding", "100", "50", "0", "0", "100", true, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cal.book[1].Amount, cal.book[1].ambiguous, cal.book[1].bindingID = tc.second, tc.ambiguous, tc.binding
+			cal.scope.Expired = []weeklyWalletCycle{cal.book[0].weeklyWalletCycle}
+			if tc.both {
+				cal.scope.Expired = append(cal.scope.Expired, cal.book[1].weeklyWalletCycle)
+			}
+			proof, err := cal.readProtection(ctx, tx, env, end)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frozen := "0"
+			plan := weeklyIssuancePlan{Amount: "0", Balance: &tc.balance, Frozen: &frozen}
+			if !plan.applyReclaim(&cal, proof, nil) || proof.Protected != tc.protected || proof.Amount != tc.recover ||
+				plan.Target != tc.target || proof.Unverified != (tc.ambiguous || tc.binding == "") {
+				t.Fatalf("shared wallet: %+v, target %s", proof, plan.Target)
+			}
+			shared := tc.both && tc.binding == f.p.Binding.ID
+			if shared && (len(proof.Recoveries) != 2 || proof.Recoveries[0].Amount != "30" || proof.Recoveries[1].Amount != "5") {
+				t.Fatalf("shared limit reused: %+v", proof.Recoveries)
+			}
+			for _, recovery := range proof.Recoveries {
+				if !shared && recovery.Cycle.PoolID != "A" {
+					t.Fatalf("debited disabled pool: %+v", recovery)
+				}
+			}
+		})
+	}
+}
+
+func TestWeeklyWalletPositiveNetStillRequiresRecoveryConsent(t *testing.T) {
+	f := newWalletFixture(t, false)
+	ctx := context.Background()
+	tx, err := f.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	balance, frozen := "55", "0"
+	plan := weeklyIssuancePlan{Amount: "50", Balance: &balance, Frozen: &frozen}
+	proof := weeklyIssuanceReclaim{Protected: "25", Credits: []weeklyReclaimCredit{{Origin: "issuance:1:0", Limit: "30"}}}
+	if !plan.applyReclaim(&weeklyCalibration{}, &proof, nil) || plan.Delta != "20" {
+		t.Fatal("expected a net credit with a recovery")
+	}
+	manual := &weeklyWalletManual{basis: "preview", recoveries: proof.Recoveries}
+	verify := func(want string) {
+		t.Helper()
+		cap, err := f.s.weeklyReclaimCap(ctx, tx, f.p, manual, &plan, &proof)
+		if want == "" {
+			if err != weeklyIssuanceBlock("BASIS_CHANGED") {
+				t.Fatal("unconfirmed debit was accepted", err)
+			}
+		} else if err != nil || cap == nil || usageDecimal(cap) != want {
+			t.Fatal("wrong recovery cap", cap, err)
+		}
+	}
+	verify("")
+	manual.reclaimConfirmation, err = f.s.sealWeeklyReclaim(f.p.Binding.SourceID, manual.basis, &plan, "0", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify("30")
+	proof.Protected = "26"
+	verify("")
+	proof.Protected = "25"
+	manual = &weeklyWalletManual{forced: &manualWork{row: ManualIssuanceItem{Issuance: &plan}}}
+	verify("")
+	manual.reclaimConfirmation = "31"
+	verify("")
+	manual.reclaimConfirmation = "30"
+	verify("30")
+	changed := "56"
+	copyPlan := plan
+	copyPlan.Balance = &changed
+	if _, err = f.s.weeklyReclaimCap(ctx, tx, f.p, manual, &copyPlan, &proof); err != weeklyIssuanceBlock("BASIS_CHANGED") {
+		t.Fatal("balance changed after separate confirmation", err)
 	}
 }
 

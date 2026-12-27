@@ -17,6 +17,7 @@ func TestFailedReplacementKeepsEveryCurrentRowAndSequence(t *testing.T) {
 	f := setup(t)
 	seedEveryBusinessTable(t, f)
 	// Force the replacement to fail after restoring rows and restarting sequences.
+	exec(t, f.pool, `DELETE FROM wallet_corrections; DELETE FROM wallet_debts; DELETE FROM allowance_operations; DELETE FROM allowance_rounds`)
 	exec(t, f.pool, `UPDATE auth_api_keys SET revision=9223372036854775807`)
 	raw := historicalStream(t, f, 47)
 	exec(t, f.pool, `UPDATE system_settings SET timezone='Asia/Taipei';

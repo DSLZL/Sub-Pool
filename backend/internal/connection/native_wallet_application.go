@@ -16,13 +16,14 @@ import (
 )
 
 type nativeWalletAdjustment struct {
-	BalanceBefore        *string `json:"balance_before"`
-	BalanceAfter         *string `json:"balance_after"`
-	LedgerID             string  `json:"ledger_id,omitempty"`
-	WeeklyIssuance       bool    `json:"weekly_issuance,omitempty"`
-	WeeklyTarget         string  `json:"weekly_target,omitempty"`
-	WeeklyReclaim        string  `json:"weekly_reclaim,omitempty"`
-	WeeklyAvailableAfter *string `json:"weekly_available_after,omitempty"`
+	Search               *ledgerSearch `json:"search,omitempty"`
+	BalanceBefore        *string       `json:"balance_before"`
+	BalanceAfter         *string       `json:"balance_after"`
+	LedgerID             string        `json:"ledger_id,omitempty"`
+	WeeklyIssuance       bool          `json:"weekly_issuance,omitempty"`
+	WeeklyTarget         string        `json:"weekly_target,omitempty"`
+	WeeklyReclaim        string        `json:"weekly_reclaim,omitempty"`
+	WeeklyAvailableAfter *string       `json:"weekly_available_after,omitempty"`
 }
 
 var nativeDeltaPattern = regexp.MustCompile(`^-?(0|[1-9][0-9]{0,11})(\.[0-9]{1,8})?$`)
@@ -105,11 +106,16 @@ func nativeWalletLockKey(source, user string) string {
 }
 
 func (s *Service) nativeWalletFields(ctx context.Context, c storedConfig, kind, secret, user string) (*string, *string, bool) {
+	return s.boundWalletFields(ctx, c, kind, secret, user, nil)
+}
+
+func (s *Service) boundWalletFields(ctx context.Context, c storedConfig, kind, secret, user string, expected *NativeUser) (*string, *string, bool) {
 	body, check := s.upstream.get(ctx, c.BaseURL, "/api/v1/admin/users/"+user, kind, secret, "users.balance.read", true)
 	if check.State != "available" {
 		return nil, nil, false
 	}
-	if _, ok := projectNativeUser(body, user, secret); !ok {
+	profile, ok := projectNativeUser(body, user, secret)
+	if !ok || expected != nil && (profile.Status != "active" || !profile.CreatedAt.Equal(expected.CreatedAt)) {
 		return nil, nil, false
 	}
 	fields, _ := usageObject(body)
@@ -125,10 +131,10 @@ func (s *Service) observeNativeWalletApplication(ctx context.Context, c storedCo
 		return
 	}
 	user := out.Details.UpstreamUserID
-	// shortcut: search the newest 100 admin adjustments; older unconfirmed entries need ledger inspection.
-	body, check := s.upstream.get(ctx, c.BaseURL, "/api/v1/admin/users/"+user+"/balance-history?page=1&page_size=100&type=admin_balance", kind, secret, "users.balance.history", true)
-	id, found := nativeWalletLedgerID(body, user, nativeWalletRequestKey(out), out.Details.Input.NativeDelta)
-	if check.State != "available" || !found {
+	rows, search := s.nativeLedger(ctx, c, kind, secret, user)
+	out.Details.NativeAdjustment.Search = &search
+	id := search.match(rows, nativeWalletRequestKey(out), out.Details.Input.NativeDelta)
+	if id == "" {
 		return
 	}
 	after, frozen, _ := s.nativeWalletFields(ctx, c, kind, secret, user)
@@ -139,38 +145,90 @@ func (s *Service) observeNativeWalletApplication(ctx context.Context, c storedCo
 			out.Details.NativeAdjustment.WeeklyAvailableAfter = &available
 		}
 		out.State, out.DispatchState, out.Reason = "applied", "confirmed", "NATIVE_WALLET_ADJUSTED"
+	} else {
+		search.Limit = "balance_unavailable"
 	}
 }
 
-func nativeWalletLedgerID(body json.RawMessage, user, notes, delta string) (string, bool) {
-	page, ok := parsePage(body, 1, 100)
-	expected, valid := walletNumber(json.RawMessage(delta), false)
-	if !ok || !valid {
-		return "", false
-	}
-	var id string
-	for _, item := range page.Items {
-		fields, valid := usageObject(item)
-		var tag string
-		if !valid {
-			return "", false
+type ledgerSearch struct {
+	Pages   int    `json:"pages"`
+	Records int    `json:"records"`
+	FirstID string `json:"first_id,omitempty"`
+	LastID  string `json:"last_id,omitempty"`
+	Limit   string `json:"limit,omitempty"`
+}
+type nativeLedgerEntry struct{ notes, value string }
+
+func (s *Service) nativeLedger(ctx context.Context, c storedConfig, kind, secret, user string) (map[int64]nativeLedgerEntry, ledgerSearch) {
+	var scan ledgerSearch
+	seen := map[int64]nativeLedgerEntry{}
+	var total int64
+	for page := 1; ; page++ {
+		body, check := s.upstream.get(ctx, c.BaseURL, "/api/v1/admin/users/"+user+"/balance-history?page="+strconv.Itoa(page)+"&page_size=100&type=admin_balance", kind, secret, "users.balance.history", true)
+		if check.State != "available" {
+			scan.Limit = "unavailable"
+			return nil, scan
 		}
-		if decode(fields["notes"], &tag) != nil || tag != notes {
+		data, ok := parsePage(body, page, 100)
+		if !ok || !unambiguousPageControls(body) || page > 1 && total != *data.Total {
+			scan.Limit = "pagination"
+			return nil, scan
+		}
+		total = *data.Total
+		for _, raw := range data.Items {
+			f, valid := usageObject(raw)
+			var id, uid int64
+			var name, status, notes string
+			val, number := walletNumber(f["value"], false)
+			if !valid || !number || decode(f["id"], &id) != nil || id <= 0 || decode(f["used_by"], &uid) != nil || strconv.FormatInt(uid, 10) != user ||
+				decode(f["type"], &name) != nil || name != "admin_balance" || decode(f["status"], &status) != nil || status != "used" ||
+				f["notes"] != nil && decode(f["notes"], &notes) != nil {
+				scan.Limit = "invalid"
+				return nil, scan
+			}
+			item := nativeLedgerEntry{notes, *val}
+			if old, exists := seen[id]; exists && old != item {
+				scan.Limit = "conflict"
+				return nil, scan
+			}
+			seen[id] = item
+			scan.Records = len(seen)
+			scan.LastID = strconv.FormatInt(id, 10)
+			if scan.FirstID == "" {
+				scan.FirstID = scan.LastID
+			}
+		}
+		scan.Pages = page
+		if int64(page)*100 >= total {
+			if int64(len(seen)) != total {
+				scan.Limit = "pagination"
+				return nil, scan
+			}
+			return seen, scan
+		}
+	}
+}
+
+func (scan *ledgerSearch) match(rows map[int64]nativeLedgerEntry, notes, delta string) string {
+	if scan.Limit != "" {
+		return ""
+	}
+	expected, valid := walletNumber(json.RawMessage(delta), false)
+	var id string
+	for key, item := range rows {
+		if item.notes != notes {
 			continue
 		}
-		var ledgerID, userID int64
-		var kind, status string
-		value, valid := walletNumber(fields["value"], false)
-		if id != "" || !valid || *value != *expected ||
-			decode(fields["id"], &ledgerID) != nil || ledgerID <= 0 ||
-			decode(fields["used_by"], &userID) != nil || strconv.FormatInt(userID, 10) != user ||
-			decode(fields["type"], &kind) != nil || kind != "admin_balance" ||
-			decode(fields["status"], &status) != nil || status != "used" {
-			return "", false
+		if !valid || id != "" || item.value != *expected {
+			scan.Limit = "conflict"
+			return ""
 		}
-		id = strconv.FormatInt(ledgerID, 10)
+		id = strconv.FormatInt(key, 10)
 	}
-	return id, id != ""
+	if id == "" {
+		scan.Limit = "not_found"
+	}
+	return id
 }
 
 func saveNativeWalletResult(ctx context.Context, tx pgx.Tx, out *WalletApplication, actor string) error {
@@ -239,7 +297,10 @@ func (s *Service) dispatchNativeWalletAdjustment(ctx context.Context, tx pgx.Tx,
 	}
 	_, check := s.upstream.request(ctx, http.MethodPost, c.BaseURL, "/api/v1/admin/users/"+out.Details.UpstreamUserID+"/balance", kind, secret, "wallet.write", body, true, key)
 	if !check.attempted {
-		out.Reason = check.Reason
+		out.Reason = "NATIVE_WALLET_WRITE_UNAVAILABLE"
+		if check.admissionDenied {
+			out.Reason = "UPSTREAM_BUSY"
+		}
 	}
 	return check.attempted, nil
 }

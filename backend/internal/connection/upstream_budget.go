@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -28,12 +29,19 @@ var errUpstreamBudgetConflict = errors.New("upstream limits differ across live s
 var errUpstreamBudgetBusy = errors.New("upstream admission is busy")
 
 type upstreamBudget struct {
+	mu      sync.Mutex
+	queues  map[string]*originQueue
 	pool    *pgxpool.Pool
 	slot    chan *pgxpool.Conn
 	owner   string
 	maximum int
 	rate    int
 	spacing time.Duration
+}
+
+type originQueue struct {
+	turn  chan struct{}
+	users int
 }
 
 // EnableUpstreamLimits reserves one existing worker connection independently of business transactions.
@@ -45,7 +53,7 @@ func (s *Service) EnableUpstreamLimits(ctx context.Context, pool *pgxpool.Pool, 
 	if err != nil {
 		return nil, err
 	}
-	b := &upstreamBudget{pool: pool, slot: make(chan *pgxpool.Conn, 1), owner: owner, maximum: maximum, rate: rate,
+	b := &upstreamBudget{queues: make(map[string]*originQueue), pool: pool, slot: make(chan *pgxpool.Conn, 1), owner: owner, maximum: maximum, rate: rate,
 		spacing: time.Duration((1_000_000+int64(rate)-1)/int64(rate)) * time.Microsecond}
 	b.slot <- conn
 	s.upstream.budget = b
@@ -266,6 +274,33 @@ func (b *upstreamBudget) wait(ctx context.Context, origin string, reserve bool) 
 		}
 	} else {
 		waitUntil = minTimeLimit(deadline, time.Now().Add(budgetQueryTimeout))
+	}
+	// Only the head waiter polls the shared budget. A permit releases the turn before network I/O.
+	b.mu.Lock()
+	q := b.queues[origin]
+	if q == nil {
+		q = &originQueue{turn: make(chan struct{}, 1)}
+		b.queues[origin] = q
+	}
+	q.users++
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		q.users--
+		if q.users == 0 {
+			delete(b.queues, origin)
+		}
+		b.mu.Unlock()
+	}()
+	timer := time.NewTimer(time.Until(waitUntil))
+	defer timer.Stop()
+	select {
+	case q.turn <- struct{}{}:
+		defer func() { <-q.turn }()
+	case <-ctx.Done():
+		return budgetAdmission{}, ctx.Err()
+	case <-timer.C:
+		return budgetAdmission{}, context.DeadlineExceeded
 	}
 	for {
 		out, err := b.admission(ctx, origin, deadline, reserve)

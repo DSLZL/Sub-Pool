@@ -84,7 +84,7 @@ export const backupBlockers: Record<RestorePlan["blockers"][number], string> = {
   REMOTE_WRITE_UNCONFIRMED: "写入待核对", BACKUP_COLLECTION_ACTIVE: "备份含采集",
   BACKUP_MAIL_ACTIVE: "含待发邮件", BACKUP_MAINTENANCE_ACTIVE: "含待办维护",
   BACKUP_REMOTE_WRITE_UNCONFIRMED: "含未决写入", BACKUP_SOURCE_BLOCKED: "将阻断访问",
-  WEEKLY_WALLET_HISTORY_CHANGED: "缺额度历史",
+  WEEKLY_WALLET_HISTORY_CHANGED: "缺少周额度或放宽记录",
 };
 export const restoreReasons: Record<RestorePlan["reason"], string> = {
   READY: "请下载副本", RESTORE_BLOCKED: "预检被阻止", APPLYING: "恢复中",

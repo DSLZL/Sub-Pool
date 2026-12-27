@@ -92,40 +92,45 @@ type Capability struct {
 	Reason    string `json:"reason"`
 }
 type Configuration struct {
-	Revision               string       `json:"revision"`
-	Enabled                bool         `json:"enabled"`
-	FinancialEnabled       bool         `json:"financial_enabled"`
-	NativeSourceID         *string      `json:"native_source_id"`
-	NativeFinancialEnabled bool         `json:"native_financial_enabled"`
-	Channel                string       `json:"channel"`
-	From                   string       `json:"from"`
-	Recipient              string       `json:"recipient"`
-	SMTP                   SMTP         `json:"smtp"`
-	SecretSet              bool         `json:"secret_set"`
-	SecretStorageAvailable bool         `json:"secret_storage_available"`
-	Preferences            Preferences  `json:"preferences"`
-	DedupeSeconds          int          `json:"dedupe_seconds"`
-	SavedAt                *time.Time   `json:"saved_at"`
-	Capabilities           []Capability `json:"capabilities"`
+	Alerts                 []OperationPreference `json:"alerts"`
+	AlertsActive           bool                  `json:"alerts_active"`
+	Revision               string                `json:"revision"`
+	Enabled                bool                  `json:"enabled"`
+	FinancialEnabled       bool                  `json:"financial_enabled"`
+	NativeSourceID         *string               `json:"native_source_id"`
+	NativeFinancialEnabled bool                  `json:"native_financial_enabled"`
+	Channel                string                `json:"channel"`
+	From                   string                `json:"from"`
+	Recipient              string                `json:"recipient"`
+	SMTP                   SMTP                  `json:"smtp"`
+	SecretSet              bool                  `json:"secret_set"`
+	SecretStorageAvailable bool                  `json:"secret_storage_available"`
+	Preferences            Preferences           `json:"preferences"`
+	DedupeSeconds          int                   `json:"dedupe_seconds"`
+	SavedAt                *time.Time            `json:"saved_at"`
+	Capabilities           []Capability          `json:"capabilities"`
 }
 type storedConfig struct {
+	authority *operationAuthority
 	Configuration
 	secret         []byte
 	nativeSourceID *string
 }
 type SaveInput struct {
-	Revision         string      `json:"revision"`
-	Enabled          bool        `json:"enabled"`
-	FinancialEnabled bool        `json:"financial_enabled"`
-	ActivateNative   *string     `json:"activate_native_source_id,omitempty"`
-	Channel          string      `json:"channel"`
-	From             string      `json:"from"`
-	Recipient        string      `json:"recipient"`
-	SMTP             SMTP        `json:"smtp"`
-	Preferences      Preferences `json:"preferences"`
-	DedupeSeconds    int         `json:"dedupe_seconds"`
-	CredentialAction string      `json:"credential_action"`
-	Credential       string      `json:"credential"`
+	Alerts           []OperationPreference `json:"alerts,omitempty"`
+	ActivateAlerts   *string               `json:"activate_alerts_source_id,omitempty"`
+	Revision         string                `json:"revision"`
+	Enabled          bool                  `json:"enabled"`
+	FinancialEnabled bool                  `json:"financial_enabled"`
+	ActivateNative   *string               `json:"activate_native_source_id,omitempty"`
+	Channel          string                `json:"channel"`
+	From             string                `json:"from"`
+	Recipient        string                `json:"recipient"`
+	SMTP             SMTP                  `json:"smtp"`
+	Preferences      Preferences           `json:"preferences"`
+	DedupeSeconds    int                   `json:"dedupe_seconds"`
+	CredentialAction string                `json:"credential_action"`
+	Credential       string                `json:"credential"`
 }
 
 func validRevision(v string) bool {
@@ -159,7 +164,12 @@ func readConfig(ctx context.Context, tx pgx.Tx, lock string) (storedConfig, erro
 	var prefs []byte
 	err := tx.QueryRow(ctx, `SELECT revision::text,enabled,financial_enabled,native_source_id,channel,from_address,recipient_address,smtp_host,smtp_port,smtp_tls,smtp_username,secret,preferences,dedupe_seconds,saved_at FROM notification_config WHERE singleton`+lock).Scan(&c.Revision, &c.Enabled, &c.FinancialEnabled, &c.nativeSourceID, &c.Channel, &c.From, &c.Recipient, &c.SMTP.Host, &c.SMTP.Port, &c.SMTP.TLS, &c.SMTP.Username, &c.secret, &prefs, &c.DedupeSeconds, &c.SavedAt)
 	if err == nil {
-		err = json.Unmarshal(prefs, &c.Preferences)
+		var saved savedPreferences
+		err = json.Unmarshal(prefs, &saved)
+		c.Preferences, c.Alerts, c.authority = saved.Preferences, saved.Alerts, saved.Authority
+		if c.Alerts == nil {
+			c.Alerts = defaultOperations(c.DedupeSeconds)
+		}
 	}
 	c.SecretSet = len(c.secret) > 0
 	c.SavedAt = timeutil.UTC(c.SavedAt)
@@ -259,7 +269,7 @@ func (s *Service) GetConfiguration(ctx context.Context, token string) (Configura
 }
 func (s *Service) SaveConfiguration(ctx context.Context, token string, in SaveInput) (Configuration, error) {
 	if !s.validate(in) || in.ActivateNative != nil && (!validID(*in.ActivateNative) || !in.Enabled || !in.FinancialEnabled ||
-		!in.Preferences.BalanceLow && !in.Preferences.RecommendationChanged && !in.Preferences.EstimateChanged) {
+		!in.Preferences.BalanceLow && !in.Preferences.RecommendationChanged && !in.Preferences.EstimateChanged && !financialOperationSelected(in.Alerts)) {
 		return Configuration{}, auth.ErrInput
 	}
 	tx, e := s.pool.Begin(ctx)
@@ -310,7 +320,11 @@ func (s *Service) SaveConfiguration(ctx context.Context, token string, in SaveIn
 	if in.Enabled && !ready(c) {
 		return Configuration{}, auth.ErrInput
 	}
-	prefs, e := json.Marshal(in.Preferences)
+	settings, e := s.operationSettings(ctx, tx, token, old, in, available)
+	if e != nil {
+		return Configuration{}, e
+	}
+	prefs, e := json.Marshal(settings)
 	if e != nil {
 		return Configuration{}, e
 	}

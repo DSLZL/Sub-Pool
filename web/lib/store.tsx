@@ -153,10 +153,16 @@ function SessionAppProvider({ children }: { children: React.ReactNode }) {
     const storage = (event: StorageEvent) => {
       if (event.key === "sp.auth.invalidate") receive(event.newValue?.split(":")[0]);
     };
-    let lastFocus = Date.now(), alive = true;
+    let lastFocus = Date.now(), alive = true, hidden = document.visibilityState !== "visible";
+    const identity = window.setInterval(() => {
+      const current = controller.getSnapshot();
+      if (document.visibilityState === "visible" && current.status === "authenticated" && !current.busy) void controller.refresh();
+    }, 15_000);
     const focus = () => {
       const now = Date.now(), before = controller.getSnapshot();
-      if (document.visibilityState !== "visible" || before.busy || now - lastFocus < focusInterval) return;
+      if (document.visibilityState !== "visible") { hidden = true; return; }
+      if (before.busy || !hidden && now - lastFocus < focusInterval) return;
+      hidden = false;
       lastFocus = now;
       void controller.refresh().then(() => {
         const after = controller.getSnapshot();
@@ -179,6 +185,7 @@ function SessionAppProvider({ children }: { children: React.ReactNode }) {
     void controller.refresh();
     return () => {
       alive = false;
+      window.clearInterval(identity);
       stopObserving();
       controller.dispose();
       channel.current?.close(); channel.current = null;
@@ -237,4 +244,18 @@ export function useFocusRefresh(reload: () => void) {
     seen.current = focusRevision;
     reload();
   }, [focusRevision, reload]);
+}
+
+// Arm after each completed read, so a slow request never races a periodic replacement.
+export function useVisibleRead(result: unknown, delay = 5000) {
+  const { focusRevision } = useApp();
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    if (!result || document.visibilityState !== "visible") return;
+    const timer = window.setTimeout(() => {
+      if (document.visibilityState === "visible") setRevision(value => value + 1);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [result, focusRevision, delay]);
+  return `${focusRevision}:${revision}`;
 }

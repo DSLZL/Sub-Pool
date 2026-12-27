@@ -89,6 +89,77 @@ func TestMonitoringStatusUsesDurableLatestRunSuccessAndEarliestSchedule(t *testi
 	}
 }
 
+func TestMonitoringMinuteIntervalOnlyAfterScheduledSuccess(t *testing.T) {
+	s, db, token := setup(t)
+	ctx := context.Background()
+	server, upstream := monitoringServer(t)
+	c := save(t, s, token, server.URL)
+	a := passiveManaged(t, s, token, c, 2)
+	policy, err := s.GetMonitoringConfig(ctx, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.Enabled, policy.IntervalSeconds, policy.NearResetIntervalSeconds = true, 60, 60
+	if policy, err = s.UpdateMonitoringConfig(ctx, token, policy); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	s.clock = func() time.Time { return now }
+	schedule := func(want int) {
+		t.Helper()
+		conn, err := db.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan quotaSchedule
+		err = s.scheduleCollections(ctx, conn, &plan)
+		conn.Release()
+		if err != nil || plan.queued != want {
+			t.Fatalf("scheduled %d jobs, want %d: %v", plan.queued, want, err)
+		}
+		processQueued(t, s)
+	}
+	check := func(state string, wait time.Duration) {
+		t.Helper()
+		v, err := s.GetAccountObservation(ctx, token, a.ID)
+		if err != nil || v.LatestAttempt == nil || v.LatestAttempt.State != state ||
+			v.NextScheduledAt == nil || !v.NextScheduledAt.Equal(now.Add(wait)) {
+			t.Fatalf("expected %s and next at %v, got %+v at %v: %v", state, now.Add(wait), v.LatestAttempt, v.NextScheduledAt, err)
+		}
+	}
+	schedule(1)
+	check("succeeded", 50*time.Second)
+	now = now.Add(49 * time.Second)
+	schedule(0)
+	now = now.Add(time.Second)
+	if run := queueAccount(t, s, token, c, a.ID); run.Counts.Skipped != "1" {
+		t.Fatal("manual request bypassed cooldown", run)
+	}
+	check("skipped", 0)
+	schedule(1)
+	check("succeeded", 50*time.Second)
+	now = now.Add(time.Minute)
+	queueAccount(t, s, token, c, a.ID)
+	processQueued(t, s)
+	check("succeeded", time.Minute)
+	now = now.Add(time.Minute)
+	upstream.mode.Store(1)
+	schedule(1)
+	check("failed", time.Minute)
+	upstream.mode.Store(0)
+	now = now.Add(time.Minute)
+	schedule(1)
+	exec(t, db, `UPDATE collection_jobs SET retry_after=started_at+interval '90 seconds' WHERE account_id=$1 AND started_at=$2`, a.ID, now)
+	check("succeeded", 90*time.Second)
+	now = now.Add(90 * time.Second)
+	policy.IntervalSeconds, policy.NearResetEnabled = 120, false
+	if _, err = s.UpdateMonitoringConfig(ctx, token, policy); err != nil {
+		t.Fatal(err)
+	}
+	schedule(1)
+	check("succeeded", 2*time.Minute)
+}
+
 func TestMonitoringStatusHasNoScheduleWithoutCurrentCredentialsOrAuthority(t *testing.T) {
 	s, pool, token := setup(t)
 	ctx := context.Background()
@@ -119,7 +190,7 @@ func TestMonitoringStatusHasNoScheduleWithoutCurrentCredentialsOrAuthority(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = s.scheduleCollections(ctx, conn)
+	err = s.scheduleCollections(ctx, conn, &quotaSchedule{})
 	conn.Release()
 	if err != nil {
 		t.Fatal(err)

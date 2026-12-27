@@ -19,7 +19,13 @@ export const backupTables = [
   "weekly_wallet_issuance_phases", "weekly_wallet_issuances", "weekly_wallet_recommendations", "weekly_wallet_cycle_resolutions",
 ] as const;
 const retiredTables = new Set(["account_events", "pool_events", "pricing_events", "system_events", "usage_events", "wallet_automation"]);
-const currentTables = backupTables.filter(name => !retiredTables.has(name));
+const beforeManualIssuance = backupTables.filter(name => !retiredTables.has(name));
+const beforeAllowances = [...beforeManualIssuance, "manual_issuance_items"] as const;
+const allowanceTables = ["allowance_reserves", "allowance_rounds", "allowance_operations"] as const;
+const beforeReconciliation = [...beforeAllowances, ...allowanceTables] as const;
+const reconciliationTables = ["wallet_debts", "wallet_corrections"] as const;
+const beforeOperations = [...beforeReconciliation, ...reconciliationTables] as const;
+const currentTables = [...beforeOperations,"operation_incidents"] as const;
 const lightTableNames = new Set([
   "auth_users", "auth_api_keys", "connection_config", "connection_sources", "estimate_config", "managed_accounts",
   "monitoring_config", "notification_config", "observation_management", "participant_bindings", "participants",
@@ -58,17 +64,18 @@ const workerExclusions = z.tuple(workerExclusionItems);
 const projectionExclusionItems = [...workerExclusionItems, z.literal("usage_fact_projections"), z.literal("usage_projection_progress"), z.literal("weekly_observation_checkpoints"), z.literal("weekly_observation_projections")] as const;
 const projectionExclusions = z.tuple(projectionExclusionItems);
 const scheduledWalletExclusions = z.tuple([...projectionExclusionItems, z.literal("weekly_wallet_recommendation_queue")]);
-const tableCount = z.strictObject({ name: z.enum(backupTables), rows: count });
+const tableCount = z.strictObject({ name: z.enum([...backupTables, "manual_issuance_items", ...allowanceTables, ...reconciliationTables,"operation_incidents"]), rows: count });
 const matchingTables = (values: { name: string }[], names: readonly string[]) => values.length === names.length && values.every((table, i) => table.name === names[i]);
 export const backupManifest = z.strictObject({
   format: z.enum([backupFileFormat, backupStreamV2Format, backupStreamFormat]), scope: scope.optional(),
   source_cutoff: timestamp, include_secrets: z.boolean(), schema_fingerprint: fingerprint,
-  rows: count, tables: z.array(tableCount).max(backupTables.length), excluded: z.union([exclusions, streamExclusions, workerExclusions, projectionExclusions, scheduledWalletExclusions]),
+  rows: count, tables: z.array(tableCount).max(currentTables.length), excluded: z.union([exclusions, streamExclusions, workerExclusions, projectionExclusions, scheduledWalletExclusions]),
 }).refine(v => {
   if (v.tables.reduce((sum, table) => sum + BigInt(table.rows), 0n) !== BigInt(v.rows)) return false;
   if (v.format === backupStreamFormat) {
     return v.excluded.at(-1) === "weekly_wallet_recommendation_queue" && v.scope !== undefined
-      && matchingTables(v.tables, v.scope === "light" ? currentLightTables : currentTables);
+      && (v.scope === "light" ? matchingTables(v.tables, currentLightTables)
+      : matchingTables(v.tables, currentTables) || matchingTables(v.tables, beforeOperations) || matchingTables(v.tables, beforeReconciliation) || matchingTables(v.tables, beforeAllowances) || matchingTables(v.tables, beforeManualIssuance));
   }
   if (v.format === backupStreamV2Format) {
     return v.excluded.length !== 4 && v.scope !== undefined && (v.scope === "light" ? matchingTables(v.tables, lightTables)
@@ -104,6 +111,10 @@ export const restorePlan = z.strictObject({
   && (v.state !== "blocked" || v.blockers.length > 0)
   && (v.source.format === backupFileFormat || v.source_bytes !== undefined)
   && (v.source.scope === "light" ? matchingTables(v.cleared_tables ?? [], currentClearedTables)
+      || matchingTables(v.cleared_tables ?? [], beforeOperations.filter(name => !lightTableNames.has(name)))
+    || matchingTables(v.cleared_tables ?? [], beforeReconciliation.filter(name => !lightTableNames.has(name)))
+    || matchingTables(v.cleared_tables ?? [], beforeAllowances.filter(name => !lightTableNames.has(name)))
+    || matchingTables(v.cleared_tables ?? [], beforeManualIssuance.filter(name => !lightTableNames.has(name)))
     || v.source.format === backupStreamV2Format && v2ClearedTableSets.some(tables => matchingTables(v.cleared_tables ?? [], tables))
     : !v.cleared_tables?.length)
   && (!v.before_downloaded || v.state === "ready" && !!v.before_archive_id));

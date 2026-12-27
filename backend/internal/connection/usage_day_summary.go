@@ -22,19 +22,19 @@ func buildUsageDaySummary(ctx context.Context, tx pgx.Tx) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	// Keep identical instants together, with smaller pieces for clipped reads and 4,096-fact blocks.
+	// Keep equal instants together. Eight 512-fact pieces per block bound both JSON fanout and raw edge reads.
 	_, err = tx.Exec(ctx, `WITH facts AS MATERIALIZED (
-		SELECT (rank() OVER (ORDER BY p.created_seconds,p.created_nanoseconds)-1)/128 AS part,
+		SELECT (rank() OVER (ORDER BY p.created_seconds,p.created_nanoseconds)-1)/512 AS part,
 			(p.created_seconds-$2::bigint)*1000000000+p.created_nanoseconds AS instant,
 			a.participant_id,a.basis,`+strings.Join(usageMeasures, ",")+`
 		FROM usage_fact_projections p JOIN usage_attributions a USING(capture_id,upstream_id)
 		WHERE p.capture_id=$1 AND p.created_seconds >= $2::bigint AND p.created_seconds < $2::bigint+86400
 	), groups AS MATERIALIZED (
-		SELECT part/32 AS block,part,participant_id,basis,count(*) AS request_count,`+usageSummaryMeasures()+`
-		FROM facts GROUP BY GROUPING SETS ((participant_id,basis),(part/32,participant_id,basis),(part/32,part,participant_id,basis))
+		SELECT part/8 AS block,part,participant_id,basis,count(*) AS request_count,`+usageSummaryMeasures()+`
+		FROM facts GROUP BY GROUPING SETS ((participant_id,basis),(part/8,participant_id,basis),(part/8,part,participant_id,basis))
 	), bounds AS (
-		SELECT part/32 AS block,part,min(instant) AS low,max(instant) AS high
-		FROM facts GROUP BY GROUPING SETS ((part/32),(part/32,part))
+		SELECT part/8 AS block,part,min(instant) AS low,max(instant) AS high
+		FROM facts GROUP BY GROUPING SETS ((part/8),(part/8,part))
 	), segments AS (
 		SELECT b.block,b.part IS NULL AS whole_block,b.low,b.high,
 			lead(b.low,1,86400000000000) OVER (PARTITION BY b.part IS NULL ORDER BY b.low) AS next,s.summary
@@ -209,11 +209,14 @@ func usageSegmentSummarySource(scope, participantFilter string) string {
 }
 
 func usageSegmentEdgeSource(scope, participantFilter string) string {
+	// Look up only the clipped facts. A hash join can read a whole day's attributions for a single edge.
 	return `SELECT c.account_id,clipped.participant_id,clipped.basis,clipped.participant_id IS NOT NULL AS assigned,
 		target.bucket,clipped.request_count,` + strings.Join(usageMeasures, ",") + `
 		FROM edge_spans target JOIN usage_captures c ON c.id=target.id
 		CROSS JOIN LATERAL (SELECT a.participant_id,a.basis,count(*) AS request_count,` + usageSummaryMeasures() + `
-			FROM usage_fact_projections p JOIN usage_attributions a USING(capture_id,upstream_id)
+			FROM usage_fact_projections p
+			CROSS JOIN LATERAL (SELECT participant_id,basis FROM usage_attributions
+				WHERE capture_id=p.capture_id AND upstream_id=p.upstream_id LIMIT 1) a
 			WHERE p.capture_id=target.id
 				AND (p.created_seconds,p.created_nanoseconds)>=(target.day+lower(target.span)/1000000000,(lower(target.span)%1000000000)::integer)
 				AND (p.created_seconds,p.created_nanoseconds)<(target.day+upper(target.span)/1000000000,(upper(target.span)%1000000000)::integer)

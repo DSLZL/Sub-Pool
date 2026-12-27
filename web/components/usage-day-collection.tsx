@@ -70,10 +70,10 @@ function UsageDayControls({ account, connectionRevision, start, end, onChange }:
     const read = async () => {
       const mutation = ticket.mutation;
       try {
-        if (ticket.busy) return;
+        if (ticket.busy || document.visibilityState !== "visible") return;
         const result = await createUsageClient(window.location.origin).dayStatus(input, { signal: ticket.abort.signal });
         if (request.current !== ticket || mutation !== ticket.mutation) return;
-        const signature = JSON.stringify(result.days.map(day => [day.day, day.state, day.records, day.completed_at]));
+        const signature = JSON.stringify(result.days.map(day => [day.day, day.state, day.records, day.completed_at, day.covered_through]));
         const changed = ticket.previous !== null && ticket.previous !== signature;
         ticket.previous = signature;
         setDays(result.days);
@@ -141,6 +141,7 @@ function UsageDayControls({ account, connectionRevision, start, end, onChange }:
         const reason = reasons[day.reason] ?? (day.state === "waiting" || day.state === "blocked" ? day.reason : null);
         return <li key={day.day}>{day.day} UTC · {labels[day.state]} · {day.records} / {day.total ?? "未知"} 条
           {reason && " · " + reason}
+          {day.covered_through && <> · 已覆盖至 {displayTime(day.covered_through, displayTimezone)}</>}
           {day.state === "waiting" && day.next_attempt_at ? " · " + displayTime(day.next_attempt_at, displayTimezone) : ""}
         </li>;
       })}

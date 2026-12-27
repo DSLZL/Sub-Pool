@@ -6,7 +6,7 @@ import { failureText, randomRequestID } from "./request-id";
 import { createWalletApplicationsClient, createWalletsClient } from "@sub-pool/contracts/client";
 import type { WalletView } from "@sub-pool/contracts/wallets";
 import type { WalletApplication } from "@sub-pool/contracts/wallet-applications";
-import { useApp, useFocusRefresh } from "./store";
+import { useApp, useVisibleRead } from "./store";
 import { connectionFailure } from "./connection-data";
 import { readWalletData, readWalletHistory, readWalletOperationPage, readWalletRequests, WalletReadError, walletOperation, walletRow, type WalletData, type WalletHistory, type WalletOperationFilter } from "./wallets-data";
 import { canAdjustNativeWallet, nativeAdjustmentInput, checkNativeAdjustmentReceipt, canReconcileWallet, checkReconciliationReceipt, walletReadInput, checkWalletRefreshReceipt } from "./wallet-actions";
@@ -41,14 +41,15 @@ export function useWalletData(operationFilter: WalletOperationFilter | null = nu
     mounted.current = true;
     return () => { mounted.current = false; ticket.current++; detailAbort.current.abort(); writer.current?.abort.abort(); };
   }, [reload]);
-  useFocusRefresh(reload);
+  const liveRead = useVisibleRead(allowed && !mutation.action && state.key === key && (state.ready || state.error) && state);
+  useEffect(closeDetail, [closeDetail, key]);
   useEffect(() => {
     writer.current?.abort.abort(); writer.current = null; uncertain.current = [];
     setMutation({ owner, action: null, error: null, notice: null });
   }, [owner]);
   useEffect(() => {
     let alive = true; const abort = new AbortController();
-    closeDetail(); setState({ key, data: empty, ready: false, error: null });
+    setState(previous => previous.key === key ? previous : { key, data: empty, ready: false, error: null });
     if (allowed) void (async () => {
       try {
         const data = await readWalletData(createWalletsClient(window.location.origin), createWalletApplicationsClient(window.location.origin), isAdmin, abort.signal, walletAfter);
@@ -56,6 +57,11 @@ export function useWalletData(operationFilter: WalletOperationFilter | null = nu
           uncertain.current = uncertain.current.filter(intent => intent.owner !== owner || !data.operations.some(row =>
             row.participant_id === intent.participant && row.details?.input.request_id === intent.request));
           setState({ key, data, ready: true, error: null });
+          setDetail(previous => {
+            if (previous?.key !== key || previous.kind !== "participant") return previous;
+            const participant = data.wallets.find(row => row.participant_id === previous.participant?.participant_id);
+            return participant ? { ...previous, participant } : null;
+          });
           if (!writer.current) setMutation(previous => previous.owner === owner ? { ...previous,
             error: uncertain.current.some(intent => intent.owner === owner) ? `请核对 ${glossary.adjustmentRecords}。` : null } : previous);
         }
@@ -67,7 +73,7 @@ export function useWalletData(operationFilter: WalletOperationFilter | null = nu
       }
     })();
     return () => { alive = false; abort.abort(); };
-  }, [key, owner, allowed, isAdmin, closeDetail, refreshSession, walletAfter]);
+  }, [key, owner, allowed, isAdmin, refreshSession, walletAfter, liveRead]);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -218,6 +224,9 @@ export function useWalletData(operationFilter: WalletOperationFilter | null = nu
     inspectOperation: (id: string) => inspect("operation", id),
     prepareApplication: (id: string) => inspect("apply", id),
     canApply: (view: WalletView) => isAdmin && visible && state.ready && !busy && !blocked(view.participant_id)
+      && data.wallets.some(current => current.participant_id === view.participant_id && current.binding_id === view.binding_id
+        && current.participant_revision === view.participant_revision && current.connection_revision === view.connection_revision
+        && current.latest_read?.id === view.latest_read?.id)
       && canAdjustNativeWallet(view, data.operations),
     apply: (nativeDelta?: string) => mutate("apply", nativeDelta), reconcile: () => mutate("reconcile"),
     closeDetail, reload,

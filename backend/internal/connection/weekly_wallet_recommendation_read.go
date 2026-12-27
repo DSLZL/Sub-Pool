@@ -79,7 +79,7 @@ func (s *Service) readSavedWeeklyWalletRecommendation(ctx context.Context, tx pg
 		return out, nil
 	}
 	if proposal := saved.Result.Proposal; proposal != nil {
-		if saved.MoneyScale != estimation.MoneyScale {
+		if saved.MoneyScale != estimation.MoneyScale || saved.Basis.SettlementVersion != weeklySettlementVersion {
 			out.State = "stale"
 			return out, nil
 		}
@@ -119,7 +119,7 @@ func (s *Service) readSavedWeeklyWalletRecommendation(ctx context.Context, tx pg
 			proposal.Basis = &basis
 			if reclaim := proposal.Issuance.Reclaim; reclaim != nil && reclaim.Amount != "0" {
 				expires := generated.Add(time.Duration(env.policy.StaleAfterSeconds) * time.Second)
-				proposal.ReclaimConfirmation, err = s.sealWeeklyReclaim(env.member.Binding.SourceID, basis, reclaim.Amount, saved.LastIssuance, expires)
+				proposal.ReclaimConfirmation, err = s.sealWeeklyReclaim(env.member.Binding.SourceID, basis, proposal.Issuance, saved.LastIssuance, expires)
 				if err != nil {
 					return out, err
 				}

@@ -262,7 +262,7 @@ func TestNativeWeeklyCollectorDurablePaginationAndManagedRefresh(t *testing.T) {
 	}
 	step := func() {
 		t.Helper()
-		collectWeeklyTestRound(t, s, ctx, a.ID)
+		collectWeeklyTestRound(t, s, ctx, "")
 	}
 	retry := func() {
 		exec(t, db, `UPDATE native_weekly_estimates SET retry_at=now()-interval '1 minute' WHERE result IS NULL`)
@@ -763,6 +763,24 @@ func TestNativeWeeklyAndWalletShareScopedCostRepairs(t *testing.T) {
 		t.Fatalf("standard cost repair disturbed the other day: %+v", v)
 	}
 	oldEstimate := weekly().Latest.ID
+	saved, err := s.Save(ctx, token, SaveInput{Revision: c.Revision, BaseURL: server.URL, CredentialAction: "keep"})
+	if err != nil || saved.SourceChanged {
+		t.Fatal("same upstream", err)
+	}
+	c = saved.Configuration
+	collectObservation(t, s, db, token, c, a)
+	beforeSecond = readsSecond.Load()
+	if _, err = s.QueueUsageDays(ctx, token, UsageCaptureInput{
+		AccountReadInput: readInput(a, c), StartAt: second.Format(time.RFC3339), EndAt: second.AddDate(0, 0, 1).Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		due(second)
+	}
+	if v := weekly(); readsSecond.Load() == beforeSecond || v.Latest == nil || v.Latest.ID != oldEstimate || v.Latest.ConnectionRevision == c.Revision {
+		t.Fatalf("rechecking identical costs after a connection save replaced the estimate: %+v", v.Latest)
+	}
 	beforeFirst := readsFirst.Load()
 	fixedActual.Store(true)
 	due(second)

@@ -63,8 +63,11 @@ func TestHelpCatalogProjectsCurrentGrantsBeforeReturningContent(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
 	catalog, err := f.s.Catalog(ctx, f.token)
-	if err != nil || len(catalog.Guides) != 10 || len(catalog.Announcements) != 3 {
+	if err != nil || len(catalog.Guides) != 11 || len(catalog.Announcements) != 3 {
 		t.Fatal("admin catalogue unavailable", err)
+	}
+	if guide := catalog.Guides[6]; guide.ID != "reconciliation" || guide.Audience != "admin" {
+		t.Fatal("wallet corrections must be documented for administrators")
 	}
 	if catalog.Announcements[0].ID != "native-safety-v1" {
 		t.Fatal("latest operational announcement unavailable")

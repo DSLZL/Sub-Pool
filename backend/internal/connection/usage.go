@@ -16,8 +16,9 @@ const usagePageSize = 100
 
 type UsageCaptureInput struct {
 	AccountReadInput
-	StartAt string `json:"start_at"`
-	EndAt   string `json:"end_at"`
+	StartAt   string `json:"start_at"`
+	EndAt     string `json:"end_at"`
+	Immediate bool   `json:"immediate,omitempty"`
 }
 
 type UsageCapture struct {

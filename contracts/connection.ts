@@ -18,6 +18,7 @@ export const capabilityCheck = z.strictObject({
   reason: z.enum([
     "NOT_CONFIGURED", "VERIFIED_READ", "INVALID_RESPONSE", "NETWORK_ERROR", "TIMEOUT", "REDIRECT_REFUSED",
     "UPSTREAM_ERROR", "UNAUTHORIZED", "FORBIDDEN", "COMPLIANCE_REQUIRED", "ROUTE_UNAVAILABLE", "RATE_LIMITED",
+    "UPSTREAM_BUDGET_UNAVAILABLE", "UPSTREAM_BUDGET_CONFIGURATION",
     "MODE_REQUIRES_JWT", "VERSION_UNVERIFIED", "MODE_PROBE_EMPTY", "MODE_PROBE_REQUIRED",
     "NO_VISIBLE_RESOURCE", "NO_VERIFIED_ADMIN_READ", "ACCOUNT_CHECK_REQUIRED", "WRITE_NOT_PROBED", "PRICING_CHECK_REQUIRED",
     "PRICING_FIELDS_UNREPORTED", "VERIFIED_PASSIVE_QUOTA", "QUOTA_IDENTITY_UNVERIFIED", "QUOTA_WINDOW_UNVERIFIED", "QUOTA_SNAPSHOT_STALE",
@@ -31,6 +32,9 @@ export const capabilityCheck = z.strictObject({
   if (reason === "MODE_PROBE_EMPTY") return id === "run_mode" && state === "failed" && http_status === 200 && evidence === undefined;
   if (reason === "MODE_PROBE_REQUIRED") return id === "run_mode" && state === "unverified" && evidence === undefined;
   const controlledWrite = id === "wallet.write" || id === "scheduling.write" || id === "pricing.write";
+  if (reason === "UPSTREAM_BUDGET_UNAVAILABLE" || reason === "UPSTREAM_BUDGET_CONFIGURATION") {
+    return !controlledWrite && state === "failed" && http_status === null && latency_ms === null && evidence === undefined;
+  }
   if (reason === "VERIFIED_WRITE") return controlledWrite && state === "available" && !!evidence
     && evidence.account_revision === undefined && http_status === null && latency_ms === null;
   if (reason === "VERIFIED_PASSIVE_QUOTA") return id === "quota.read" && state === "available" && !!evidence?.account_revision;

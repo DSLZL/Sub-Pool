@@ -82,6 +82,14 @@ test("weekly issuance validates positive split, optional balances and first-week
   const proposal = { basis: "a".repeat(64), period_end: end, delta: issuance.amount, issuance };
   const recommendation = { participant_id: id(3), pool: { id: id(5), name: "Local pool" }, state: "ready", proposal };
   assert.ok(poolsOutputs.weeklyWalletRecommendation.safeParse(recommendation).success);
+  const settlement = { cutoff: "2026-11-04T12:00:00Z", spent: "10", advance_spent: "10", advance_remaining: "10", historical_offset: "0" };
+  const split = (terms: typeof settlement) => ({ ...issuance, contributions: [{ ...issuance.contributions[0], settlement: terms }] });
+  const parsed = poolsOutputs.weeklyWalletRecommendation.parse({ ...recommendation, proposal: { ...proposal, issuance: split(settlement) } });
+  assert.deepEqual(parsed.proposal, { ...proposal, issuance: split(settlement) });
+  assert.ok(poolsOutputs.weeklyWalletSettlement.safeParse({ ...receipt, issuance: split(settlement) }).success);
+  for (const invalid of [{ spent: "9" }, { advance_remaining: "20" }, { cutoff: end }, { historical_offset: "-1" }]) {
+    assert.equal(poolsOutputs.weeklyWalletSettlement.safeParse({ ...receipt, issuance: split({ ...settlement, ...invalid }) }).success, false);
+  }
   const blocked = { ...proposal, basis: null, blocked_reason: "WRITE_PREFLIGHT_STALE" };
   assert.deepEqual(poolsOutputs.weeklyWalletRecommendation.parse({ ...recommendation, proposal: blocked }).proposal, blocked);
   assert.equal(poolsOutputs.weeklyWalletRecommendation.safeParse({

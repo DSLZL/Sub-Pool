@@ -71,18 +71,21 @@ export const consoleRoutes: ReadonlyMap<string, Readonly<Route>> = routes;
 
 // Body budgets. Full pool contracts carry up to 10,000 names; member and history pages keep the usual bound.
 const exactResponseLimits = new Map<string, number>([
-  ...["wallets/get", "wallets/history", "wallets/refresh", "estimates/current", "console/overview", "temporary/round", "temporary/rights",
+  ...["wallets/get", "wallets/history", "wallets/refresh", "wallets/breakdown", "estimates/current", "console/overview", "console/operations", "temporary/round", "temporary/rights",
     "participants/usage/view", "participants/usage/window", "participants/usage/history", "participants/usage/recorded"].map(path => ["/api/v1/" + path, 32 * MiB] as const),
   ...["pools/create", "pools/update", "pools/disable", "pools/get", "pools/contract"].map(path => ["/api/v1/" + path, 16 * MiB] as const),
   ["/api/v1/backups/list", MiB],
 ]);
 const domainResponseLimits: [prefix: string, bytes: number][] = [
+  ["/api/v1/pools/manual-issuance/", 32 * MiB],
+  ["/api/v1/temporary/allowances/", 32 * MiB],
   ["/api/v1/maintenance/", 8 * MiB], ["/api/v1/temporary/", 8 * MiB], ["/api/v1/pricing/", 4 * MiB],
   ...["participants", "pools", "observations", "estimates", "wallets", "wallet-applications", "notifications"].map(domain => ["/api/v1/" + domain + "/", MiB] as [string, number]),
   ["/api/v1/auth/", 8192],
 ];
 const responseLimit = (path: string) => exactResponseLimits.get(path) ?? domainResponseLimits.find(([prefix]) => path.startsWith(prefix))?.[1] ?? 256 * 1024;
-const poolWrites = ["/api/v1/pools/create", "/api/v1/pools/update"];
+const poolWrites = ["/api/v1/pools/create", "/api/v1/pools/update", "/api/v1/pools/manual-issuance/plan", "/api/v1/pools/manual-issuance/sources",
+  "/api/v1/temporary/allowances/preview", "/api/v1/temporary/allowances/create"];
 const requestLimit = (path: string) => poolWrites.includes(path) ? 2 * MiB
   : path.startsWith("/api/v1/auth/") || path === "/api/v1/connection/write-grants/update" || path === backupDownload ? 4096 : 65536;
 

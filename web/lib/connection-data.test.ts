@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { ORPCError } from "@orpc/client";
 import type { ManagedAccount } from "@sub-pool/contracts/accounts";
 import type { CapabilityCheck, ConnectionConfiguration, ConnectionWriteGrants, Discovery } from "@sub-pool/contracts/connection";
-import { checkDetails, checkSummary, checkText, connectionFailure, displayTime, monitoringDraft, monitoringSave, readConnectionImpact, readDiscoveredPages, readManagedPages, sourceWriteAvailability } from "./connection-data";
+import { checkDetails, checkSummary, checkText, connectionFailure, displayTime, minutePlan, monitoringDraft, monitoringSave, readConnectionImpact, readDiscoveredPages, readManagedPages, sourceWriteAvailability } from "./connection-data";
 
 const id = "a".repeat(21) + "A", other = "b".repeat(21) + "A", stamp = "2026-11-06T01:02:03Z";
 
@@ -67,6 +67,9 @@ test("diagnostics display readable versions and live mode probe feedback", () =>
   assert.equal(checkSummary({ ...version, reason: "VERIFIED_READ" }, "dev-preview+local"), "Sub2API 版本 dev-preview+local");
   assert.match(checkText({ ...version, id: "run_mode", reason: "MODE_PROBE_REQUIRED", state: "unverified" }), /重新测试连接/);
   assert.match(checkText({ ...version, id: "run_mode", reason: "MODE_PROBE_EMPTY", state: "failed" }), /未返回模型/);
+  const denied = { ...version, id: "accounts.read", state: "failed", http_status: null, latency_ms: null } as const;
+  assert.match(checkText({ ...denied, reason: "UPSTREAM_BUDGET_UNAVAILABLE" }), /稍后重试/);
+  assert.match(checkText({ ...denied, reason: "UPSTREAM_BUDGET_CONFIGURATION" }), /核对配置/);
 });
 
 test("capability details preserve write evidence while the summary describes the result", () => {
@@ -87,6 +90,12 @@ test("all monitoring preferences round-trip exact saved seconds and submit the c
     near_reset_interval_seconds: 61, stale_warnings_enabled: true, saved_at: stamp };
   const { saved_at: _savedAt, ...input } = policy;
   assert.deepEqual(monitoringSave(policy, monitoringDraft(policy)), input);
+  const draft = monitoringDraft({ ...policy, usage_enabled: false, usage_interval_seconds: 307 });
+  const preview = minutePlan(draft);
+  assert.equal(monitoringSave(policy, draft).usage_interval_seconds, 307);
+  assert.deepEqual(monitoringSave(policy, preview), { ...input, interval_seconds: 60, usage_enabled: false,
+    usage_interval_seconds: 60, near_reset_interval_seconds: 60 });
+  assert.equal(minutePlan({ ...draft, stale: "0.5" }).stale, "1");
   const edited = monitoringSave(policy, { ...monitoringDraft(policy), enabled: true, interval: "5", stale: "15",
     refreshOnChange: true, boost: true, nearLead: "12", nearInterval: "1", staleWarnings: false });
   assert.deepEqual(edited, { revision: "7", enabled: true, interval_seconds: 300, stale_after_seconds: 900,

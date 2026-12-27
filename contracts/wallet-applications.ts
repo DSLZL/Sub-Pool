@@ -125,7 +125,9 @@ const simulatedApplication = z.strictObject({
   return ["SIMULATION_TARGET_UNAVAILABLE", "SIMULATION_WRITE_UNAVAILABLE", "SIMULATION_UNRESOLVED_APPLICATION", "ZERO_TARGET_PENDING", "RECOMMENDATION_STALE", "SIMULATION_PRECONDITION_CHANGED"].includes(value.reason) && proof === undefined;
 });
 const nativeAdjustmentRejections = ["NATIVE_WALLET_PRECONDITION_CHANGED", "NATIVE_WALLET_WRITE_UNAVAILABLE",
-  "NATIVE_WALLET_INSUFFICIENT_BALANCE", "SOURCE_WRITE_GRANT_REQUIRED", "UPSTREAM_WRITES_DISABLED", "UPSTREAM_BUSY"] as const;
+  "NATIVE_WALLET_INSUFFICIENT_BALANCE", "SOURCE_WRITE_GRANT_REQUIRED", "UPSTREAM_WRITES_DISABLED", "UPSTREAM_BUSY",
+  // Older undispatched requests retained the upstream admission reason.
+  "RATE_LIMITED", "UPSTREAM_BUDGET_UNAVAILABLE", "UPSTREAM_BUDGET_CONFIGURATION", "TIMEOUT", "INVALID_RESPONSE"] as const;
 const nativeAdjustmentReasons = ["NATIVE_WALLET_ADJUST_PENDING", "NATIVE_WALLET_ADJUSTED", "NATIVE_WALLET_WRITE_UNCONFIRMED",
   ...nativeAdjustmentRejections] as const;
 const nativeMoney = walletRead.shape.balance.shape.value.unwrap();
@@ -139,6 +141,10 @@ const nativeAdjustmentReceipt = z.strictObject({
     actor_id: objectID, input: nativeWalletApplicationInput, upstream_user_id: revision,
     evaluated_basis_hash: hash, recommendation_basis_hash: hash.nullable(), reasons: z.array(z.enum(nativeAdjustmentReasons)).length(1),
     native_adjustment: z.strictObject({
+      search: z.strictObject({
+        pages: z.number().int().nonnegative(), records: z.number().int().nonnegative(), first_id: revision.optional(), last_id: revision.optional(),
+        limit: z.enum(["unavailable", "pagination", "invalid", "conflict", "not_found", "balance_unavailable"]).optional(),
+      }).optional(),
       balance_before: nativeMoney.nullable(), balance_after: nativeMoney.nullable(), ledger_id: revision.optional(), weekly_issuance: z.literal(true).optional(),
       weekly_target: nativeMoney.optional(), weekly_reclaim: nativeMoney.refine(value => !value.startsWith("-")).optional(),
       weekly_available_after: nativeMoney.optional(),
@@ -183,18 +189,60 @@ const page = z.strictObject({
       && at !== null && (start === null || at >= start) && (end === null || at < end);
   }) && (value.next_after === null || value.requests.at(-1)?.id === value.next_after);
 });
+const recordRef = z.string().min(1).max(160);
+const historyMoney = z.string().regex(/^-?\d+(?:\.\d+)?$/);
+const correctionKind = z.enum(["credit", "recover", "waive"]);
+const correctionInput = z.strictObject({
+  record: recordRef, origin: recordRef, amount: nativeWalletDelta.refine(v => !v.startsWith("-") && !/\.\d{3}/.test(v)),
+  reason: z.string().trim().min(1).max(512),
+});
+const correctionReceipt = z.strictObject({
+  id: objectID, at: timestamp, actor: objectID, kind: correctionKind, amount: historyMoney, reason: z.string(),
+  state: z.enum(["applied", "not_dispatched", "pending", "unknown"]), application_id: revision.optional(), ledger_id: revision.optional(),
+}).refine(r => r.kind === "waive" ? r.state === "applied" && !r.application_id && !r.ledger_id
+  : !!r.application_id && (r.state === "applied") === !!r.ledger_id);
+const historyLine = z.strictObject({
+  origin: recordRef, pool_id: emptyOrID, account_id: emptyOrID, period_end: timestamp, phase: z.string(), contract_id: revision.optional(),
+  gross: historyMoney.optional(), spent: historyMoney.optional(), advance_spent: historyMoney.optional(), offset: historyMoney.optional(),
+  expected: historyMoney.optional(), actual: historyMoney.optional(), recovered: historyMoney.optional(), principal: historyMoney.optional(), paid: historyMoney.optional(),
+  difference: historyMoney.optional(), handled: historyMoney, remaining: historyMoney.optional(), action: correctionKind.optional(),
+  evidence: z.array(z.string()).optional(), decisions: z.array(correctionReceipt).optional(), findings: z.array(z.string()),
+});
+const historyEntry = z.strictObject({
+  id: recordRef, at: timestamp, participant_id: objectID, name: z.string(), binding: revision, source_id: objectID,
+  state: z.enum(["unknown", "not_dispatched", "zero", "confirmed", "local"]), version: z.number().int().nonnegative(),
+  application_id: revision.optional(), ledger_id: revision.optional(), net: historyMoney.optional(), corrected_net: historyMoney.optional(), lines: z.array(historyLine),
+}).refine(r => (r.state !== "unknown" || !r.net && r.lines.every(l => !l.action)) && (r.state !== "confirmed" || !!r.application_id && !!r.ledger_id && !!r.net));
+export const historyQuery = z.strictObject({
+  record: recordRef.optional(),
+  participant_id: emptyOrID, pool_id: emptyOrID, start_at: emptyOrTime, end_at: emptyOrTime,
+  after: z.string().max(160), limit: z.number().int().min(1).max(100),
+}).refine(({ pool_id: _, record: _record, ...query }) => walletApplicationQuery.safeParse({ ...query, after: "0" }).success);
+const history = z.strictObject({ entries: z.array(historyEntry).max(100), next_after: recordRef.nullable() })
+  .refine(p => new Set(p.entries.map(r => r.id)).size === p.entries.length && (!p.next_after || p.next_after === p.entries.at(-1)?.id));
+const confirmation = correctionInput.extend({ id: objectID, basis: hash });
+const correctionPreview = confirmation.extend({
+  kind: correctionKind, limit: historyMoney, original: historyLine, balance: historyMoney.optional(), frozen: historyMoney.optional(),
+  protected: historyMoney.optional(), captures: z.array(z.string()).optional(), usage_cutoff: timestamp.optional(),
+}).refine(p => p.kind === p.original.action && p.origin === p.original.origin);
+export type WalletHistoryEntry = z.infer<typeof historyEntry>;
+export type WalletHistoryPage = z.infer<typeof history>;
+export type CorrectionPreview = z.infer<typeof correctionPreview>;
 const base = oc.errors({
   BAD_REQUEST: { status: 400, data: authErrorData }, UNAUTHORIZED: { status: 401, data: authErrorData }, FORBIDDEN: { status: 403, data: authErrorData }, SOURCE_BLOCKED: { status: 403, data: authErrorData },
   NOT_FOUND: { status: 404, data: authErrorData }, CONFLICT: { status: 409, data: authErrorData }, CONNECTION_NOT_CONFIGURED: { status: 409, data: authErrorData },
   CONNECTION_REVERIFICATION_REQUIRED: { status: 409, data: authErrorData },
   TOO_MANY_REQUESTS: { status: 429, data: authErrorData }, INTERNAL_SERVER_ERROR: { status: 500, data: authErrorData },
 });
-export const walletApplicationsOutputs = { request: nativeApplication, adjust: nativeAdjustmentReceipt, reconcile: reconciledApplication, get: walletApplication, list: page };
+export const walletApplicationsOutputs = { request: nativeApplication, adjust: nativeAdjustmentReceipt, reconcile: reconciledApplication, get: walletApplication, list: page, history, correctionPreview, correct: correctionReceipt };
 export const walletApplicationsContract = {
   request: base.route({ method: "POST", path: "/api/v1/wallet-applications/request" }).input(walletApplicationInput).output(nativeApplication),
   adjust: base.route({ method: "POST", path: "/api/v1/wallet-applications/adjust" }).input(nativeWalletApplicationInput).output(nativeAdjustmentReceipt),
   reconcile: base.route({ method: "POST", path: "/api/v1/wallet-applications/reconcile" }).input(z.strictObject({ id: revision })).output(reconciledApplication),
   get: base.route({ method: "POST", path: "/api/v1/wallet-applications/get" }).input(z.strictObject({ id: revision })).output(walletApplication),
   list: base.route({ method: "POST", path: "/api/v1/wallet-applications/list" }).input(walletApplicationQuery).output(page),
+  history: base.route({ method: "POST", path: "/api/v1/wallet-applications/history" }).input(historyQuery).output(history),
+  correctionPreview: base.route({ method: "POST", path: "/api/v1/wallet-applications/correction-preview" }).input(correctionInput).output(correctionPreview),
+  correct: base.route({ method: "POST", path: "/api/v1/wallet-applications/correct" }).input(confirmation.extend({ debit: z.boolean() })).output(correctionReceipt),
 };
 export type WalletApplication = z.infer<typeof walletApplication>;

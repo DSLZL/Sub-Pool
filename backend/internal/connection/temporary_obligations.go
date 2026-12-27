@@ -33,7 +33,9 @@ func temporaryObligations(ctx context.Context, tx pgx.Tx, source *string, partic
  SELECT r.id FROM rounds r LEFT JOIN temporary_exits x ON x.round_id=r.id
  WHERE r.started_at<=checked.instant AND r.deadline>checked.instant
  AND (x.round_id IS NULL OR x.exited_at>checked.instant)
- ), EXISTS(
+ ), EXISTS(SELECT 1 FROM allowance_rounds
+ WHERE next_check IS NOT NULL AND ($1::text IS NULL OR source_id=$1)
+ AND ($2::text[] IS NULL OR participants && $2)) OR EXISTS(
  SELECT 1 FROM rights WHERE (period->>'end_at')::timestamptz>checked.instant
  AND ($2::text[] IS NULL OR participant_id=ANY($2))
  GROUP BY account_id,participant_id,period HAVING sum(delta)<>0

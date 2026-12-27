@@ -24,6 +24,11 @@ export function useConnectionConsole() {
   const { toast, refreshSession, refreshSettings, readSettings, readLocal, invalidateLocal, isAdmin, displayTimezone } = useApp();
   const reloadWriteAvailability = useUpstreamWriteReload();
   const [tab, setTab] = useState("conn");
+  const [task, setTask] = useState("");
+  useEffect(() => {
+    const target = new URLSearchParams(window.location.search).get("task");
+    if (target) { setTask(target); setTab("job"); }
+  }, []);
   const [saved, setSaved] = useState<ConnectionConfiguration | null>(null);
   const [policy, setPolicy] = useState<MonitoringConfig | null>(null);
   const [settings, setSettings] = useState<SystemSettings | null>(null);
@@ -53,7 +58,7 @@ export function useConnectionConsole() {
   const [addOpen, setAddOpen] = useState<DiscoveredAccount | ManagedAccount | null>(null);
   const [addName, setAddName] = useState("");
   const editingName = !!addOpen && "revision" in addOpen;
-  const [job, setJob] = useState({ enabled: false, interval: "5", boost: false, stale: "30", refreshOnChange: false, nearLead: "", nearInterval: "", staleWarnings: false, usageEnabled: false, usageInterval: "5" });
+  const [job, setJob] = useState({ enabled: false, interval: "1", boost: false, stale: "30", refreshOnChange: false, nearLead: "", nearInterval: "1", staleWarnings: false, usageEnabled: false, usageInterval: "1" });
   const [tz, setTz] = useState("");
   const showFailure = useCallback((error: unknown, mutation: boolean) => {
     const failure = connectionFailure(error);
@@ -251,12 +256,12 @@ export function useConnectionConsole() {
     if (!isAdmin || isBusy() || !ready || blocked) return;
     setNotice(null); setAddOpen(account); setAddName(account.name);
   };
-  const saveJob = () => {
+  const saveJob = (draft = job) => {
     if (!policy) return;
     let input: ReturnType<typeof monitoringSave>;
-    try { input = monitoringSave(policy, job); }
+    try { input = monitoringSave(policy, draft); }
     catch {
-      setNotice({ text: "核对间隔。", unknown: false }); return;
+      setNotice({ text: "频率须为 1–1440 分钟且可换算为整秒。重置频率不能大于常规频率，过期阈值不能小于常规频率。", unknown: false }); return;
     }
     void operate("policy", signal => createMonitoringClient(window.location.origin).updateConfig(input, { signal }), result => {
       setPolicy(result); setBackground(null); toast({ tone: "ok", title: "已保存", body: "查看任务。" });
@@ -382,7 +387,7 @@ export function useConnectionConsole() {
     },
     capability: { grantView, pending, time, locked, saved, capabilities, reloadGrants, openGrant, runTest },
     accounts: { accs, pending, ready, locked, editName, updateAccount, candidates, discovered, q, setQ, openAdoption },
-    collection: { job, locked, setJob, saveJob, status, time, lastRun, tasks: background?.tasks },
+    collection: { job, locked, setJob, saveJob, policy, status, time, lastRun, tasks: background?.tasks, task },
     settings: { tz, locked, setTz, settings, saveTimezone },
     dialogs: {
       grantConfirm, closeGrant, updateWriteGrant, locked, grantPassword, grantView, enablingGrant, saved, setGrantPassword, notice,

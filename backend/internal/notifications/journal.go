@@ -258,7 +258,7 @@ type Page struct {
 }
 
 func validQuery(q Query) (*time.Time, *time.Time, error) {
-	if q.After != "0" && !validRevision(q.After) || q.Limit < 1 || q.Limit > 100 || !slices.Contains([]string{"", "test", "collection_failed", "temporary_near", "temporary_exhausted", "balance_low", "recommendation_changed", "estimate_changed"}, q.Kind) || !slices.Contains([]string{"", "system", "account", "participant"}, q.SubjectType) || !slices.Contains([]string{"", "queued", "dispatching", "accepted", "failed", "unknown", "skipped"}, q.State) || q.ParticipantID != "" && !validID(q.ParticipantID) || q.SubjectID != "" && (!validID(q.SubjectID) && !(q.SubjectType == "system" && q.SubjectID == "test")) || q.SubjectID != "" && q.SubjectType == "" {
+	if q.After != "0" && !validRevision(q.After) || q.Limit < 1 || q.Limit > 100 || !slices.Contains([]string{"", "test", "operation", "collection_failed", "temporary_near", "temporary_exhausted", "balance_low", "recommendation_changed", "estimate_changed"}, q.Kind) || !slices.Contains([]string{"", "system", "account", "participant"}, q.SubjectType) || !slices.Contains([]string{"", "queued", "dispatching", "accepted", "failed", "unknown", "skipped"}, q.State) || q.ParticipantID != "" && !validID(q.ParticipantID) || q.SubjectID != "" && (!validID(q.SubjectID) && !(q.SubjectType == "system" && q.SubjectID == "test")) || q.SubjectID != "" && q.SubjectType == "" {
 		return nil, nil, auth.ErrInput
 	}
 	if q.StartAt == "" && q.EndAt == "" {

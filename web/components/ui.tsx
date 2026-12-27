@@ -34,7 +34,7 @@ export function PageHeader({
         {tag && <div className="mb-1 font-mono text-[11px] tracking-wide text-faint">{tag}</div>}
         <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
         {(desc || helpTopic) && <p className="mt-1 max-w-3xl text-[13px] leading-relaxed text-muted">
-          {desc}{helpTopic && <>{" "}<Link href={"/console/help?guide=" + encodeURIComponent(helpTopic)} className="text-brand hover:underline">了解更多</Link></>}
+          {desc}{helpTopic && <>{" "}<Link prefetch={false} href={"/console/help?guide=" + encodeURIComponent(helpTopic)} className="text-brand hover:underline">了解更多</Link></>}
         </p>}
       </div>
       {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
@@ -500,17 +500,23 @@ export function Table<T>({
   );
 }
 
-export function Tabs({ tabs, value, onChange }: { tabs: { id: string; label: React.ReactNode }[]; value: string; onChange: (id: string) => void }) {
+export function Tabs({ tabs, value, onChange, disabled }: {
+  tabs: { id: string; label: React.ReactNode }[];
+  value: string;
+  onChange: (id: string) => void;
+  disabled?: boolean;
+}) {
   return (
     <div role="tablist" className="mb-4 flex gap-1 overflow-x-auto border-b border-line">
       {tabs.map((t) => (
         <button
           key={t.id}
           role="tab"
+          disabled={disabled}
           aria-selected={value === t.id}
           onClick={() => onChange(t.id)}
           className={cx(
-            "-mb-px border-b-2 px-3 py-2 text-[13px] font-medium whitespace-nowrap transition-colors",
+            "-mb-px border-b-2 px-3 py-2 text-[13px] font-medium whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-45",
             value === t.id ? "border-brand text-ink" : "border-transparent text-muted hover:text-ink",
           )}
         >

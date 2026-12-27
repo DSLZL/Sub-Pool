@@ -317,6 +317,7 @@ type weeklyWalletEntry struct {
 	State          string                 `json:"state"`
 	Group          *weeklyWalletGroupPlan `json:"group,omitempty"`
 	Issuance       *weeklyIssuancePlan    `json:"issuance,omitempty"`
+	UsageRevised   bool                   `json:"usage_revised,omitempty"`
 	basis          string
 	issuanceRecord weeklyIssuanceRecord
 	calibration    *weeklyCalibration

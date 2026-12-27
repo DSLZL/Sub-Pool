@@ -2,7 +2,11 @@
 
 import { glossary, uiCopy } from "@/lib/glossary";
 import { Timestamp } from "@/components/timestamp";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { ManualIssuanceButton } from "@/components/manual-issuance";
+import { AllowanceButton } from "@/components/allowances";
+import { WalletReconciliation } from "@/components/wallet-reconciliation";
+import { MemberQuota } from "@/components/member-quota";
 import { Send, SearchCheck } from "lucide-react";
 import { DateTimeField } from "@/components/date-time-field";
 import { CursorNavigation } from "@/components/cursor-navigation";
@@ -46,9 +50,29 @@ export default function BalancesPage() {
   const data = useWalletData(tab === "ops" && !operationRange.error
     ? { participant_id: operationFilter.participant, start_at: operationFilter.start.trim(), end_at: operationFilter.end.trim() } : null);
   const { isAdmin, rows: participants } = data;
+  const openedOperation = useRef(false);
+  const [review,setReview] = useState<{epoch:number; record?:string; pool_id:string; participant_id:string; start_at:string; end_at:string}>();
+  useEffect(() => {
+    if (!data.ready || !isAdmin || openedOperation.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const pool = params.get("history_pool");
+    if (pool) {
+      openedOperation.current = true;
+      setReview({epoch:auth.epoch, record:params.get("record") || undefined, pool_id:pool, participant_id:params.get("participant") ?? "",start_at:"",end_at:""});
+      setTab("ops");
+      return;
+    }
+    const id = params.get("operation");
+    if (id && /^[1-9][0-9]{0,18}$/.test(id)) {
+      openedOperation.current = true;
+      void data.inspectOperation(id);
+    }
+  }, [data, isAdmin, auth.epoch]);
   const gateOpen = data.ready && participants.some(p => data.canApply(p.view));
   const applicationStatus = data.busy ? "处理中" : !data.ready ? uiCopy.pendingReview : gateOpen ? "可发起" : "暂不可发起";
   const sel = data.participant, reconcile = data.operation;
+  const details = reconcile?.record.details;
+  const scan = details && "native_adjustment" in details ? details.native_adjustment.search : null;
   const reconciledNativeBalance = reconcile?.record.unit === "native_wallet" ? reconcile.after : null;
   const setSel = (row: WalletRow | null) => row ? void data.inspectParticipant(row.id) : data.closeDetail();
   const setReconcile = (row: WalletOperation | null) => row ? void data.inspectOperation(row.id) : data.closeDetail();
@@ -87,6 +111,7 @@ export default function BalancesPage() {
       <PageHeader
         title={glossary.balances}
         helpTopic="wallets"
+        actions={isAdmin && <><ManualIssuanceButton label="批量手动发放" onApplied={data.reload} /><AllowanceButton label="批量临时放宽" /></>}
       />
       {(data.error || data.notice || !data.allowed || !data.ready) && <Callout tone={data.error ? "bad" : "unk"}>{data.error ?? data.notice ?? (!data.allowed ? "无钱包权限。" : "读取钱包…")}</Callout>}
 
@@ -135,7 +160,9 @@ export default function BalancesPage() {
                 label: "",
                 render: (p) =>
                   isAdmin && (
-                    <div onClick={(e) => e.stopPropagation()} className="flex justify-end">
+                    <div onClick={(e) => e.stopPropagation()} className="flex justify-end gap-2">
+                      <ManualIssuanceButton memberID={p.id} onApplied={data.reload} />
+              <AllowanceButton memberID={p.id} />
                       <AdminButton
                         size="sm"
                         icon={<Send size={12} />}
@@ -155,7 +182,8 @@ export default function BalancesPage() {
       )}
 
       {tab === "ops" && (
-        <Card pad={false} title={`${glossary.balanceAdjustment}记录`}>
+        <Card pad={false} title={`${glossary.balanceAdjustment}记录`} actions={isAdmin && <Button size="sm" disabled={!!operationRange.error}
+          onClick={() => setReview({epoch:auth.epoch, pool_id:"", participant_id:operationFilter.participant,start_at:operationFilter.start,end_at:operationFilter.end})}>历史对账</Button>}>
           <div className="space-y-4 p-4">
             <Field label={uiCopy.participant}><Select aria-label="参与者筛选" value={operationFilter.participant} onChange={e => setOperationFilter({ ...operationFilter, participant: e.target.value })} options={[{ value: "", label: "全部参与者" }, ...operationParticipants.map(([value, label]) => ({ value, label }))]} /></Field>
             <Grid cols={2}>
@@ -229,6 +257,7 @@ export default function BalancesPage() {
                 <div className="mt-1 text-[22px] font-semibold"><Val v={sel.frozen} /></div>
               </Card>
             </Grid>
+            <MemberQuota key={[auth.epoch,sel.id,sel.view.binding_id].join("/")} wallet={sel.view} time={time}/>
             <KV
               items={[
                 ["最近应用请求", sel.lastApplied ? time(sel.lastApplied.at) : "尚无本地请求"],
@@ -285,6 +314,8 @@ export default function BalancesPage() {
       </Modal>
 
       {/* Apply */}
+      {isAdmin && review?.epoch === auth.epoch && <WalletReconciliation initial={{record:review.record,pool_id:review.pool_id,participant_id:review.participant_id,start_at:review.start_at,end_at:review.end_at}}
+        close={() => setReview(undefined)} changed={data.reload} />}
       {isAdmin && weeklyMember && <WeeklyWalletDialog key={`${auth.epoch}:${weeklyMember.mode}:${weeklyMember.id}`} mode={weeklyMember.mode} member={weeklyMember} time={time}
         onApplied={data.reload} close={() => setWeeklyMember(null)} />}
 
@@ -320,6 +351,7 @@ export default function BalancesPage() {
             {deltaTooPrecise && <p role="alert" className="text-sm text-bad">请将增减额改为最多两位小数。</p>}
             {validDelta && <p className="text-sm">本次调整 <Val v={moneyText(delta.trim())} /></p>}
             <Callout tone="warn">{data.actionError ?? `调整该用户钱包，返利按 ${glossary.sub2api} 设置。待核对时查${glossary.adjustmentRecords}。`}</Callout>
+            {!applying && !canApply(applyTarget) && <Callout tone="warn">钱包读数或操作权限已变，请重新打开并核对金额。</Callout>}
             <Checkbox checked={ack} onChange={setAck} disabled={!canApply(applyTarget)} label="确认金额及用户" />
           </div>
         )}
@@ -353,6 +385,10 @@ export default function BalancesPage() {
                   <span key="r" className="font-semibold"><Val v={reconciledNativeBalance ?? participants.find(p => p.id === reconcile.participant)?.balance} /></span>],
               ]}
             />
+            {scan && <p className="text-sm">已查 {scan.pages} 页 · {scan.records} 条流水
+              {scan.first_id && ` · 首条 #${scan.first_id}，末条 #${scan.last_id}`}
+              {scan.limit && " · " + ({ unavailable:"上游暂不可读", pagination:"无法确认后续页", invalid:"流水字段缺失", conflict:"匹配不唯一或金额冲突", not_found:"可查范围内未找到原单", balance_unavailable:"缺少余额读数" })[scan.limit]}
+            </p>}
             <Callout tone="unk">{data.actionError ?? reconcile.note}</Callout>
           </div>
         )}

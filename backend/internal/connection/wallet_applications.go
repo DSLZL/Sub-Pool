@@ -216,6 +216,8 @@ func (s *Service) ReconcileWalletApplication(ctx context.Context, token, id stri
 	var weekly bool
 	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM weekly_wallet_issuances WHERE application_id=$1)
 	 OR EXISTS(SELECT 1 FROM weekly_wallet_allocations WHERE application_id=$1)
+		OR EXISTS(SELECT 1 FROM allowance_operations WHERE application_id=$1)
+		OR EXISTS(SELECT 1 FROM wallet_corrections WHERE application_id=$1)
 	 OR EXISTS(SELECT 1 FROM weekly_wallet_groups WHERE application_id=$1)`, out.ID).Scan(&weekly)
 	if err != nil {
 		return WalletApplication{}, err

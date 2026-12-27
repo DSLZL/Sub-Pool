@@ -23,12 +23,12 @@ export default function ConnectionPage() {
       />
       {collectionNotice && <Callout tone={collectionNotice === "defaults_enabled" ? "ok" : "info"}>
         {collectionNotice === "defaults_enabled"
-          ? "首次纳管后已开启定时采集与用量采集，初始间隔各为 5 分钟。"
+          ? `首次纳管后已开启定时采集与用量采集，当前间隔分别为 ${view.collection.policy?.interval_seconds ?? "未知"} 秒和 ${view.collection.policy?.usage_interval_seconds ?? "未知"} 秒。`
           : "已有纳管账号，定时采集或用量采集处于关闭状态。可在「采集设置」核对。"}
         {" "}<Button variant="ghost" disabled={locked} onClick={dismissCollectionNotice}>知道了</Button>
       </Callout>}
       {notice && <Callout tone={notice.unknown ? "unk" : "warn"}>{notice.text}</Callout>}
-      <Tabs value={tab} onChange={changeTab} tabs={[
+      <Tabs value={tab} onChange={changeTab} disabled={!!pending} tabs={[
         { id: "conn", label: `${glossary.sub2api} 连接` },
         { id: "cap", label: "能力检查" },
         { id: "acc", label: "账号纳管" },

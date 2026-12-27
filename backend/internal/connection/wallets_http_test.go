@@ -24,6 +24,8 @@ func TestWalletStrictHTTPAndNoFinancialOverrides(t *testing.T) {
 		status     int
 	}{
 		{"get", get, 200},
+		{"breakdown", strings.TrimSuffix(get, "}") + `,"after":"","limit":10}`, 200},
+		{"breakdown", strings.TrimSuffix(get, "}") + `,"after":"","limit":10,"all_data":true}`, 400},
 		{"apply", `{}`, 404},
 		{"get", `{"participant_id":1}`, 400},
 		{"refresh", strings.TrimSuffix(string(expected), "}") + `,"complete":true}`, 400},

@@ -14,10 +14,13 @@ type UsageHandler struct {
 }
 
 func (h *UsageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	var names []string
+	var names, optional []string
 	switch r.URL.Path {
 	case "/api/v1/usage/days/queue", "/api/v1/usage/days/status":
 		names = []string{"id", "revision", "source_id", "connection_revision", "start_at", "end_at"}
+		if r.URL.Path == "/api/v1/usage/days/queue" {
+			optional = []string{"immediate"}
+		}
 	case "/api/v1/usage/captures/list":
 		names = []string{"account_id", "after", "limit"}
 	case "/api/v1/usage/captures/get":
@@ -26,7 +29,7 @@ func (h *UsageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.Boundary.HandleJSON(w, r, r.Method, auth.JSONOptions{}, func(context.Context, string, auth.JSONInput) (any, error) { return nil, auth.ErrNotFound })
 		return
 	}
-	h.Boundary.HandleJSON(w, r, http.MethodPost, auth.JSONOptions{Required: names}, func(ctx context.Context, token string, fields auth.JSONInput) (any, error) {
+	h.Boundary.HandleJSON(w, r, http.MethodPost, auth.JSONOptions{Required: names, Optional: optional}, func(ctx context.Context, token string, fields auth.JSONInput) (any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
 		switch r.URL.Path {

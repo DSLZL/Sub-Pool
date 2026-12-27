@@ -78,16 +78,22 @@ export function financialActivationPending(saved: NotificationConfiguration, pre
   const active = saved.native_source_id === null ? saved.financial_enabled : saved.native_financial_enabled;
   return !active && enabled && saved.capabilities.some(item => item.kind !== "collection_failed" && item.available && preferences[item.kind]);
 }
-export function policySave(saved: NotificationConfiguration, preferences: NotificationConfiguration["preferences"], seconds: string, enabled: boolean): NotificationSave {
+export function policySave(saved: NotificationConfiguration, preferences: NotificationConfiguration["preferences"], seconds: string, enabled: boolean, alerts?: NotificationConfiguration["alerts"]): NotificationSave {
   if (!/^[1-9]\d{1,4}$/.test(seconds)) throw new NotificationReadError("间隔须为 60–86400 秒。");
-  const activate = financialActivationPending(saved, preferences, enabled);
+  const mail = alerts?.filter(p => p.mail) ?? [];
+  if (mail.length && (!enabled || !saved.native_source_id)) throw new NotificationReadError("请先开启全局通知并验证当前来源，或关闭异常邮件。");
+  const activate = financialActivationPending(saved, preferences, enabled) ||
+    !saved.native_financial_enabled && mail.some(p => ["wallet","missed","expired","temporary"].includes(p.kind));
   const nativeSource = activate ? saved.native_source_id : null;
   return notificationSaveInput.parse({ ...notificationSaveBase(saved), enabled, financial_enabled: saved.financial_enabled || activate,
+    ...(alerts ? { alerts } : {}), ...(mail.length ? {activate_alerts_source_id:saved.native_source_id} : {}),
     ...(nativeSource ? { activate_native_source_id: nativeSource } : {}), preferences, dedupe_seconds: Number(seconds) });
 }
 export function checkNotificationSave(value: NotificationConfiguration, input: NotificationSave) {
   const actual = notificationSaveBase(value);
   if (BigInt(value.revision) !== BigInt(input.revision) + 1n || value.saved_at === null
+    || input.alerts && JSON.stringify(input.alerts) !== JSON.stringify(value.alerts)
+    || input.activate_alerts_source_id && (!value.alerts_active || value.native_source_id !== input.activate_alerts_source_id)
     || input.activate_native_source_id !== undefined && (value.native_source_id !== input.activate_native_source_id || !value.native_financial_enabled)
     || ["enabled", "financial_enabled", "channel", "from", "recipient", "dedupe_seconds"].some(key => actual[key as keyof NotificationSave] !== input[key as keyof NotificationSave])
     || Object.entries(input.smtp).some(([key, item]) => value.smtp[key as keyof typeof input.smtp] !== item)
@@ -115,7 +121,12 @@ export const notificationKinds = [
   { id: "estimate_changed", label: "估算变化" },
   { id: "collection_failed", label: "采集失败" },
 ] as const;
+export const operationLabel = {
+  missed:"应发未发", stale:"长时间未更新", usage:"用量缺口", wallet:"钱包结果未知",
+  expired:"过期未回收", temporary:"临时回收失败", cycle:"周期冲突", background:"后台任务异常",
+};
 export const notificationKindLabel = {
+  operation: "运营异常",
   test: "测试邮件",
   collection_failed: "采集失败",
   temporary_near: "临时轮次近限",
@@ -126,6 +137,10 @@ export const notificationKindLabel = {
 };
 
 export function notificationRecordLabel(row: Notification) {
+  if (row.kind === "operation" && row.details) {
+    const kind = row.details.event_key.split(":")[2] as keyof typeof operationLabel;
+    return operationLabel[kind] + (row.details.event_reason === "OPERATION_RECOVERED" ? "（已恢复）" : "");
+  }
   const label = notificationKindLabel[row.kind];
   return row.details?.event_reason.startsWith("SIMULATED_") ? `${label}（模拟）` : label;
 }

@@ -1,3 +1,5 @@
+import { ManualIssuanceButton } from "@/components/manual-issuance";
+import { AllowanceButton } from "@/components/allowances";
 import { glossary, uiCopy } from "@/lib/glossary";
 import { Pencil, Trash2, UserMinus } from "lucide-react";
 import { Badge, Button, Card, Empty, Input, Mono, Table } from "@/components/ui";
@@ -39,6 +41,8 @@ export function ParticipantsTab({ view }: { view: PoolsConsole["participantList"
             render: (m) =>
               isAdmin && (
                 <div className="flex justify-end gap-1">
+                  <ManualIssuanceButton memberID={m.id} />
+                  <AllowanceButton memberID={m.id} />
                   <Button size="sm" variant="ghost" disabled={pending || opening || blocked} onClick={() => void openMember(m)} aria-label="编辑">
                     <Pencil size={13} />
                   </Button>

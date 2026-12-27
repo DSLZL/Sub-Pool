@@ -18,6 +18,8 @@ func (h *WalletsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/v1/wallets/list":
 		names = []string{"after", "limit"}
+	case "/api/v1/wallets/breakdown":
+		names = []string{"participant_id", "after", "limit"}
 	case "/api/v1/wallets/get":
 		names = []string{"participant_id"}
 	case "/api/v1/wallets/history":
@@ -39,6 +41,8 @@ func (h *WalletsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return nil, err
 			}
 			return h.Service.ListWallets(ctx, token, in.After, in.Limit)
+		case "/api/v1/wallets/breakdown":
+			return auth.DecodeJSON(h.Service.WalletBreakdown)(ctx, token, fields)
 		case "/api/v1/wallets/get":
 			in, err := auth.Decode[struct {
 				ParticipantID string `json:"participant_id"`

@@ -110,6 +110,14 @@ func (s *Service) saveUsageDayBatch(ctx context.Context, db workerDatabase, job 
 		}
 		return tx.Commit(ctx)
 	}
+	if batch.unchanged {
+		_, err = tx.Exec(ctx, `UPDATE usage_day_jobs SET retry_at=$4 WHERE source_id=$1 AND account_id=$2 AND day=$3`,
+			job.source, job.account, job.day, batch.retryAt)
+		if err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
 	if batch.reset && current.workCapture != nil {
 		if err := discardUsageWork(ctx, tx, current); err != nil {
 			return err

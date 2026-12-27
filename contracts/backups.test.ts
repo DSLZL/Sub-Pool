@@ -85,6 +85,16 @@ test("v3 receipts require the catalog after audit storage retirement", () => {
       "weekly_observation_checkpoints", "weekly_observation_projections", "weekly_wallet_recommendation_queue"],
   };
   assert.equal(backupsOutputs.export.parse(current).tables.length, 53);
+  const withManual = { ...current, tables: [...current.tables, { name: "manual_issuance_items", rows: "0" }] };
+  assert.equal(backupsOutputs.export.parse(withManual).tables.length, 54);
+  const withAllowances = { ...current, tables: [...withManual.tables, ...["allowance_reserves", "allowance_rounds", "allowance_operations"].map(name => ({ name, rows: "0" }))] };
+  assert.equal(backupsOutputs.export.parse(withAllowances).tables.length, 57);
+  const complete = { ...current, tables: [...withAllowances.tables, ...["wallet_debts","wallet_corrections"].map(name => ({ name, rows: "0" }))] };
+  assert.equal(backupsOutputs.export.parse(complete).tables.length, 59);
+  assert.equal(backupsOutputs.export.parse({...complete,tables:[...complete.tables,{name:"operation_incidents",rows:"0"}]}).tables.length,60);
+  assert.equal(backupsOutputs.export.safeParse({ ...complete, tables: complete.tables.slice(0,-1) }).success, false);
+  assert.equal(backupArchive.safeParse({ ...withAllowances, tables: withAllowances.tables.slice(0, -1) }).success, false);
+  assert.equal(backupArchive.safeParse({ ...withManual, tables: withManual.tables.slice(1) }).success, false);
   assert.equal(backupArchive.safeParse({ ...current, tables: previous.tables }).success, false);
   assert.equal(backupArchive.safeParse({ ...current, excluded: current.excluded.slice(0, -1) }).success, false);
   assert.ok(backupArchive.safeParse({ ...current, format: "sub-pool-pg-v2", tables: previous.tables }).success);

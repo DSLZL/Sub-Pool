@@ -4,6 +4,7 @@ import { authErrorData, timestamp } from "./auth";
 import { objectID, revision, count } from "./users";
 
 export const monitoringVersion = "monitoring-v2";
+export const defaultCollectionSeconds = 60;
 const percent = z.string().max(64).regex(/^(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/)
   .refine(value => { const exponent = value.split(/[eE]/)[1]; return exponent === undefined || Number(exponent) >= -18 && Number(exponent) <= 18; });
 const sourceMode = z.enum(["active", "passive"]);

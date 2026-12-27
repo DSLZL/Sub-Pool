@@ -80,6 +80,7 @@ func (s *Service) projectFinancialCapabilities(c *storedConfig, support Financia
 	c.SecretStorageAvailable = s.aead != nil
 	if support.NativeSourceID != "" {
 		c.NativeSourceID = &support.NativeSourceID
+		c.AlertsActive = c.authority != nil && c.authority.Source == support.NativeSourceID
 		c.NativeFinancialEnabled = nativeFinancialEnabled(*c, support.NativeSourceID)
 	}
 	for i := range c.Capabilities {

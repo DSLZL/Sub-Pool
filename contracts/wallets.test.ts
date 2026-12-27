@@ -5,6 +5,17 @@ import { createWalletsClient } from "./client";
 import { walletRead, walletRecommendation, walletsOutputs, walletsVersion } from "./wallets";
 
 const id = "a".repeat(21) + "A", other = "b".repeat(21) + "A";
+
+test("wallet breakdown only admits scoped changes and no admin fields",()=>{
+  const source={account_id:id,pool_id:other};
+  const row={...source,id:"a".repeat(64),at:"2026-03-01T00:00:00Z",kind:"gift",amount:"1.23"};
+  const data={participant_id:id,binding_id:"1",authority_revision:"2",total:1,next_after:null,changes:[row],
+    sources:[{...source,name:"A",pool_name:"B",restricted:false,reason:"waiting_estimate",temporary:[]}]};
+  walletsOutputs.breakdown.parse(data);
+  for(const invalid of [{...row,account_id:other},{...row,kind:"restricted"},{...row,remark:"private"}]){
+    assert.equal(walletsOutputs.breakdown.safeParse({...data,changes:[invalid]}).success,false);
+  }
+});
 const check = { state: "available", reason: "VERIFIED_READ", http_status: 200, latency_ms: 1 };
 const reported = (value: string) => ({ value, state: "reported", reason: "NATIVE_FIELD_REPORTED" });
 const receipt = {

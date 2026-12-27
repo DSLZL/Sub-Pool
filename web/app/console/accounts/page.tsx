@@ -16,6 +16,7 @@ import { AccountCard, StatusBadges, WindowRow } from "@/components/quota";
 import { accountReadInput, bindAccountRefresh, jobNote, modelRows, quotaSource, quotaWindow, readRunJobs } from "@/lib/accounts-data";
 import { checkText, connectionFailure, displayTime } from "@/lib/connection-data";
 import { useAccountData } from "@/lib/use-account-data";
+import { SyncReadings } from "@/components/sync-readings";
 import { usePoolData } from "@/lib/use-pool-data";
 import { useDispatchData } from "@/lib/use-dispatch-data";
 import { useApp } from "@/lib/store";
@@ -205,6 +206,7 @@ function AccountsInner() {
           <>
             <Segmented value={view} onChange={setView} options={[{ id: "grid", label: "卡片" }, { id: "table", label: "列表" }]} />
             {(readProblem || notice || blocked || runError) && <Button onClick={() => { scheduling.reload(); void recover(); }} disabled={submitting || runtimeRead?.pending}>{uiCopy.reload}</Button>}
+            {isAdmin && connectionRevision && accounts.length > 0 && <SyncReadings key={connectionRevision} accounts={accounts} revision={connectionRevision} reload={reload} />}
             <AdminButton variant="primary" icon={<RefreshCw size={14} />} onClick={() => setRunOpen(true)} disabled={!accountCatalogAvailable || submitting}>
               手动采集
             </AdminButton>

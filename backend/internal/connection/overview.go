@@ -20,6 +20,8 @@ type ConsoleOverview struct {
 	Admin              *OverviewAdmin      `json:"admin"`
 	Dispatch           *OverviewDispatch   `json:"dispatch"`
 	PricingReview      *int                `json:"pricing_review"`
+	WalletReview       *int                `json:"wallet_review"`
+	Operations         *operationPage      `json:"operations,omitempty"`
 }
 
 type OverviewAccount struct {
@@ -69,16 +71,28 @@ type OverviewHandler struct {
 }
 
 func (h *OverviewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	h.Boundary.HandleJSON(w, r, http.MethodPost, auth.JSONOptions{Required: []string{"wallet_after"}}, func(ctx context.Context, token string, fields auth.JSONInput) (any, error) {
+	if r.URL.Path == "/api/v1/console/operations" {
+		h.Boundary.HandleJSON(w, r, http.MethodPost, auth.JSONOptions{Required: []string{"state", "after", "limit"}}, auth.DecodeJSON(h.Service.Operations))
+		return
+	}
+	h.Boundary.HandleJSON(w, r, http.MethodPost, auth.JSONOptions{Required: []string{"wallet_after"}, Optional: []string{"include_operations"}}, func(ctx context.Context, token string, fields auth.JSONInput) (any, error) {
 		var after string
 		if json.Unmarshal(fields.Field("wallet_after"), &after) != nil {
 			return nil, auth.ErrInput
 		}
-		return h.Service.GetOverview(ctx, token, after)
+		var include bool
+		if v := fields.Field("include_operations"); len(v) > 0 && json.Unmarshal(v, &include) != nil {
+			return nil, auth.ErrInput
+		}
+		return h.Service.getOverview(ctx, token, after, include)
 	})
 }
 
 func (s *Service) GetOverview(ctx context.Context, token, walletAfter string) (ConsoleOverview, error) {
+	return s.getOverview(ctx, token, walletAfter, false)
+}
+
+func (s *Service) getOverview(ctx context.Context, token, walletAfter string, includeOperations bool) (ConsoleOverview, error) {
 	var out ConsoleOverview
 	if walletAfter != "" && !managedID(walletAfter) {
 		return out, auth.ErrInput
@@ -124,6 +138,22 @@ func (s *Service) GetOverview(ctx context.Context, token, walletAfter string) (C
 		})
 	}
 	if access.AllData {
+		if includeOperations && auth.APIKeyActor(ctx) == nil {
+			out.Operations = overviewSection(ctx, tx, func(tx pgx.Tx) (operationPage, error) {
+				if _, err := s.auth.AuthorizeAdminSession(ctx, tx, token); err != nil {
+					return operationPage{}, err
+				}
+				return s.readOperationPage(ctx, tx, operationsQuery{State: "open", Limit: 15})
+			})
+		}
+		out.WalletReview = overviewSection(ctx, tx, func(tx pgx.Tx) (int, error) {
+			if _, err := s.auth.AuthorizeAdminSession(ctx, tx, token); err != nil {
+				return 0, err
+			}
+			var count int
+			err := tx.QueryRow(ctx, `SELECT count(*) FROM wallet_application_requests r WHERE `+walletApplicationObligationSQL).Scan(&count)
+			return count, err
+		})
 		out.Admin = overviewSection(ctx, tx, func(tx pgx.Tx) (OverviewAdmin, error) {
 			return s.readOverviewAdmin(ctx, tx, config, policy, now)
 		})

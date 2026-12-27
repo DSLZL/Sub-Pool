@@ -5,10 +5,10 @@ import { failureText } from "./request-id";
 import { createConnectionClient, createMonitoringClient } from "@sub-pool/contracts/client";
 import type { ConnectionConfiguration } from "@sub-pool/contracts/connection";
 import type { MonitoringConfig, MonitoringStatus, CollectionRun } from "@sub-pool/contracts/monitoring";
-import { bindObservation, readRunHistory, type AccountRow } from "@/lib/accounts-data";
+import { bindObservation, nextQuotaRead, readRunHistory, type AccountRow } from "@/lib/accounts-data";
 import { connectionFailure } from "@/lib/connection-data";
 import { useScope } from "@/lib/scope";
-import { useApp, useFocusRefresh } from "@/lib/store";
+import { useApp, useVisibleRead } from "@/lib/store";
 
 type AdminData = { connection: ConnectionConfiguration | null; config: MonitoringConfig | null; status: MonitoringStatus | null; runs: CollectionRun[]; health: boolean | null; error: string | null; checkedAt: string | null };
 const noAdminData: AdminData = { connection: null, config: null, status: null, runs: [], health: null, error: null, checkedAt: null };
@@ -19,12 +19,12 @@ export function useAccountData() {
   const [version, setVersion] = useState(0);
   const [observed, setObserved] = useState<{ accounts: typeof scope.accounts; rows: AccountRow[]; ready: boolean; error: string | null; readAt: string | null }>({ accounts: [], rows: [], ready: false, error: null, readAt: null });
   const [admin, setAdmin] = useState<AdminData>(noAdminData);
+  const live = useVisibleRead(scope.accountCatalogAvailable && observed.accounts === scope.accounts && observed, nextQuotaRead(observed.rows, observed.readAt));
   const reload = useCallback(async () => { setVersion(value => value + 1); await scope.reloadAccounts(); }, [scope.reloadAccounts]);
 
   useEffect(() => {
     const abort = new AbortController();
     let alive = true;
-    setObserved({ accounts: scope.accounts, rows: [], ready: false, error: null, readAt: null });
     if (!scope.accountCatalogAvailable) return () => { alive = false; abort.abort(); };
     void (async () => {
       const client = createMonitoringClient(window.location.origin), rows: AccountRow[] = [];
@@ -48,12 +48,12 @@ export function useAccountData() {
       if (alive) setObserved({ accounts: scope.accounts, rows, ready: true, error: null, readAt: new Date().toISOString() });
     })();
     return () => { alive = false; abort.abort(); };
-  }, [scope.accounts, scope.accountCatalogAvailable, version, refreshSession]);
+  }, [scope.accounts, scope.accountCatalogAvailable, version, refreshSession, live]);
 
   useEffect(() => {
     const abort = new AbortController();
     let alive = true;
-    setAdmin(noAdminData);
+    if (!scope.isAdmin) setAdmin(noAdminData);
     if (!scope.isAdmin) return () => { alive = false; abort.abort(); };
     const client = createMonitoringClient(window.location.origin);
     void (async () => {
@@ -73,9 +73,7 @@ export function useAccountData() {
       }
     })();
     return () => { alive = false; abort.abort(); };
-  }, [scope.isAdmin, auth.epoch, version, refreshSession]);
-
-  useFocusRefresh(() => setVersion(value => value + 1));
+  }, [scope.isAdmin, auth.epoch, version, refreshSession, live]);
 
   const current = scope.accountCatalogAvailable && observed.accounts === scope.accounts;
   return { ...scope, rows: current ? observed.rows : [], observationsReady: current && observed.ready, observationError: current ? observed.error : null, readAt: current ? observed.readAt : null, admin, reload };

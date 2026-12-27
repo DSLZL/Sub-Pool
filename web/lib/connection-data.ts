@@ -4,7 +4,7 @@ import { requestFailureText } from "./request-id";
 import { authErrorData } from "@sub-pool/contracts/auth";
 import type { ManagedAccount, ManagedAccountPage } from "@sub-pool/contracts/accounts";
 import type { CapabilityCheck, ConnectionConfiguration, ConnectionImpact, ConnectionWriteCapability, ConnectionWriteGrants, DiscoveredAccount, Discovery, WalletWriteBlockReason } from "@sub-pool/contracts/connection";
-import { monitoringConfig, type MonitoringConfig } from "@sub-pool/contracts/monitoring";
+import { defaultCollectionSeconds, monitoringConfig, type MonitoringConfig } from "@sub-pool/contracts/monitoring";
 import { weeklyWalletApplyErrors, weeklyWalletRecalculationErrors } from "@sub-pool/contracts/pools";
 
 export function monitoringDraft(policy: MonitoringConfig) {
@@ -13,6 +13,12 @@ export function monitoringDraft(policy: MonitoringConfig) {
     nearLead: String(policy.near_reset_lead_seconds / 60), nearInterval: String(policy.near_reset_interval_seconds / 60),
     staleWarnings: policy.stale_warnings_enabled, usageEnabled: policy.usage_enabled ?? false,
     usageInterval: String((policy.usage_interval_seconds ?? policy.interval_seconds) / 60) };
+}
+
+export function minutePlan(draft: ReturnType<typeof monitoringDraft>) {
+  const minutes = String(defaultCollectionSeconds / 60);
+  return { ...draft, interval: minutes, usageInterval: minutes, nearInterval: minutes,
+    stale: Number(draft.stale) < Number(minutes) ? minutes : draft.stale };
 }
 
 export function monitoringSave(policy: MonitoringConfig, draft: ReturnType<typeof monitoringDraft>) {
@@ -163,6 +169,8 @@ export const capabilityNames: Record<CapabilityCheck["id"], string> = {
 const reasons: Record<CapabilityCheck["reason"], string> = {
   NOT_CONFIGURED: "未配置", VERIFIED_READ: "读取已验证", INVALID_RESPONSE: "格式错误",
   NETWORK_ERROR: "网络失败", TIMEOUT: "读取超时", REDIRECT_REFUSED: "拒绝重定向",
+  UPSTREAM_BUDGET_UNAVAILABLE: "暂时无法检查请求限额，请稍后重试",
+  UPSTREAM_BUDGET_CONFIGURATION: "服务实例的请求限额不一致，请管理员核对配置",
   UPSTREAM_ERROR: `${glossary.sub2api} 读取失败`, UNAUTHORIZED: "认证失败", FORBIDDEN: "读取被拒绝",
   COMPLIANCE_REQUIRED: `${glossary.sub2api}待管理员确认`, ROUTE_UNAVAILABLE: "接口不可用", RATE_LIMITED: `${glossary.sub2api}限流，请稍候`,
   MODE_REQUIRES_JWT: `${glossary.sub2api} 需管理员 JWT`, VERSION_UNVERIFIED: "读取已验证",

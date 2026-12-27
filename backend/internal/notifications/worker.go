@@ -209,7 +209,7 @@ func (s *Service) dispatch(ctx context.Context, conn *pgxpool.Conn, id string) e
 		}
 	}
 	authorize := func() error {
-		if n.Kind != "test" {
+		if n.Kind != "test" && n.Kind != "operation" {
 			return nil
 		}
 		if n.details.ActorID == nil || n.actorRevision == nil {
@@ -279,6 +279,15 @@ func (s *Service) dispatch(ctx context.Context, conn *pgxpool.Conn, id string) e
 		}
 		if !eligible {
 			return finish(ctx, tx, n, delivery{state: "skipped", reason: "FINANCIAL_EVENT_UNAVAILABLE"})
+		}
+	}
+	if n.Kind == "operation" {
+		ok, err := s.operationEligible(ctx, tx, c, n)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return finish(ctx, tx, n, delivery{state: "skipped", reason: "SUBJECT_CHANGED"})
 		}
 	}
 	result := s.send(ctx, c, secret, n)

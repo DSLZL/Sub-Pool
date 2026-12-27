@@ -66,9 +66,18 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 		return weeklyIssuanceSelection{entry: entry}, err
 	}
 	var authority []weeklyIssuanceAuthority
+	var forced *manualWork
+	if manual != nil && manual.forced != nil {
+		forced = manual.forced
+		if err := forced.start(identity, env, book); err != nil {
+			return weeklyIssuanceSelection{}, err
+		}
+		if env.settlementCutoffs == nil {
+			env.settlementCutoffs = make(map[weeklyWalletAccountKey]time.Time)
+		}
+	}
 	plan := &weeklyIssuancePlan{Contributions: []weeklyIssuanceContribution{}}
 	var calibrationPools []weeklyCalibrationPool
-	calibrate := true
 	anchorFound := false
 	for _, ref := range env.pools {
 		p, err := s.readWeeklyWalletPool(ctx, tx, env.config, ref.ID)
@@ -81,7 +90,6 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 			p.Control.SourceID = env.member.Binding.SourceID
 			p.Control.SourceContinuity = true
 		}
-		calibrate = calibrate && p.Control.CalibrateBalance && p.current(env.config)
 		actor := identity
 		if manual == nil {
 			if !p.current(env.config) {
@@ -89,7 +97,6 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 			}
 			actor, err = s.auth.AuthorizeBackgroundAdmin(ctx, tx, p.Control.ActorID, p.Control.ActorRevision)
 			if auth.BackgroundAuthorityLost(err) {
-				calibrate = false
 				continue
 			}
 			if err != nil {
@@ -107,7 +114,6 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 			 FROM pool_contract_participants WHERE contract_id=$1 AND participant_id=$2 AND binding_id=$3`,
 				p.ContractID, env.member.ID, env.member.Binding.ID).Scan(&share.units, &share.total)
 			if errors.Is(err, pgx.ErrNoRows) {
-				calibrate = false
 				continue
 			}
 			if err != nil {
@@ -115,6 +121,9 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 			}
 		}
 		units, total := share.units, share.total
+		if manual == nil && anchor == "" {
+			anchor = p.ID
+		}
 		if p.ID == anchor {
 			anchorFound, actorID = true, actor.ID
 		}
@@ -122,8 +131,16 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 		if manual == nil {
 			actorRevision = p.Control.ActorRevision
 		}
-		calibrate = calibrate && total <= shareTotal
-		if calibrate {
+		calibrate := p.Control.CalibrateBalance && p.current(env.config) && total <= shareTotal
+		if manual != nil && manual.selected != nil {
+			p.AccountIDs = slices.DeleteFunc(p.AccountIDs, func(id string) bool {
+				return !manual.selected[weeklyWalletAccountKey{p.ID, id}]
+			})
+			if len(p.AccountIDs) == 0 {
+				continue
+			}
+		}
+		if calibrate && (forced == nil || forced.row.Mode == "fixed") {
 			calibrationPools = append(calibrationPools, weeklyCalibrationPool{p, units, actor.ID, actorRevision})
 		}
 		for _, id := range p.AccountIDs {
@@ -143,11 +160,17 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 			if err != nil {
 				return weeklyIssuanceSelection{entry: entry}, err
 			}
-			item, reason, err := weeklyIssuanceDue(ctx, tx, env, p, account, units, book, manual != nil, now)
+			var item *weeklyIssuanceContribution
+			var reason string
+			if forced != nil {
+				item, err = forced.contribution(ctx, tx, env, p, ref.Name, account, units, book, now)
+			} else {
+				item, reason, err = weeklyIssuanceDue(ctx, tx, env, p, account, units, book, manual != nil, now)
+			}
 			if err != nil {
 				return weeklyIssuanceSelection{entry: entry}, err
 			}
-			if item != nil && item.Phase != "" {
+			if item != nil && item.Phase != "" && !item.extra() {
 				pending, demand, err := readWeeklyAdvanceDebt(ctx, tx, env, *item, account, book)
 				if err != nil {
 					return weeklyIssuanceSelection{entry: entry}, err
@@ -160,7 +183,7 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 					continue
 				}
 			}
-			if manual == nil && item != nil && item.Phase == "settlement" {
+			if item != nil && item.Phase == "settlement" && forced == nil {
 				usage, demand, err := readWeeklySettlementUsage(ctx, tx, env, item.weeklyWalletCycle, account, item.ContractID, now)
 				if err != nil {
 					return weeklyIssuanceSelection{entry: entry}, err
@@ -194,7 +217,7 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 	if !anchorFound {
 		return weeklyIssuanceSelection{entry: entry, issues: issues}, nil
 	}
-	if calibrate && len(calibrationPools) == len(env.pools) {
+	if len(calibrationPools) != 0 {
 		cal, err := s.weeklyCalibrationScope(ctx, tx, env, calibrationPools, book, now)
 		if err != nil {
 			return weeklyIssuanceSelection{entry: entry, issues: issues}, err
@@ -204,30 +227,39 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 			authority = append(authority, cal.authority...)
 		}
 	}
+	// Keep all wallet credits in the protection proof, but only offset selected debts.
+	if manual != nil && manual.selected != nil {
+		book = slices.DeleteFunc(slices.Clone(book), func(item weeklyIssuancePosition) bool {
+			return !manual.selected[item.weeklyWalletAccountKey] || item.bindingID != env.member.Binding.ID
+		})
+	}
+	for _, pos := range book {
+		if pos.advanceDebt != nil {
+			plan.newDebts = append(plan.newDebts, *pos.advanceDebt)
+		}
+	}
+	book, err = rollingBook(ctx, tx, env, book, plan, now)
+	if err != nil {
+		return weeklyIssuanceSelection{entry: entry}, err
+	}
 	issues = append(issues, book.apply(plan)...)
+	if manual != nil && manual.selected != nil && len(plan.Contributions) != len(manual.selected) {
+		return weeklyIssuanceSelection{entry: entry, issues: issues}, weeklyIssuanceBlock("BASIS_CHANGED")
+	}
 	if cal := entry.calibration; cal != nil {
 		cal.surpluses = make(map[string]weeklyAdvanceSurplus)
 		for _, item := range plan.Contributions {
-			if item.AdvanceSurplus == "" {
+			if item.AdvanceSurplus == "" || !slices.Contains(cal.pools, item.PoolID) {
 				continue
 			}
-			surplus := weeklyAdvanceSurplus{amount: item.AdvanceSurplus}
-			if usage := item.settlementUsage; usage != nil {
-				surplus.cutoff = usage.Cutoff
-			} else if i := slices.IndexFunc(cal.book, func(credit weeklyIssuancePosition) bool { return credit.origin == item.Advance }); i >= 0 {
-				advance, account := cal.book[i], cal.accounts[item.weeklyWalletAccountKey]
-				if account.ID != "" && advance.confirmedAt != nil {
-					request := weeklyWalletUsageRequest{weeklyWalletUsageKey{item.weeklyWalletAccountKey, usageDayRange{advance.recordedAt, now}}, account}
-					covered, err := weeklyWalletCoveredThrough(ctx, tx, env.config, request)
-					if err != nil {
-						return weeklyIssuanceSelection{entry: entry}, err
-					}
-					if covered.After(*advance.confirmedAt) && !covered.Before(now.Add(-time.Duration(env.policy.StaleAfterSeconds)*time.Second)) {
-						surplus.cutoff = covered
-					}
+			left := weeklyWalletAmount(item.AdvanceSurplus)
+			for _, credit := range slices.Backward(book.advances(item)) {
+				take := minWeeklyAmount(weeklyWalletAmount(credit.Amount), left)
+				if take.Sign() > 0 {
+					cal.surpluses[credit.origin] = weeklyAdvanceSurplus{amount: usageDecimal(take), cutoff: item.settlementUsage.Cutoff}
+					left.Sub(left, take)
 				}
 			}
-			cal.surpluses[item.Advance] = surplus
 		}
 	}
 	if len(issues) > 500 {
@@ -242,7 +274,7 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 	}
 	entry.State, entry.Issuance = "ready", plan
 	summarizeWeeklyIssuance(&entry)
-	entry.issuanceRecord = weeklyIssuanceRecord{Authority: authority, PolicyRevision: env.policy.Revision}
+	entry.issuanceRecord = weeklyIssuanceRecord{Authority: authority, PolicyRevision: env.policy.Revision, SettlementVersion: weeklySettlementVersion}
 	for _, item := range plan.Contributions {
 		if item.settlementUsage != nil {
 			entry.issuanceRecord.SettlementUsage = append(entry.issuanceRecord.SettlementUsage, *item.settlementUsage)
@@ -255,7 +287,14 @@ func (s *Service) weeklyIssuanceCandidate(ctx context.Context, tx pgx.Tx, env we
 		}
 	}
 	var grantID string
-	if plan.Amount != "0" || entry.calibration != nil {
+	if forced != nil {
+		proof := forced.proof
+		entry.issuanceRecord.Manual = &proof
+		if forced.row.Mode != "fixed" {
+			entry.issuanceRecord.SettlementUsage = proof.Usage
+		}
+	}
+	if forced != nil || plan.Amount != "0" || entry.calibration != nil {
 		id, reason, err := s.writeGrant(ctx, tx, env.config, writeWallet, false)
 		if err != nil {
 			return weeklyIssuanceSelection{entry: entry, issues: issues}, err
@@ -288,10 +327,13 @@ func weeklyIssuanceBasis(env weeklyWalletGroupEnvironment, anchor string, record
 	terms := []any{
 		env.member.ID, env.member.Revision, env.member.Binding.ID, env.member.Binding.UpstreamUserID,
 		env.config.SourceID, env.config.Revision, env.policy.Revision, anchor, record.Authority, record.WalletGrant, contributions,
-		plan.OutstandingDebt, estimation.MoneyScale,
+		plan.OutstandingDebt, estimation.MoneyScale, record.SettlementVersion,
 	}
 	if record.Calibration != nil {
 		terms = append(terms, record.Calibration)
+	}
+	if record.Manual != nil {
+		terms = append(terms, record.Manual)
 	}
 	if len(record.SettlementUsage) != 0 {
 		terms = append(terms, record.SettlementUsage)
@@ -339,10 +381,10 @@ func weeklyIssuanceDue(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvi
 	}
 	advanced := false
 	for _, item := range book {
-		if item.retry || item.weeklyWalletAccountKey != key || !item.phaseEnd().Equal(cycle.phaseEnd()) {
+		if item.retry || item.extra() || item.weeklyWalletAccountKey != key || !item.phaseEnd().Equal(cycle.phaseEnd()) {
 			continue
 		}
-		if advanced || item.ambiguous || item.recoveryUnverified || item.recovered != nil && item.recovered.Sign() > 0 {
+		if advanced && item.ManualMode != "advance" || item.ambiguous || item.recoveryUnverified || item.recovered != nil && item.recovered.Sign() > 0 {
 			return nil, "legacy_credit_unverified", nil
 		}
 		advanced = true
@@ -369,7 +411,7 @@ func weeklyIssuanceDue(ctx context.Context, tx pgx.Tx, env weeklyWalletGroupEnvi
 	}
 	if !manual && view.State != "source_stale" && pool.Control.Enabled && !advanced {
 		if lastFormal != nil {
-			if gross := weeklyWalletAmount(lastFormal.Gross); gross != nil && gross.Sign() > 0 {
+			if gross := book.formalGross(lastFormal); gross != nil && gross.Sign() > 0 {
 				out.Phase, out.Gross = "advance", usageDecimal(gross.Quo(gross, big.NewRat(2, 1)))
 				return out, "", nil
 			}

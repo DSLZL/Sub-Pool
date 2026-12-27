@@ -12,6 +12,7 @@ import { displayTime } from "@/lib/connection-data";
 import { allNotificationFilters, channelDraft, channelSave, financialActivationPending, notificationKinds, notificationKindLabel, notificationReason, notificationRecordLabel, policySave, type ChannelDraft, type NotificationFilter } from "@/lib/notifications-data";
 import { useNotificationData } from "@/lib/use-notification-data";
 import { useScope } from "@/lib/scope";
+import { operationLabel } from "@/lib/notifications-data";
 
 const states = [
   { value: "", label: "全部" }, { value: "queued", label: "已排队" }, { value: "dispatching", label: "发送中" },
@@ -20,7 +21,7 @@ const states = [
 const intervals = [{ value: "1800", label: "30 分钟" }, { value: "3600", label: "1 小时" }, { value: "14400", label: "4 小时" }, { value: "86400", label: "1 天" }];
 const tlsOptions = [{ value: "tls", label: "TLS" }, { value: "starttls", label: "强制 STARTTLS" }, { value: "loopback_plain", label: "本机明文" }] as const;
 const subjectTypes = [{ value: "", label: "全部" }, { value: "system", label: "系统" }, { value: "account", label: uiCopy.account }, { value: "participant", label: uiCopy.participant }] as const;
-const eventKinds = (["test", "balance_low", "recommendation_changed", "estimate_changed", "collection_failed"] as const).map(value => ({ value, label: notificationKindLabel[value] }));
+const eventKinds = (["test", "balance_low", "recommendation_changed", "estimate_changed", "collection_failed","operation"] as const).map(value => ({ value, label: notificationKindLabel[value] }));
 const financialDescriptions = {
   balance_low: "余额低于 20%",
   estimate_changed: "容量变动达 20%",
@@ -54,10 +55,12 @@ export default function NotificationsPage() {
   const filter = useMemo(() => ({ ...draftFilter, participant_id: participantID, subject_id: subjectID }), [draftFilter, participantID, subjectID]);
   const data = useNotificationData(activeTab === "log" ? filter : allNotificationFilters);
   const [draft, setDraft] = useState<ChannelDraft | null>(null);
+  const [alerts,setAlerts] = useState<NotificationConfiguration["alerts"]>();
   const [preferences, setPreferences] = useState<NotificationConfiguration["preferences"] | null>(null), [dedupe, setDedupe] = useState("");
   const [enabled, setEnabled] = useState(false);
   useEffect(() => {
     setDraft(data.configuration ? channelDraft(data.configuration) : null);
+    setAlerts(data.configuration?.alerts);
     setPreferences(data.configuration?.preferences ?? null); setDedupe(data.configuration ? String(data.configuration.dedupe_seconds) : "");
     setEnabled(data.configuration?.enabled ?? false);
   }, [data.configuration]);
@@ -73,7 +76,9 @@ export default function NotificationsPage() {
   const busy = !!data.pending, locked = busy || data.blocked || !!data.unresolvedTest || !data.ready;
   const channelDirty = !!saved && !!draft && JSON.stringify(channelDraft(saved)) !== JSON.stringify(draft);
   const activateFinancial = !!saved && !!preferences && financialActivationPending(saved, preferences, enabled);
-  const policyDirty = !!saved && !!preferences && (activateFinancial || saved.enabled !== enabled || JSON.stringify(saved.preferences) !== JSON.stringify(preferences) || String(saved.dedupe_seconds) !== dedupe);
+  const alertsDirty = JSON.stringify(alerts) !== JSON.stringify(saved?.alerts);
+  const activateAlerts = enabled && saved?.native_source_id && !saved.alerts_active && alerts?.some(p => p.mail);
+  const policyDirty = !!saved && !!preferences && (alertsDirty || activateAlerts || activateFinancial || saved.enabled !== enabled || JSON.stringify(saved.preferences) !== JSON.stringify(preferences) || String(saved.dedupe_seconds) !== dedupe);
   const editFilter = (update: Partial<NotificationFilter>) => { if (!busy) { data.closeDetail(); setFilters({ epoch: auth.epoch, value: { ...filter, ...update } }); } };
   const edit = (update: Partial<ChannelDraft>) => { if (!locked) setDraft(value => value ? { ...value, ...update } : null); };
   const saveChannel = () => {
@@ -86,7 +91,7 @@ export default function NotificationsPage() {
   };
   const savePolicy = () => {
     if (!saved || !preferences) return;
-    try { void data.save(policySave(saved, preferences, dedupe, enabled)); } catch (error) { data.inputError(error); }
+    try { void data.save(policySave(saved, preferences, dedupe, enabled, alertsDirty || activateAlerts ? alerts : undefined)); } catch (error) { data.inputError(error); }
   };
   const tabs = isAdmin ? [{ id: "channel", label: "邮件渠道" }, { id: "rules", label: "通知种类" }, { id: "log", label: "通知记录" }] : [{ id: "log", label: "通知记录" }];
   const log = [...data.rows].reverse(), testResult = data.test;
@@ -164,6 +169,7 @@ export default function NotificationsPage() {
       )}
 
       {isAdmin && activeTab === "rules" && saved && preferences && (
+        <>
         <Grid cols={2}>
           <Card title="通知种类">
             <div className="space-y-4">
@@ -189,10 +195,26 @@ export default function NotificationsPage() {
               />
             </Field>
             <Button variant="primary" className="mt-4" disabled={locked || !policyDirty} onClick={savePolicy}>
-              {data.pending === "save" ? "保存中…" : activateFinancial ? "保存并启用" : "保存"}
+              {data.pending === "save" ? "保存中…" : activateFinancial || activateAlerts ? "保存并启用" : "保存"}
             </Button>
           </Card>
         </Grid>
+        {alerts && <Card title="异常提醒" desc="关闭站内提醒仍可查看概览清单。邮件仅发往已保存的收件人，启用钱包类邮件会同时授权当前来源的财务提醒。">
+          {activateAlerts && <Callout tone="warn">保存将为当前来源启用已选异常邮件。</Callout>}
+          <Table rows={alerts} rowKey={row => row.kind} cols={[
+            {key:"kind",label:"类型",render:r => operationLabel[r.kind]},
+            ...(["site","mail","recovery"] as const).map(key => {
+              const label = {site:"站内",mail:"邮件",recovery:"恢复提醒"}[key];
+              return {key,label,render:(r:typeof alerts[number]) => <Switch label={operationLabel[r.kind]+label} checked={r[key]}
+                disabled={locked || key==="mail" && !r.mail && (!enabled || !saved.native_source_id)}
+                onChange={v => setAlerts(alerts.map(p => p.kind===r.kind ? {...p,[key]:v} : p))} />};
+            }),
+            {key:"interval",label:"去重窗口",render:r => <Select aria-label={operationLabel[r.kind]+"去重窗口"} value={String(r.dedupe_seconds)}
+              disabled={locked} options={intervals.some(o=>o.value===String(r.dedupe_seconds)) ? intervals : [...intervals,{value:String(r.dedupe_seconds), label:r.dedupe_seconds+" 秒"}]}
+              onChange={e=>setAlerts(alerts.map(p=>p.kind===r.kind ? {...p,dedupe_seconds:Number(e.target.value)} : p))} />},
+          ]} />
+        </Card>}
+        </>
       )}
 
       {activeTab === "log" && (
@@ -200,7 +222,7 @@ export default function NotificationsPage() {
           <div className="p-4 pb-0">
             <div className="grid items-start gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <Field label="类型">
-                <Select aria-label="通知类型" disabled={busy} value={filter.kind} onChange={event => editFilter({ kind: eventKinds.find(item => item.value === event.target.value)?.value ?? "" })} options={[{ value: "", label: "全部" }, ...eventKinds]} />
+                <Select aria-label="通知类型" disabled={busy} value={filter.kind} onChange={event => editFilter({ kind: eventKinds.find(item => item.value === event.target.value)?.value ?? "" })} options={[{ value: "", label: "全部" }, ...eventKinds.filter(item => isAdmin || item.value !== "operation")]} />
               </Field>
               <Field label={uiCopy.result}>
                 <Select

@@ -7,6 +7,7 @@ import { useRouter } from "next/navigation";
 import { ArrowRight, Activity, Check } from "lucide-react";
 import { Badge, Card, Grid, Money, Outcome, PageHeader, Stat, Val, Callout, KV, Button, Empty } from "@/components/ui";
 import { AccountCard } from "@/components/quota";
+import { SyncReadings } from "@/components/sync-readings";
 import { bindObservation, compactTime, jobNote, type AccountRow } from "@/lib/accounts-data";
 import { displayTime } from "@/lib/connection-data";
 import { useApp } from "@/lib/store";
@@ -15,6 +16,7 @@ import { CursorNavigation } from "@/components/cursor-navigation";
 import { firstUseSteps } from "@/lib/overview-data";
 import { dispatchSummaryText } from "@/lib/dispatch-control-data";
 import { useOverview } from "@/lib/use-overview";
+import { Operations } from "./operations";
 
 export default function Overview() {
   const { auth, isAdmin, displayTimezone, settingsRevision, settingsSavedAt, refreshSettings } = useApp();
@@ -38,7 +40,8 @@ export default function Overview() {
   const dispatchAllowed = isAdmin || !!auth.access?.features.includes("dispatch");
   const dispatchText = dispatch ? dispatchSummaryText(dispatch.control, dispatch.pending, dispatch.review) : "调度待核对。";
   const admin = data?.admin;
-  const reviewCount = dispatch && (!isAdmin || data?.pricing_review != null) ? dispatch.review + (data?.pricing_review ?? 0) : null;
+  const reviewCount = dispatch && (!isAdmin || data?.pricing_review != null && data.wallet_review != null)
+    ? dispatch.review + (data?.pricing_review ?? 0) + (data?.wallet_review ?? 0) : null;
   const setup = isAdmin ? firstUseSteps({
     timezoneSaved: settingsRevision === null ? null : settingsSavedAt !== null,
     connection: admin?.connection ?? null,
@@ -75,6 +78,8 @@ export default function Overview() {
               reload();
               if (isAdmin) void refreshSettings();
             }}>{uiCopy.reload}</Button>}
+            {isAdmin && data?.connection_revision && (accounts.length > 0 || !!wallets?.rows.length) &&
+              <SyncReadings key={auth.epoch + ":" + data.connection_revision} accounts={accounts} revision={data.connection_revision} wallets={wallets?.rows} reload={reload} />}
             {isAdmin && <Button onClick={() => router.push("/console/accounts")} icon={<Activity size={14} />}>采集状态</Button>}
           </>
         }
@@ -88,9 +93,10 @@ export default function Overview() {
           sub={<span>{isAdmin ? latestRun ? <>成功 {latestRun.counts.succeeded} · <span className="text-bad">失败 {latestRun.counts.failed}</span> · 跳过 {latestRun.counts.skipped} · 冲突 {latestRun.counts.conflict} · 中断 {latestRun.counts.interrupted} · 排队 {latestRun.counts.queued} · 执行 {latestRun.counts.running}</> : "暂无结果" : recentAttempt ? time(recentAttempt.finished_at ?? recentAttempt.started_at ?? recentAttempt.queued_at) : "授权账号"}</span>}
         />
         <Stat label={isAdmin ? "未归属费用" : "成员费用"} value={<Money v={isAdmin ? recorded.data?.view?.unassigned?.metrics.total_cost : recorded.data?.view?.summary.metrics.total_cost} prefix="$" />} sub={recorded.data?.view ? `${time(recorded.data.view.start_at)} 至 ${time(recorded.data.view.end_at)}${recorded.data.missingAccounts.length ? `；另有 ${recorded.data.missingAccounts.length} 个账号待采集` : ""}` : recorded.error ?? (recorded.ready ? "暂无费用" : `读取中${glossary.recordedConsumption}`)} />
-        <Stat label={uiCopy.pendingReview} value={<Val v={reviewCount} digits={0} />} tone={reviewCount === 0 ? undefined : "unk"} sub={reviewCount === null ? uiCopy.loading : reviewCount ? <>{isAdmin && <><Link href="/console/pricing" className="text-brand hover:underline">核对计价</Link> · </>}<Link href="/console/dispatch" className="text-brand hover:underline">核对暂停</Link></> : uiCopy.noRecords} />
+        <Stat label={uiCopy.pendingReview} value={<Val v={reviewCount} digits={0} />} tone={reviewCount === 0 ? undefined : "unk"} sub={reviewCount === null ? uiCopy.loading : reviewCount ? <>{isAdmin && <><Link href="/console/pricing" className="text-brand hover:underline">核对计价</Link> · <Link href="/console/balances" className="text-brand hover:underline">核对钱包</Link> · </>}<Link href="/console/dispatch" className="text-brand hover:underline">核对暂停</Link></> : uiCopy.noRecords} />
       </Grid>
 
+      {isAdmin && data && <Operations key={auth.epoch} initial={data.operations} accounts={accounts} revision={data.connection_revision} time={time} reload={reload}/>}
       {attention.length > 0 && (
         <Card title="需要关注" className="mt-4" pad={false}>
           <ul className="divide-y divide-line">

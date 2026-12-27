@@ -101,7 +101,7 @@ func TestRetiredTemporaryRoundsPreserveReadOnlyHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Release()
-	if err = s.collectorCycle(ctx, conn); err != nil {
+	if err = s.collectorCycle(ctx, conn, &quotaSchedule{}); err != nil {
 		t.Fatal(err)
 	}
 	latest, err := s.GetTemporaryRound(ctx, token, id(40))

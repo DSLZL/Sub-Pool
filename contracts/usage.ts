@@ -57,6 +57,7 @@ const timeRange = z.strictObject({ start_at: timestamp, end_at: timestamp }).ref
 const usageDay = z.strictObject({
   day: z.iso.date(), state: z.enum(["queued", "collecting", "partial", "waiting", "complete", "blocked"]),
   reason: z.string().max(64).regex(/^[A-Z_]+$/), records: count, total: count.nullable(),
+  covered_through: timestamp.optional(),
   next_attempt_at: timestamp.nullable(), completed_at: timestamp.nullable(),
 }).refine(v => (v.total === null || countValue(v.records) <= countValue(v.total)) &&
   (v.state !== "complete" || v.records === v.total && v.completed_at !== null && v.next_attempt_at === null));
@@ -90,7 +91,7 @@ const captureInput = z.strictObject({
   start_at: timestamp, end_at: timestamp,
 }).refine(v => timeRange.safeParse({ start_at: v.start_at, end_at: v.end_at }).success);
 export const usageContract = {
-  queueDays: base.route({ method: "POST", path: "/api/v1/usage/days/queue" }).input(captureInput).output(usageOutputs.days),
+  queueDays: base.route({ method: "POST", path: "/api/v1/usage/days/queue" }).input(captureInput.safeExtend({ immediate: z.boolean().optional() })).output(usageOutputs.days),
   dayStatus: base.route({ method: "POST", path: "/api/v1/usage/days/status" }).input(captureInput).output(usageOutputs.days),
   captures: base.route({ method: "POST", path: "/api/v1/usage/captures/list" }).input(paging.extend({ account_id: objectID })).output(usageOutputs.captures),
   view: base.route({ method: "POST", path: "/api/v1/usage/captures/get" }).input(paging.extend({
