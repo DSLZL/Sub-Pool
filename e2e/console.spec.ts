@@ -695,6 +695,13 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
       });
       let waiting = true, queued = false, basis: string | null = null, memberID = "";
       let pendingReview = false, reviewed = false;
+      const queueRecalculation = async () => {
+        // The dialog shows the local queue flag before its first read-back reaches the fixture.
+        const pending = page.waitForResponse(r => queued && r.url().endsWith("/weekly-wallet/recommendation"));
+        await button(page, "重新计算").click();
+        expect(await json(await pending)).toMatchObject({ recalculation_queued: true });
+        await expect(dialog.getByText("重算已排队。")).toBeVisible();
+      };
       await page.route(path, async route => {
         const action = new URL(route.request().url()).pathname.split("/").at(-1);
         if (!action) throw new Error("Missing weekly wallet action");
@@ -753,8 +760,7 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
         await expect(dialog.locator('time[datetime="2026-11-25T03:36:55Z"]')).toBeVisible();
         await expect(dialog.getByText("样本不足")).toBeVisible();
         await expect(button(page, "应用建议余额")).toHaveCount(0);
-        await button(page, "重新计算").click();
-        await expect(dialog.getByText("重算已排队。")).toBeVisible();
+        await queueRecalculation();
         await expect(dialog.getByRole("columnheader", { name: "参考周额度" })).toBeVisible();
         await expect(button(page, "重新计算")).toBeDisabled();
         waiting = false;
@@ -788,8 +794,7 @@ test("setup, usage, attribution, wallets, access and console navigation", async 
         basis = signed;
         await wallet.getByText(member, { exact: true }).click();
         await dialog.getByRole("button", { name: "周额度建议", exact: true }).click();
-        await button(page, "重新计算").click();
-        await expect(dialog.getByText("重算已排队。")).toBeVisible();
+        await queueRecalculation();
         queued = false;
         await button(page, "读取结果").click();
         const apply = button(page, "确认发放");
