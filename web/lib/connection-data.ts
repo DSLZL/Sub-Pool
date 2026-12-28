@@ -114,7 +114,7 @@ export function weeklyWalletBlockText(reason: WalletWriteBlockReason) {
 
 const weeklyWalletErrors = { ...weeklyWalletApplyErrors, ...weeklyWalletRecalculationErrors };
 
-export function connectionFailure(error: unknown) {
+export function connectionFailure(error: unknown, operation: "read" | "write" = "write") {
   const messages = {
     BAD_REQUEST: [400, "请核对连接。"],
     UNAUTHORIZED: [401, uiCopy.signIn],
@@ -147,7 +147,7 @@ export function connectionFailure(error: unknown) {
       if (status === error.status) return { status, text: requestFailureText(error, text) };
     }
   }
-  return { status: 0, text: requestFailureText(error, "核对原操作。") };
+  return { status: 0, text: requestFailureText(error, operation === "read" ? uiCopy.readFailed : "核对原操作。") };
 }
 
 export function sourceWriteAvailability(

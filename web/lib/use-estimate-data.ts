@@ -12,7 +12,7 @@ type Filters = EstimateHistoryFilter & { account: string; after: string; account
 const defaults: Filters = { account: "", window_kind: "all", period_end_at: "", after: "0", accountAfter: "" };
 const accountPageSize = 25;
 const client = () => createEstimatesClient(window.location.origin);
-const failure = (error: unknown) => error instanceof EstimateReadError ? error.message : connectionFailure(error).text;
+const failure = (error: unknown) => error instanceof EstimateReadError ? error.message : connectionFailure(error, "read").text;
 
 function archivedPage({ account, after, window_kind, period_end_at }: Filters, signal: AbortSignal) {
   return readEstimateArchive(window.location.origin, { account_id: account, after, limit: 100, window_kind, period_end_at }, signal);

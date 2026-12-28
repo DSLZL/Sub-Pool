@@ -15,7 +15,7 @@ import { useBoundRead } from "@/lib/use-bound-read";
 import { amountMoneyText, moneyText } from "@/lib/money";
 
 const client = () => createTemporaryClient(window.location.origin);
-const failure = (error: unknown) => error instanceof TemporaryReadError ? error.message : connectionFailure(error).text;
+const failure = (error: unknown) => error instanceof TemporaryReadError ? error.message : connectionFailure(error, "read").text;
 const history = (key: { boundary: TemporaryHistoryRow | null }, signal: AbortSignal) => readTemporaryHistory(client(), signal, key.boundary);
 
 async function readRound(key: { row: TemporaryHistoryRow }, signal: AbortSignal) {

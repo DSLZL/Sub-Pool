@@ -10,7 +10,7 @@ export function CapabilityTab({ view }: { view: ConnectionConsole["capability"] 
   return (
     <div className="space-y-4">
       <Card title="生产写入授权" actions={<Button size="sm" disabled={!!pending} onClick={reloadGrants}>重新读取授权</Button>}>
-        {!grantView ? <p className="text-[13px] text-muted">授权读取中。</p> : (
+        {!grantView ? <p className="text-[13px] text-muted" role="status">{pending === "read" ? "授权读取中。" : "未读到授权，请重新读取授权。"}</p> : (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[13px]">紧急禁写</span>

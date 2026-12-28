@@ -70,7 +70,9 @@ export function useConnectionConsole() {
     if (failure.status === 401 || failure.status === 403 && !passwordRejected) void refreshSession();
   }, [refreshSession, setBlocked]);
 
-  const load = useCallback((discover = false, keepNotice = false, initial = false) => run({
+  const revisions = { connection: saved?.revision, settings: settings?.revision, policy: policy?.revision };
+  type LoadOptions = { discover?: boolean; keepNotice?: boolean; initial?: boolean; preserve?: typeof revisions };
+  const load = useCallback(({ discover, keepNotice, initial, preserve }: LoadOptions = {}) => run({
     name: "read",
     recoveryRead: true,
     action: async signal => {
@@ -102,11 +104,11 @@ export function useConnectionConsole() {
     },
     apply: ({ config, system, worker, grants, accounts, found }) => {
       setSaved(config);
-      setUrl(config.base_url);
+      if (config.revision !== preserve?.connection) setUrl(config.base_url);
       setSettings(system);
-      setTz(system.timezone);
+      if (system.revision !== preserve?.settings) setTz(system.timezone);
       setPolicy(worker.config);
-      setJob(monitoringDraft(worker.config));
+      if (worker.config.revision !== preserve?.policy) setJob(monitoringDraft(worker.config));
       setBackground(worker);
       setAccs(accounts);
       setCandidates(found);
@@ -124,7 +126,7 @@ export function useConnectionConsole() {
 
   useEffect(() => {
     const deactivate = activate();
-    if (isAdmin) void load(false, false, true);
+    if (isAdmin) void load({ initial: true });
     else {
       setWriteGrants(null);
       setGrantConfirm(null);
@@ -179,7 +181,7 @@ export function useConnectionConsole() {
       setWriteGrants(fresh);
       toast({ tone: "ok", title: enabled ? "已授权" : "已撤销", body: grantNames[capability] });
     });
-    if (readAgain && isActive() && isAdmin) await load(false, true);
+    if (readAgain && isActive() && isAdmin) await load({ keepNotice: true, preserve: revisions });
     if (confirmed || readAgain) reloadWriteAvailability();
     return confirmed;
   };
@@ -248,7 +250,7 @@ export function useConnectionConsole() {
       }, fresh => {
         setBackground(fresh);
         setPolicy(fresh.config);
-        setJob(monitoringDraft(fresh.config));
+        if (fresh.config.revision !== policy?.revision) setJob(monitoringDraft(fresh.config));
       }, false);
     }
   };
@@ -265,7 +267,7 @@ export function useConnectionConsole() {
     }
     void operate("policy", signal => createMonitoringClient(window.location.origin).updateConfig(input, { signal }), result => {
       setPolicy(result); setBackground(null); toast({ tone: "ok", title: "已保存", body: "查看任务。" });
-    }).then(saved => { if (saved) void load(); });
+    }).then(saved => { if (saved) void load({ preserve: revisions }); });
   };
   const saveTimezone = () => {
     if (!settings) return;
@@ -364,24 +366,24 @@ export function useConnectionConsole() {
   const reloadGrants = () => {
     // Invalidate first so the navigation refresh shares the page's new reads instead of aborting them.
     reloadWriteAvailability();
-    void load();
+    void load({ preserve: revisions });
   };
 
   const changeTab = (value: string) => {
-    if (isBusy()) return;
+    if (isBusy() || value === tab) return;
     setTab(value);
     setAddOpen(null);
     setNewSecret("");
     closeGrant();
     if (value === "acc" && !candidates && !blocked) discover();
-    if (value === "job" && !blocked) void load();
+    if (value === "job" && !blocked) void load({ preserve: revisions });
   };
 
   return {
     isAdmin, tab, pending, notice, changeTab,
     collectionNotice: background?.notice, dismissCollectionNotice, locked,
     canReload: tab === "job" || !ready || blocked || !!notice || !!candidates && candidates.read.state !== "available",
-    reload: () => void load(tab === "acc"),
+    reload: () => void load({ discover: tab === "acc" }),
     connection: {
       saved, url, newSecret, urlChanged, credSet, locked, shownTest, testing, pending, time,
       setAddress, setCredential, openCredentialClear: () => setClearConfirm(true), runTest, requestSave,

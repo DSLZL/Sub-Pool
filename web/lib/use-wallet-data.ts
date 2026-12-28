@@ -84,7 +84,7 @@ export function useWalletData(operationFilter: WalletOperationFilter | null = nu
         if (!abort.signal.aborted) setOperationsState({ key: operationsKey, rows: page.requests, next: page.next_after, error: null });
       } catch (error) {
         if (abort.signal.aborted) return;
-        const failure = connectionFailure(error);
+        const failure = connectionFailure(error, "read");
         setOperationsState({ key: operationsKey, rows: [], next: null, error: error instanceof WalletReadError ? error.message : failure.text });
         if ([401, 403, 404].includes(failure.status)) void refreshSession();
       }
@@ -107,7 +107,7 @@ export function useWalletData(operationFilter: WalletOperationFilter | null = nu
       if (current()) setDetail({ key: readKey, kind, participant, operation, error: null, history });
     } catch (error) {
       if (!current()) return;
-      const failure = connectionFailure(error);
+      const failure = connectionFailure(error, "read");
       setDetail({ key: readKey, kind, participant: null, operation: null, error: error instanceof WalletReadError ? error.message : failure.text });
       if ([401, 403, 404].includes(failure.status)) void refreshSession();
     }

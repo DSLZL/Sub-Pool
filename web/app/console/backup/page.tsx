@@ -124,7 +124,7 @@ export default function BackupPage() {
         <Table
           rows={view.archives ?? []}
           rowKey={b => b.id}
-          empty={view.archives === null ? pending ? "读取备份…" : uiCopy.pendingResult : "暂无备份"}
+          empty={view.archives === null ? pending ? "读取备份…" : view.uncertain ? uiCopy.pendingResult : uiCopy.readFailed : "暂无备份"}
           cols={[
             { key: "id", label: "备份", render: b => <Mono>{b.id}</Mono> },
             { key: "t", label: "时间", render: b => <Timestamp short className="num" value={b.created_at} /> },

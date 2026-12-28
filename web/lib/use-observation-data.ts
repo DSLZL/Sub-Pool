@@ -49,7 +49,8 @@ export function useObservationData(scope: ReturnType<typeof useScope>, account: 
     mounted.current = true;
     return () => { mounted.current = false; mutation.current.abort(); };
   }, []);
-  useFocusRefresh(() => setRefresh(value => value + 1));
+  const reload = () => setRefresh(value => value + 1);
+  useFocusRefresh(reload);
   useEffect(() => {
     let alive = true;
     const abort = new AbortController();
@@ -165,6 +166,7 @@ export function useObservationData(scope: ReturnType<typeof useScope>, account: 
   const unresolved = pending?.epoch === auth.epoch && isAdmin ? pending : null;
   const endpoints = currentAction && data ? observationRangeEnds(data.detail.observation, list.rows) : [];
   return { accounts, rows: currentList ? list.rows : empty, ready: currentList && list.ready,
+    reload: catalogReady ? reload : scope.reloadAccounts,
     error: !allowed ? "无观测权限。" : catalogAllowed && scope.accountCatalogError || (currentList ? list.error : null),
     selection, data, detailError: selection && detail.selection === selection ? detail.error : null,
     select: (record: Observation | null) => { setAction(null); setSelected(record && currentList && list.ready ? { key, id: record.id, account: record.account_id } : null); },

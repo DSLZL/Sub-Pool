@@ -172,6 +172,119 @@ test("重新读取授权后显示授权状态并与导航共用一次读取", as
   await expect(page.getByText("读取失败", { exact: true })).toHaveCount(0);
   await expect(status).toBeVisible();
   expect(reads.sort()).toEqual(["GET /api/v1/connection", "GET /api/v1/connection/write-grants"]);
+
+  await page.route(app.origin + "/api/v1/connection/write-grants", route => route.abort("failed"), { times: 1 });
+  await reload.click();
+  const unavailable = page.getByText("未读到授权，请重新读取授权。", { exact: true });
+  await expect(unavailable).toBeVisible();
+  await expect(status).toBeHidden();
+  await reload.click();
+  await expect(status).toBeVisible();
+  await expect(unavailable).toBeHidden();
+});
+
+test("采集设置切换标签保留输入，主动重读才恢复保存值", async ({ page }) => {
+  await firstLogin(page);
+  await page.goto(app.origin + "/console/connection");
+  const collection = tab(page, "采集设置");
+  await collection.click();
+  const frequency = page.getByLabel("常规频率（分钟）");
+  await expect(frequency).toBeEnabled();
+  const saved = await frequency.inputValue();
+  await frequency.fill("17");
+  await collection.click();
+  await expect(frequency).toBeEnabled();
+  await expect.soft(frequency).toHaveValue("17");
+  await frequency.fill("18");
+  await tab(page, "系统设置").click();
+  await collection.click();
+  await expect(frequency).toBeEnabled();
+  await expect(frequency).toHaveValue("18");
+  await tab(page, "能力检查").click();
+  await button(page, "重新读取授权").click();
+  await expect(button(page, "重新读取授权")).toBeEnabled();
+  await collection.click();
+  await expect(frequency).toBeEnabled();
+  await expect(frequency).toHaveValue("18");
+  await button(page, "重读").click();
+  await expect(frequency).toHaveValue(saved);
+});
+
+test("只读请求中断时说明读取失败，避免误报写入结果未知", async ({ page }) => {
+  await prepareBrowserWeeklyWallet(page);
+  const main = page.getByRole("main");
+  for (const [screen, path] of [
+    ["estimates", "estimates/current"], ["temporary", "temporary/allowances/history"],
+    ["temporary", "temporary/history"], ["api-keys", "api-keys/list"],
+    ["maintenance", "maintenance/plans"], ["security", "security/login-audit"],
+    ["help", "help/catalog"], ["backup", "backups/list"],
+  ]) {
+    const url = app.origin + "/api/v1/" + path;
+    await page.route(url, route => route.abort("failed"), { times: 1 });
+    const failed = page.waitForEvent("requestfailed", request => request.url() === url);
+    await page.goto(app.origin + "/console/" + screen);
+    await failed;
+    await expect.soft(main.getByText(/读取失败/).first(), path).toBeVisible({ timeout: 2500 });
+    await expect.soft(main, path).not.toContainText("核对原操作", { timeout: 500 });
+  }
+});
+
+test("观测记录和账号暂停读取中断后可以原地重读", async ({ page }) => {
+  await firstLogin(page);
+  for (const [screen, path] of [
+    ["observations", "observations/list-usage"], ["dispatch", "dispatch/list"], ["dispatch", "dispatch/control"],
+  ]) {
+    const url = app.origin + "/api/v1/" + path;
+    await page.route(url, route => route.abort("failed"), { times: 1 });
+    await page.goto(app.origin + "/console/" + screen);
+    const retry = button(page, "重读");
+    await expect(retry, path).toBeVisible();
+    const response = page.waitForResponse(url);
+    await retry.click();
+    expect((await response).ok()).toBe(true);
+    await expect(retry).toBeHidden();
+    await expect(page.getByRole("main")).not.toContainText("读取失败");
+  }
+});
+
+test("临时放宽可以清空并重选唯一来源池，储备断网后可重读", async ({ page }) => {
+  await prepareBrowserWeeklyWallet(page);
+  await page.goto(app.origin + "/console/balances");
+  await button(page, "批量临时放宽").click();
+  const dialog = page.getByRole("dialog");
+  const pool = dialog.getByLabel("来源池");
+  const reserve = dialog.getByLabel("池安全储备（%）");
+  await expect(reserve).toBeVisible();
+  const id = await pool.inputValue();
+  await pool.selectOption("");
+  await expect(pool).toHaveValue("");
+  await expect(reserve).toBeHidden();
+  await page.route(app.origin + "/api/v1/temporary/allowances/reserve", route => route.abort("failed"), { times: 1 });
+  await pool.selectOption(id);
+  await expect(dialog).toContainText("读取失败");
+  await button(page, "选择整池").click();
+  await dialog.getByLabel("每人申请额").fill("11");
+  await expect(button(page, "预览放宽")).toBeDisabled();
+  await button(page, "重读池储备").click();
+  await expect(reserve).toBeVisible();
+  await expect(dialog).not.toContainText("读取失败");
+  await expect(button(page, "预览放宽")).toBeEnabled();
+});
+
+test("余额详情和调整记录中断只提示读取失败", async ({ page }) => {
+  await prepareBrowserWeeklyWallet(page);
+  await page.goto(app.origin + "/console/balances");
+  const participant = page.getByText(member, { exact: true }).first();
+  await expect(participant).toBeVisible();
+  await page.route(app.origin + "/api/v1/wallets/get", route => route.abort("failed"), { times: 1 });
+  await participant.click();
+  const main = page.getByRole("main");
+  await expect.soft(main).toContainText("读取失败", { timeout: 2500 });
+  await expect.soft(main).not.toContainText("核对原操作", { timeout: 500 });
+  await page.route(app.origin + "/api/v1/wallet-applications/list", route => route.abort("failed"));
+  await tab(page, "调整记录").click();
+  await expect(main.getByRole("table")).toContainText("读取失败");
+  await expect(main).not.toContainText("核对原操作");
 });
 
 test("recorded usage reaches the browser within budget at production fixture size", async ({ page }, info) => {

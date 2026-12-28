@@ -51,9 +51,10 @@ function AllowanceDialog({ poolID,memberID,onCreated,close }: Entry & { close: (
   const data = usePoolData(false);
   const pools = data.pools.filter(p => p.enabled && p.source_current && (!memberID || p.participants.some(m => m.id === memberID)));
   const [pick,setPick] = useState(poolID);
-  const pool = pools.find(p => p.pool_id === pick) ?? (!pick && pools.length === 1 ? pools[0] : undefined);
+  const pool = pick === undefined && pools.length === 1 ? pools[0] : pools.find(p => p.pool_id === pick);
   const id = pool?.pool_id;
   const [reserve,setReserve] = useState<AllowanceRound["reserve"]>();
+  const [reserveRead,setReserveRead] = useState(0);
   const [percent,setPercent] = useState("");
   const [selected,setSelected] = useState<string[]>(memberID ? [memberID] : []);
   const [mode,setMode] = useState<AllowanceInput["mode"]>("both");
@@ -79,9 +80,9 @@ function AllowanceDialog({ poolID,memberID,onCreated,close }: Entry & { close: (
     const abort = new AbortController();
     client().allowanceReserve({ id }, { signal: abort.signal }).then(r => {
       if (!abort.signal.aborted) { setReserve(r); setPercent(String(r.percent)); }
-    }).catch(e => { if (!abort.signal.aborted) setError(failure(e)); });
+    }).catch(e => { if (!abort.signal.aborted) setError(connectionFailure(e, "read").text); });
     return () => abort.abort();
-  }, [id]);
+  }, [id,reserveRead]);
 
   async function submit(action: "reserve" | "preview" | "create") {
     if (busy) return;
@@ -134,6 +135,7 @@ function AllowanceDialog({ poolID,memberID,onCreated,close }: Entry & { close: (
           setPick(e.target.value); setSelected(memberID ? [memberID] : []); setDonor(""); setReserve(undefined); setPage(0); setError("");
         }} /></Field>
         {data.ready && !pools.length && <Callout>没有可用的当前合同。</Callout>}
+        {id && !reserveReady && error && <Button onClick={() => { setError(""); setReserveRead(n => n+1); }}>重读池储备</Button>}
         {reserveReady && <div className="flex flex-wrap items-end gap-2">
           <Field label="池安全储备（%）"><Input type="number" min={0} max={100} step={1} value={percent} onChange={e => setPercent(e.target.value)} /></Field>
           <Button disabled={percent === String(reserve?.percent) || !/^\d+$/.test(percent) || Number(percent)>100} onClick={() => submit("reserve")}>保存池储备</Button>
@@ -212,7 +214,7 @@ export function AllowanceManager() {
         const key = id || list.rounds[0]?.id;
         const current = key && await client().getAllowance({id:key},options);
         if (!abort.signal.aborted) { setHistory(list); setRound(current || undefined); setError(""); if (!id && key) setID(key); }
-      } catch(e) { if (!abort.signal.aborted) setError(failure(e)); }
+      } catch(e) { if (!abort.signal.aborted) setError(connectionFailure(e, "read").text); }
     }
     void load();
     const timer = setTimeout(reload,10000);

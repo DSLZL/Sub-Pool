@@ -72,7 +72,7 @@ function HelpInner() {
             </ul>
           </Card>
           <Card title={t?.title ?? "使用说明"} desc={t ? `适用：${audience[t.audience]}` : undefined}>
-            {!t && <Empty title={help.pending === "catalog" ? "读取指南…" : "暂无指南"}></Empty>}
+            {!t && <Empty title={help.catalog ? "暂无指南" : help.notice ? uiCopy.readFailed : "读取指南…"} />}
             <ol className="space-y-4">
               {(t?.steps ?? []).map((b, i) => (
                 <li key={i} className="flex gap-3">

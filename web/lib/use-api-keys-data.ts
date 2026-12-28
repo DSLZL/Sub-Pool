@@ -30,7 +30,7 @@ export function useAPIKeysData() {
     return { generation: ++request.current.generation, signal: request.current.abort.signal };
   }, []);
   const failure = useCallback((error: unknown) => {
-    const result = connectionFailure(error);
+    const result = connectionFailure(error, "read");
     if ([401, 403, 404].includes(result.status)) void refreshSession();
     return { ...result, text: error instanceof APIKeyReadError ? error.message : result.text };
   }, [refreshSession]);

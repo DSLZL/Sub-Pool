@@ -7,6 +7,13 @@ import { checkDetails, checkSummary, checkText, connectionFailure, displayTime, 
 
 const id = "a".repeat(21) + "A", other = "b".repeat(21) + "A", stamp = "2026-11-06T01:02:03Z";
 
+test("lost reads and writes keep distinct guidance and the request ID", () => {
+  const suffix = " 请求编号 " + "a".repeat(32);
+  const lost = new Error("offline" + suffix);
+  assert.equal(connectionFailure(lost, "read").text, "读取失败" + suffix);
+  assert.equal(connectionFailure(lost).text, "核对原操作。" + suffix);
+});
+
 test("weekly issuance uses only declared reasons and statuses", () => {
   const error = (code: string, status: number, data: unknown) => new ORPCError(code, { status, data, defined: true });
   const blocked = { retry_at: null, reason: "AFFILIATE_REBATE_ACTIVE" };

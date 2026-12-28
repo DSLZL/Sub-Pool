@@ -70,12 +70,13 @@ export default function DispatchPage() {
       <PageHeader
         title={uiCopy.dispatch}
         helpTopic="connection"
-        actions={
+        actions={<>
+          {(data.error || control.error) && <Button disabled={control.pending} onClick={data.reload}>{uiCopy.reload}</Button>}
           <Button variant="primary" icon={isAdmin ? <PauseCircle size={14} /> : <Lock size={13} />} disabled={!data.allowed}
             onClick={() => { data.reload(); setDialog({ epoch: auth.epoch, open: true, account: "", ack: false, until: dispatchTimeInput(new Date(Date.now() + 3600_000)), pause: null, action: "reschedule" }); }}>
             查看调度
           </Button>
-        }
+        </>}
       />
       <UpstreamWriteConditions capability="scheduling" status={
         control.message || control.error || (control.control?.can_pause ? "暂停已授权。"

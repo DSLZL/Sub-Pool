@@ -61,6 +61,7 @@ export default function ApiKeysPage() {
         <Card pad={false}>
           <Table
             rows={data.keys}
+            empty={data.keysReady ? uiCopy.noRecords : data.error ? uiCopy.readFailed : uiCopy.loading}
             rowKey={(k) => k.id}
             cols={[
               { key: "n", label: "名称", render: (k) => <span className="font-medium">{k.name}</span> },

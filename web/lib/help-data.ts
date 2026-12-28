@@ -37,7 +37,7 @@ export class HelpController {
   }
   dispose() { this.generation++; this.abort.abort(); this.abort = new AbortController(); this.owner = -1; }
   private failure(error: unknown) {
-    const result = connectionFailure(error);
+    const result = connectionFailure(error, "read");
     if (result.status === 401 || result.status === 403) void this.refreshSession();
     return result;
   }

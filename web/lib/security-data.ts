@@ -94,6 +94,6 @@ export function securityFailure(error: unknown) {
     if (error.code === "SELF_SOURCE_PROTECTED") return { status: 409, text: requestFailureText(error, "管理连接受保护。") };
     if (error.code === "NETWORK_DIAGNOSTICS_DISABLED") return { status: 409, text: requestFailureText(error, "网络诊断已关闭。") };
   }
-  const result = connectionFailure(error);
+  const result = connectionFailure(error, "read");
   return { ...result, text: error instanceof SecurityReadError ? error.message : result.text };
 }

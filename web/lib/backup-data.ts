@@ -101,6 +101,6 @@ export function backupFailure(error: unknown) {
     const [status, text] = messages[error.code as keyof typeof messages];
     if (status === error.status) return { status, text: requestFailureText(error, text) };
   }
-  const result = connectionFailure(error);
+  const result = connectionFailure(error, "read");
   return { ...result, text: result.status === 400 ? requestFailureText(error, "查文件参数。") : result.text };
 }

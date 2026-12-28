@@ -118,6 +118,6 @@ export function maintenanceIssue(issue: MaintenancePlan["issues"][number]) {
 }
 
 export function maintenanceFailure(error: unknown) {
-  const result = connectionFailure(error);
+  const result = connectionFailure(error, "read");
   return { ...result, text: error instanceof MaintenanceReadError ? error.message : result.status === 400 ? requestFailureText(error, "查账号和时间。") : result.text };
 }

@@ -62,7 +62,7 @@ export default function MaintenancePage() {
           </Button>
         }
       />
-      {data.error && <Callout tone="bad" title="读取不全">{data.error}。请重读。</Callout>}
+      {data.error && <Callout tone="bad" title="读取不全">{data.error} 请重读。</Callout>}
       {data.notice && <Callout tone={data.notice.unknown ? "warn" : "info"} title={data.notice.unknown ? "结果待核对" : "维护状态"}>{data.notice.text}</Callout>}
       <Card pad={false}>
         <Table

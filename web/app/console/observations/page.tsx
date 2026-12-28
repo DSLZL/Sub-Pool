@@ -69,7 +69,8 @@ export default function ObservationsPage() {
 
   return (
     <>
-      <PageHeader title={uiCopy.observations} helpTopic="usage" />
+      <PageHeader title={uiCopy.observations} helpTopic="usage"
+        actions={recorded.error && <Button onClick={recorded.reload}>{uiCopy.reload}</Button>} />
       <Card pad={false}>
         <div className="p-4 pb-0">
           <Toolbar>
@@ -93,6 +94,7 @@ export default function ObservationsPage() {
         </div>
         <Table
           rows={visible}
+          empty={recorded.ready ? uiCopy.noRecords : recorded.error ? "读取不全" : uiCopy.loading}
           rowKey={(o) => o.id}
           onRow={recorded.select}
           cols={[
